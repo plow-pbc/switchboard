@@ -102,12 +102,15 @@ impl Config {
     }
 
     /// Save the file with `provider`'s joined chats replaced, then use the
-    /// new state. A failed save leaves the state as it was.
+    /// new state. A failed save leaves the state and the file as they were:
+    /// the new text goes to a temporary file that then replaces the old one.
     fn save(&mut self, provider: &str, joined: Vec<String>) -> Result<(), ToolError> {
         let mut providers = self.providers.clone();
         providers.insert(provider.to_owned(), Provider { joined });
         let text = toml::to_string(&providers).expect("a map of string lists is valid TOML");
-        fs::write(&self.path, text).map_err(|e| {
+        let temp = self.path.with_extension("toml.tmp");
+        let written = fs::write(&temp, text).and_then(|()| fs::rename(&temp, &self.path));
+        written.map_err(|e| {
             ToolError::new(
                 Code::OperationFailed,
                 format!("Couldn't save {}: {e}.", self.path.display()),
