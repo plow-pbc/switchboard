@@ -19,6 +19,9 @@ use crate::error::{Code, ToolError};
 
 pub const FILE_NAME: &str = "switchboard.toml";
 
+/// The chat services switchboard can use.
+const SUPPORTED_PROVIDERS: &[&str] = &["linq"];
+
 #[derive(Debug)]
 pub struct Config {
     path: PathBuf,
@@ -26,7 +29,7 @@ pub struct Config {
     providers: BTreeMap<String, Provider>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Provider {
     #[serde(default)]
     joined: Vec<String>,
@@ -37,8 +40,18 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text =
             fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-        let providers =
+        let providers: BTreeMap<String, Provider> =
             toml::from_str(&text).map_err(|e| format!("can't parse {}: {e}", path.display()))?;
+        if let Some(name) = providers
+            .keys()
+            .find(|name| !SUPPORTED_PROVIDERS.contains(&name.as_str()))
+        {
+            return Err(format!(
+                "{}: [{name}] is not a supported chat service (supported: {})",
+                path.display(),
+                SUPPORTED_PROVIDERS.join(", ")
+            ));
+        }
         Ok(Config {
             path: path.to_owned(),
             providers,
@@ -59,42 +72,49 @@ impl Config {
 
     /// Join a chat and save. Joining a joined chat changes nothing.
     pub fn join(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
-        let joined = &mut self.provider(provider)?.joined;
+        let mut joined = self.joined(provider)?.clone();
         if joined.iter().any(|id| id == chat_id) {
             return Ok(());
         }
         joined.push(chat_id.to_owned());
-        self.save()
+        self.save(provider, joined)
     }
 
     /// Leave a chat and save. Leaving a chat not joined changes nothing.
     pub fn leave(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
-        let joined = &mut self.provider(provider)?.joined;
+        let mut joined = self.joined(provider)?.clone();
         let before = joined.len();
         joined.retain(|id| id != chat_id);
         if joined.len() == before {
             return Ok(());
         }
-        self.save()
+        self.save(provider, joined)
     }
 
-    fn provider(&mut self, name: &str) -> Result<&mut Provider, ToolError> {
-        self.providers.get_mut(name).ok_or_else(|| {
+    fn joined(&self, provider: &str) -> Result<&Vec<String>, ToolError> {
+        let found = self.providers.get(provider).map(|p| &p.joined);
+        found.ok_or_else(|| {
             ToolError::new(
                 Code::InvalidArgument,
-                format!("{name} is not a provider in {FILE_NAME}."),
+                format!("{provider} is not a provider in {FILE_NAME}."),
             )
         })
     }
 
-    fn save(&self) -> Result<(), ToolError> {
-        let text = toml::to_string(&self.providers).expect("a map of string lists is valid TOML");
+    /// Save the file with `provider`'s joined chats replaced, then use the
+    /// new state. A failed save leaves the state as it was.
+    fn save(&mut self, provider: &str, joined: Vec<String>) -> Result<(), ToolError> {
+        let mut providers = self.providers.clone();
+        providers.insert(provider.to_owned(), Provider { joined });
+        let text = toml::to_string(&providers).expect("a map of string lists is valid TOML");
         fs::write(&self.path, text).map_err(|e| {
             ToolError::new(
                 Code::OperationFailed,
                 format!("Couldn't save {}: {e}.", self.path.display()),
             )
-        })
+        })?;
+        self.providers = providers;
+        Ok(())
     }
 }
 
@@ -153,5 +173,25 @@ mod tests {
         let mut config = Config::load(&path).unwrap();
         let error = config.join("slack", "chat-123").unwrap_err();
         assert_eq!(error.code, Code::InvalidArgument);
+    }
+
+    #[test]
+    fn an_unsupported_provider_fails_to_load() {
+        let path = config_file("unsupported", "[lniq]\n");
+        let error = Config::load(&path).unwrap_err();
+        assert!(
+            error.contains("[lniq] is not a supported chat service"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_changes_nothing() {
+        let path = config_file("failed-save", "[linq]\n");
+        let mut config = Config::load(&path).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let error = config.join("linq", "chat-123").unwrap_err();
+        assert_eq!(error.code, Code::OperationFailed);
+        assert!(!config.is_joined("linq", "chat-123"));
     }
 }
