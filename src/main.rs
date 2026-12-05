@@ -1,12 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::{fs, io};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use switchboard::{install, session, update};
 
+static VERSION: LazyLock<String> = LazyLock::new(|| update::version(update::RELEASE_TAG));
+
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = VERSION.as_str(), about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

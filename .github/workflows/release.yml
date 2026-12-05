@@ -1,12 +1,13 @@
-# A pushed `v<version>` tag builds the release and attaches it to a draft;
-# publishing the draft is the release. Run by hand on any branch, or on a pull
-# request that changes how releases are made, it is a dry run: everything is
-# built, signed with a throwaway key and checked, and no release is made.
+# Run by hand on main, this builds release `v<version>-<run number>`, such as
+# v0.1.0-2, titled `switchboard 0.1.0 (2)`, and attaches it to a draft;
+# publishing the draft makes the tag and the release. Run by hand on another
+# branch, or on a pull request that changes how releases are made, it is a dry
+# run: everything is built, signed with a throwaway key and checked, and no
+# release is made.
 name: release
+run-name: Release (build ${{ github.run_number }})
 
 on:
-  push:
-    tags: ["v*"]
   pull_request:
     paths: [.github/workflows/release.yml, install.sh, about.toml, about.hbs]
   workflow_dispatch:
@@ -14,27 +15,43 @@ on:
 permissions:
   contents: read
 
+# Releases run one at a time, so two can never mint the same tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+
 jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: tag
+        env:
+          BUILD: ${{ github.run_number }}
         run: |
-          tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          package=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag=v$package-$BUILD
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
             echo "Cargo.toml's version doesn't make a release tag: $tag" >&2
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "Tag $GITHUB_REF_NAME doesn't match Cargo.toml's version, $tag" >&2
+          # Exit 2 is "no such tag"; anything else, the lookup failed.
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || status=$?
+          if [[ $status -ne 2 ]]; then
+            [[ $status -eq 0 ]] && echo "Tag $tag already exists" >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$package ($BUILD)" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -51,6 +68,7 @@ jobs:
     env:
       # Compiled in as the release this binary is.
       SWITCHBOARD_RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
     steps:
@@ -66,7 +84,7 @@ jobs:
           cp "target/$TARGET/release/switchboard" "$ASSET"
           version=$("./$ASSET" --version)
           echo "$version"
-          [[ "$version" == "switchboard ${SWITCHBOARD_RELEASE_TAG#v}" ]]
+          [[ "$version" == "switchboard $VERSION" ]]
           # --version doesn't show the tag, so look for it in the binary.
           grep -qaF "$SWITCHBOARD_RELEASE_TAG" "$ASSET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -95,12 +113,13 @@ jobs:
   package:
     needs: [version, build, notices]
     runs-on: ubuntu-24.04
-    # Only a tag push gets the release environment, which holds the signing key.
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    # Only a release gets the release environment, which holds the signing key.
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
     permissions:
       contents: write
     env:
       TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,7 +152,7 @@ jobs:
           fi
           keys=$(mktemp -d)
           trap 'rm -rf "$keys"' EXIT
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$RELEASE" == true ]]; then
             (umask 077 && printf '%s\n' "${MINISIGN_SECRET_KEY:?}" > "$keys/secret.key")
           else
             minisign -G -W -p "$keys/public.key" -s "$keys/secret.key"
@@ -145,13 +164,13 @@ jobs:
           comment=$(minisign -V -Q -P "$public_key" -m dist/SHA256SUMS)
           [[ "$comment" == "switchboard $TAG" ]]
       - name: Attach the files to a draft release
-        if: github.event_name == 'push'
+        if: env.RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --title "switchboard $TAG" --generate-notes
-      - if: github.event_name != 'push'
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft \
+            --target "$GITHUB_SHA" --title "switchboard $VERSION" --generate-notes
+      - if: env.RELEASE != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dry-run-release

@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use minisign::KeyPair;
 use sha2::{Digest, Sha256};
 
-use switchboard::update::{SWITCHBOARD_RELEASE_PUBKEY, asset, update};
+use switchboard::update::{SWITCHBOARD_RELEASE_PUBKEY, asset, update, version};
 
 pub(crate) const OLD: &[u8] = b"the old switchboard";
 pub(crate) const NEW: &[u8] = b"the new switchboard";
@@ -52,9 +52,9 @@ pub(crate) fn key() -> KeyPair {
     KeyPair::generate_unencrypted_keypair().unwrap()
 }
 
-/// A good release `v0.2.0` of `NEW`, signed by `key`.
+/// A good release `v0.1.0-2` of `NEW`, signed by `key`.
 pub(crate) fn good(key: &KeyPair) -> Release {
-    release("v0.2.0", NEW, key, "switchboard v0.2.0")
+    release("v0.1.0-2", NEW, key, "switchboard v0.1.0-2")
 }
 
 /// A server for `release`; returns its releases URL and a count of the
@@ -117,30 +117,30 @@ fn assert_untouched(exe: &Path) {
     assert_eq!(folder(exe), ["switchboard"], "no temp file is left");
 }
 
-/// Update `exe`, built as `v0.1.0`, from `release` signed for `key`; returns
+/// Update `exe`, built as `v0.1.0-1`, from `release` signed for `key`; returns
 /// the error.
 async fn failed_update(release: Release, key: &KeyPair, exe: &Path) -> String {
     let (url, _) = serve(release).await;
     let public = key.pk.to_base64();
-    let error = update(&url, &public, Some("v0.1.0"), exe)
+    let error = update(&url, &public, Some("v0.1.0-1"), exe)
         .await
         .unwrap_err();
     error.to_string()
 }
 
 #[tokio::test]
-async fn a_newer_release_is_renamed_over_the_binary() {
+async fn a_newer_build_is_renamed_over_the_binary() {
     let key = key();
     let (url, _) = serve(good(&key)).await;
     let exe = installed();
 
-    let said = update(&url, &key.pk.to_base64(), Some("v0.1.0"), &exe)
+    let said = update(&url, &key.pk.to_base64(), Some("v0.1.0-1"), &exe)
         .await
         .unwrap();
 
     assert_eq!(
         said,
-        "updated switchboard from v0.1.0 to v0.2.0; restart your Claude Code and Codex sessions to use it"
+        "updated switchboard from v0.1.0-1 to v0.1.0-2; restart your Claude Code and Codex sessions to use it"
     );
     assert_eq!(std::fs::read(&exe).unwrap(), NEW);
     let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
@@ -149,17 +149,40 @@ async fn a_newer_release_is_renamed_over_the_binary() {
 }
 
 #[tokio::test]
-async fn the_latest_release_already_running_is_up_to_date() {
+async fn the_same_or_a_newer_build_running_is_up_to_date() {
+    for running in ["v0.1.0-2", "v0.1.0-3"] {
+        let key = key();
+        let (url, _) = serve(good(&key)).await;
+        let exe = installed();
+
+        let said = update(&url, &key.pk.to_base64(), Some(running), &exe)
+            .await
+            .unwrap();
+
+        assert_eq!(said, format!("switchboard {running} is already up to date"));
+        assert_untouched(&exe);
+    }
+}
+
+#[tokio::test]
+async fn a_release_tagged_without_a_build_is_build_0() {
     let key = key();
     let (url, _) = serve(good(&key)).await;
     let exe = installed();
 
-    let said = update(&url, &key.pk.to_base64(), Some("v0.2.0"), &exe)
+    update(&url, &key.pk.to_base64(), Some("v0.1.0"), &exe)
         .await
         .unwrap();
 
-    assert_eq!(said, "switchboard v0.2.0 is already up to date");
-    assert_untouched(&exe);
+    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+}
+
+#[test]
+fn the_version_shows_the_build() {
+    let package = env!("CARGO_PKG_VERSION");
+    assert_eq!(version(Some("v0.1.0-2")), format!("{package} (2)"));
+    assert_eq!(version(Some("v0.1.0")), format!("{package} (0)"));
+    assert_eq!(version(None), format!("{package} (local)"));
 }
 
 #[tokio::test]
@@ -173,17 +196,17 @@ async fn invalid_releases_leave_the_install_untouched() {
     mismatched
         .files
         .insert(asset.to_owned(), b"something else".to_vec());
-    let not_signed = "/download/v0.2.0/SHA256SUMS is not signed with switchboard's release key";
+    let not_signed = "/download/v0.1.0-2/SHA256SUMS is not signed with switchboard's release key";
     let cases = [
         (tampered, not_signed.to_owned()),
         (good(&other), not_signed.to_owned()),
         (
-            release("v0.2.0", NEW, &key, "switchboard v0.1.5"),
-            "/download/v0.2.0/SHA256SUMS is signed for another release".to_owned(),
+            release("v0.1.0-2", NEW, &key, "switchboard v0.1.0-1"),
+            "/download/v0.1.0-2/SHA256SUMS is signed for another release".to_owned(),
         ),
         (
             mismatched,
-            format!("/download/v0.2.0/{asset} doesn't match its hash in SHA256SUMS"),
+            format!("/download/v0.1.0-2/{asset} doesn't match its hash in SHA256SUMS"),
         ),
     ];
 
@@ -207,7 +230,7 @@ async fn a_missing_platform_binary_is_reported_by_url() {
     let asset = asset().unwrap();
     assert!(
         error.starts_with("could not download http://")
-            && error.contains(&format!("/download/v0.2.0/{asset}: ")),
+            && error.contains(&format!("/download/v0.1.0-2/{asset}: ")),
         "{error}"
     );
     assert!(error.contains("404"), "{error}");
