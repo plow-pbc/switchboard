@@ -72,7 +72,7 @@ Every chat service exposes the same six MCP tools:
 | Tool | What it does |
 | --- | --- |
 | `list_chats` | List available chats, unread counts, and whether this session has joined them. |
-| `join` | Receive a chat's future messages in this session, and remember the chat for this folder. |
+| `join` | Subscribe this folder to a chat (required for `send` and `react`). |
 | `leave` | Unsubscribe this session from future messages in a chat. |
 | `send` | Send text or local files to a joined chat, optionally replying to a message. |
 | `react` | Add or remove one emoji reaction on a message in a joined chat. |

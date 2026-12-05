@@ -297,7 +297,7 @@ async fn send_and_react_in_a_chat_not_joined_are_refused_before_the_service() {
             body,
             json!({"error": {
                 "code": "invalid_argument",
-                "message": "Join this chat to send and receive replies. Then retry.",
+                "message": "Chat not joined. Call join to receive replies, then retry.",
             }}),
             "{tool}"
         );

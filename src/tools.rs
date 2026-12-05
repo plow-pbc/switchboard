@@ -145,7 +145,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "join",
-                "Receive a chat's future messages here, and remember the chat for this folder; send and react need it. Only later messages arrive; call history after joining to read earlier ones.",
+                "Subscribe this folder to a chat (required for send and react). Only future messages arrive; call history for earlier ones.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
@@ -174,7 +174,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message in a joined chat, or remove your matching reaction when remove is true.",
+                "Add one emoji reaction to a message in a joined chat, or remove it when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
@@ -318,7 +318,7 @@ impl<S: ChatService> Tools<S> {
             Ok(())
         } else {
             Err(invalid(
-                "Join this chat to send and receive replies. Then retry.",
+                "Chat not joined. Call join to receive replies, then retry.",
             ))
         }
     }
