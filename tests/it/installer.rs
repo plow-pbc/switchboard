@@ -9,12 +9,8 @@ use switchboard::update::asset;
 use crate::update::{NEW, OLD, Release, good, key, serve};
 
 /// A new home folder with `OLD` installed in `.local/bin`.
-fn home(name: &str) -> PathBuf {
-    let home = std::env::temp_dir().join(format!(
-        "switchboard-installer-{}-{name}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&home);
+fn home() -> PathBuf {
+    let home = crate::temp_dir();
     let bin = home.join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("switchboard"), OLD).unwrap();
@@ -46,7 +42,7 @@ fn assert_untouched(home: &Path) {
 
 #[tokio::test]
 async fn the_latest_release_is_installed() {
-    let home = home("good");
+    let home = home();
 
     let output = install(good(&key()), &home).await;
 
@@ -76,7 +72,7 @@ async fn failed_downloads_leave_the_installed_one() {
         ("missing", missing, "404"),
         ("bad-hash", bad_hash, "doesn't match its hash in SHA256SUMS"),
     ] {
-        let home = home(name);
+        let home = home();
 
         let output = install(release, &home).await;
 

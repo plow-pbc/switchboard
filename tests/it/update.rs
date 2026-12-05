@@ -27,7 +27,7 @@ pub(crate) struct Release {
 
 /// Release `tag` of `binary` for this platform, its `SHA256SUMS` signed by
 /// `key` under the trusted comment `comment`.
-pub(crate) fn release(tag: &str, binary: &[u8], key: &KeyPair, comment: &str) -> Release {
+fn release(tag: &str, binary: &[u8], key: &KeyPair, comment: &str) -> Release {
     let asset = asset().unwrap();
     let hash: String = Sha256::digest(binary)
         .iter()
