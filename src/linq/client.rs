@@ -24,7 +24,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// Linq did not act on the request: it was refused (4xx), never sent, or
-    /// a file to send couldn't be uploaded.
+    /// a file to send couldn't be uploaded. Also any failed read.
     Failed(String),
     /// Linq may or may not have acted on the request (5xx, timeout, or an
     /// unreadable answer). Don't resend without checking first.
@@ -149,19 +149,11 @@ impl Client {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<(Vec<Chat>, Option<String>), Error> {
-        let request = self.http.get(self.url("/v3/chats"));
-
-        #[derive(Deserialize)]
-        struct Page {
-            chats: Option<Vec<LinqChat>>,
-            next_cursor: Option<String>,
-        }
-        let page: Page = read_json(self.call(paged(request, limit, cursor)).await?).await?;
-        let chats = page.chats.into_iter().flatten();
-        Ok((
-            chats.filter_map(LinqChat::into_chat).collect(),
-            page.next_cursor,
-        ))
+        let (rows, next_cursor) = self.get_page("/v3/chats", "chats", limit, cursor).await?;
+        let chats = rows
+            .into_iter()
+            .filter_map(|row| serde_json::from_value::<LinqChat>(row).ok()?.into_chat());
+        Ok((chats.collect(), next_cursor))
     }
 
     /// One page of a chat's messages, in the order Linq returns them, and
@@ -172,21 +164,40 @@ impl Client {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<(Vec<Message>, Option<String>), Error> {
-        let request = self
-            .http
-            .get(self.url(&format!("/v3/chats/{chat_id}/messages")));
+        let path = format!("/v3/chats/{chat_id}/messages");
+        let (rows, next_cursor) = self.get_page(&path, "messages", limit, cursor).await?;
+        let messages = rows.into_iter().filter_map(|row| {
+            serde_json::from_value::<LinqMessage>(row)
+                .ok()?
+                .into_message()
+        });
+        Ok((messages.collect(), next_cursor))
+    }
 
-        #[derive(Deserialize)]
-        struct Page {
-            messages: Option<Vec<LinqMessage>>,
-            next_cursor: Option<String>,
+    /// Read one page of a list: its rows, still to be decoded one by one so
+    /// an unreadable row is skipped alone, and the next page's cursor. A read
+    /// changes nothing, so it fails rather than leaving the outcome unknown.
+    async fn get_page(
+        &self,
+        path: &str,
+        rows: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>), Error> {
+        let mut request = self.http.get(self.url(path)).query(&[("limit", limit)]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
         }
-        let page: Page = read_json(self.call(paged(request, limit, cursor)).await?).await?;
-        let messages = page.messages.into_iter().flatten();
-        Ok((
-            messages.filter_map(LinqMessage::into_message).collect(),
-            page.next_cursor,
-        ))
+        let read = async { read_json::<Value>(self.call(request).await?).await };
+        let mut page = read.await.map_err(|error| match error {
+            Error::OutcomeUnknown(message) => Error::Failed(message),
+            failed => failed,
+        })?;
+        let rows = match page[rows].take() {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        };
+        Ok((rows, page["next_cursor"].as_str().map(String::from)))
     }
 
     /// Upload one file to Linq's storage and return its attachment id.
@@ -305,20 +316,13 @@ impl LinqChat {
             .collect();
         let title = self
             .display_name
+            .filter(|name| !name.is_empty())
             .or_else(|| (!others.is_empty()).then(|| others.join(", ")));
         Some(Chat {
             id: self.id?,
             title,
             group: self.is_group.unwrap_or(false),
         })
-    }
-}
-
-fn paged(request: RequestBuilder, limit: usize, cursor: Option<&str>) -> RequestBuilder {
-    let request = request.query(&[("limit", limit)]);
-    match cursor {
-        Some(cursor) => request.query(&[("cursor", cursor)]),
-        None => request,
     }
 }
 
@@ -472,6 +476,7 @@ mod tests {
             }
             ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page()),
+            ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             _ => (StatusCode::OK, json!({})),
         };
         seen.push(Seen {
@@ -498,6 +503,8 @@ mod tests {
                     ],
                 },
                 {"id": "chat-124", "display_name": "Book club", "is_group": true, "handles": null},
+                {"id": "chat-125", "display_name": "", "handles": [{"handle": "+15555550101"}]},
+                {"id": 7},
                 {"display_name": "no id, skipped"},
             ],
             "next_cursor": "20",
@@ -525,6 +532,7 @@ mod tests {
                     "sent_at": null,
                     "created_at": "2026-12-04T18:02:11Z",
                 },
+                {"id": "msg-455", "parts": "not a list", "sent_at": "2026-12-04T18:01:00Z"},
             ],
             "next_cursor": null,
         })
@@ -755,6 +763,11 @@ mod tests {
                     title: Some("Book club".into()),
                     group: true,
                 },
+                Chat {
+                    id: "chat-125".into(),
+                    title: Some("+15555550101".into()),
+                    group: false,
+                },
             ]
         );
         assert_eq!(next_cursor, Some("20".into()));
@@ -799,6 +812,15 @@ mod tests {
             linq.seen.lock().unwrap()[0].path,
             "/v3/chats/chat-123/messages?limit=20"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_a_failure_not_an_unknown_outcome() {
+        let linq = fake_linq(StatusCode::OK).await;
+
+        let result = client(&linq.url).list_messages("chat-down", 20, None).await;
+
+        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
     }
 
     #[test]

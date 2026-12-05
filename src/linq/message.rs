@@ -249,19 +249,16 @@ mod tests {
 
     #[test]
     fn events_that_cant_be_used_are_skipped() {
-        let mut other_type = received_event();
-        other_type["event_type"] = json!("message.sent");
-        let mut no_chat = received_event();
-        no_chat["data"]["chat"] = Value::Null;
-        let mut no_id = received_event();
-        no_id["data"]["id"] = Value::Null;
-        let mut wrong_shape = received_event();
-        wrong_shape["data"]["parts"] = json!("not a list");
-
-        assert_eq!(parse(&other_type), None);
-        assert_eq!(parse(&no_chat), None);
-        assert_eq!(parse(&no_id), None);
-        assert_eq!(parse(&wrong_shape), None);
+        for (field, value) in [
+            ("/event_type", json!("message.sent")),
+            ("/data/chat", Value::Null),
+            ("/data/id", Value::Null),
+            ("/data/parts", json!("not a list")),
+        ] {
+            let mut event = received_event();
+            *event.pointer_mut(field).unwrap() = value;
+            assert_eq!(parse(&event), None, "changed {field}");
+        }
         assert_eq!(parse_received(b"not json"), None);
     }
 }
