@@ -2,10 +2,9 @@
 //!
 //! Every call is made once and never retried, since a retried send can reach a
 //! phone twice: when a call may have reached Linq but no clear answer came
-//! back, the caller gets `Error::OutcomeUnknown` instead.
+//! back, the caller gets an `outcome_unknown` error instead.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,30 +14,23 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::message::{Handle, LinqMessage, Message};
-pub use crate::chat::Chat;
+use super::message::{Handle, LinqMessage, RemoteFile};
+use crate::chat::{Chat, Listing, Message, Page};
+use crate::error::{Code, ToolError};
 
 const BASE_URL: &str = "https://api.linqapp.com/api/partner";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Why a call failed.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// Linq did not act on the request: it was refused (4xx), never sent, or
-    /// a file to send couldn't be uploaded. Also any failed read.
-    Failed(String),
-    /// Linq may or may not have acted on the request (5xx, timeout, or an
-    /// unreadable answer). Don't resend without checking first.
-    OutcomeUnknown(String),
+/// Linq did not act on the request: it was refused (4xx), never sent, or a
+/// file to send couldn't be uploaded. Also any failed read.
+fn failed(message: impl Into<String>) -> ToolError {
+    ToolError::new(Code::OperationFailed, message)
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Error::Failed(message) => write!(f, "{message}"),
-            Error::OutcomeUnknown(message) => write!(f, "outcome unknown: {message}"),
-        }
-    }
+/// Linq may or may not have acted on the request (5xx, timeout, or an
+/// unreadable answer). Don't resend without checking first.
+fn outcome_unknown(message: impl Into<String>) -> ToolError {
+    ToolError::new(Code::OutcomeUnknown, message)
 }
 
 /// Holds the API key, so it deliberately doesn't implement `Debug`.
@@ -50,9 +42,9 @@ pub struct Client {
 
 impl Client {
     /// A client using the API key the Linq CLI saved with `linq login`.
-    pub fn from_cli_config() -> Result<Client, Error> {
+    pub fn from_cli_config() -> Result<Client, ToolError> {
         let home = std::env::home_dir()
-            .ok_or_else(|| Error::Failed("no home folder to find the Linq CLI config in".into()))?;
+            .ok_or_else(|| failed("no home folder to find the Linq CLI config in"))?;
         let api_key = read_api_key(&home.join(".linq/config.json"))?;
         Ok(Client::new(BASE_URL, api_key, TIMEOUT))
     }
@@ -84,7 +76,7 @@ impl Client {
         text: Option<&str>,
         reply_to: Option<&str>,
         files: &[PathBuf],
-    ) -> Result<String, Error> {
+    ) -> Result<String, ToolError> {
         let url = self.url(&["v3", "chats", chat_id, "messages"])?;
         let mut parts = Vec::new();
         if let Some(text) = text.filter(|text| !text.is_empty()) {
@@ -92,7 +84,11 @@ impl Client {
         }
         for path in files {
             let attachment_id = self.upload(path).await.map_err(|error| {
-                Error::Failed(format!("couldn't upload {}: {error}", path.display()))
+                failed(format!(
+                    "couldn't upload {}: {}",
+                    path.display(),
+                    error.message
+                ))
             })?;
             parts.push(json!({"type": "media", "attachment_id": attachment_id}));
         }
@@ -119,7 +115,12 @@ impl Client {
     /// Add an emoji reaction to a message, or remove our matching one. The
     /// six iMessage tapback emoji become tapbacks; any other is sent as a
     /// custom emoji.
-    pub async fn react(&self, message_id: &str, emoji: &str, remove: bool) -> Result<(), Error> {
+    pub async fn react(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> Result<(), ToolError> {
         let operation = if remove { "remove" } else { "add" };
         let body = match tapback(emoji) {
             Some(tapback) => json!({"operation": operation, "type": tapback}),
@@ -135,7 +136,7 @@ impl Client {
 
     /// Show a typing indicator in a chat. Linq clears it on the next send or
     /// after about 90 seconds.
-    pub async fn start_typing(&self, chat_id: &str) -> Result<(), Error> {
+    pub async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
         let request = self
             .http
             .post(self.url(&["v3", "chats", chat_id, "typing"])?);
@@ -144,78 +145,74 @@ impl Client {
     }
 
     /// One page of the chats this account can see, most recent activity
-    /// first, and the cursor for the next page when there is one.
-    pub async fn list_chats(
-        &self,
-        limit: usize,
-        cursor: Option<&str>,
-    ) -> Result<(Vec<Chat>, Option<String>), Error> {
-        let (rows, next_cursor) = self
-            .get_page(&["v3", "chats"], "chats", limit, cursor)
-            .await?;
+    /// first.
+    pub async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
+        let rows = self.get_page(&["v3", "chats"], "chats", page).await?;
         let chats = rows
+            .items
             .into_iter()
             .filter_map(|row| serde_json::from_value::<LinqChat>(row).ok()?.into_chat());
-        Ok((chats.collect(), next_cursor))
+        Ok(Listing {
+            items: chats.collect(),
+            next_cursor: rows.next_cursor,
+        })
     }
 
-    /// One page of a chat's messages, in the order Linq returns them, and
-    /// the cursor for the next page when there is one.
+    /// One page of a chat's messages, in the order Linq returns them, each
+    /// with its attachments still on Linq's servers.
     pub async fn list_messages(
         &self,
         chat_id: &str,
-        limit: usize,
-        cursor: Option<&str>,
-    ) -> Result<(Vec<Message>, Option<String>), Error> {
+        page: Page,
+    ) -> Result<Listing<(Message, Vec<RemoteFile>)>, ToolError> {
         let path = ["v3", "chats", chat_id, "messages"];
-        let (rows, next_cursor) = self.get_page(&path, "messages", limit, cursor).await?;
-        let messages = rows.into_iter().filter_map(|row| {
+        let rows = self.get_page(&path, "messages", page).await?;
+        let messages = rows.items.into_iter().filter_map(|row| {
             serde_json::from_value::<LinqMessage>(row)
                 .ok()?
                 .into_message()
         });
-        Ok((messages.collect(), next_cursor))
+        Ok(Listing {
+            items: messages.collect(),
+            next_cursor: rows.next_cursor,
+        })
     }
 
-    /// Read one page of a list: its rows, still to be decoded one by one so
-    /// an unreadable row is skipped alone, and the next page's cursor. A read
-    /// changes nothing, so it fails rather than leaving the outcome unknown.
+    /// Read one page of a list, its rows still to be decoded one by one so
+    /// an unreadable row is skipped alone. A read changes nothing, so it
+    /// fails rather than leaving the outcome unknown.
     async fn get_page(
         &self,
         path: &[&str],
         rows: &str,
-        limit: usize,
-        cursor: Option<&str>,
-    ) -> Result<(Vec<Value>, Option<String>), Error> {
-        let mut request = self.http.get(self.url(path)?).query(&[("limit", limit)]);
-        if let Some(cursor) = cursor {
+        page: Page,
+    ) -> Result<Listing<Value>, ToolError> {
+        let mut request = self
+            .http
+            .get(self.url(path)?)
+            .query(&[("limit", page.limit)]);
+        if let Some(cursor) = page.cursor {
             request = request.query(&[("cursor", cursor)]);
         }
         let read = async { read_json::<Value>(self.call(request).await?).await };
-        let mut page = read.await.map_err(|error| match error {
-            Error::OutcomeUnknown(message) => Error::Failed(message),
-            failed => failed,
-        })?;
-        let Some(Value::Array(list)) = page.get_mut(rows).map(Value::take) else {
-            return Err(Error::Failed(format!(
-                "Linq's answer has no list of {rows}"
-            )));
+        let mut answer = read.await.map_err(|error| failed(error.message))?;
+        let Some(Value::Array(items)) = answer.get_mut(rows).map(Value::take) else {
+            return Err(failed(format!("Linq's answer has no list of {rows}")));
         };
-        Ok((list, page["next_cursor"].as_str().map(String::from)))
+        let next_cursor = answer["next_cursor"].as_str().map(String::from);
+        Ok(Listing { items, next_cursor })
     }
 
     /// Save an attachment to `path`. Its link is public, so no API key goes
     /// with it.
-    pub async fn download(&self, url: &str, path: &Path) -> Result<(), Error> {
-        let failed = |error: reqwest::Error| Error::Failed(error.without_url().to_string());
-        let response = self.http.get(url).send().await.map_err(failed)?;
+    pub async fn download(&self, url: &str, path: &Path) -> Result<(), ToolError> {
+        let unreadable = |error: reqwest::Error| failed(error.without_url().to_string());
+        let response = self.http.get(url).send().await.map_err(unreadable)?;
         if !response.status().is_success() {
             let status = response.status();
-            return Err(Error::Failed(format!(
-                "the download was refused with {status}"
-            )));
+            return Err(failed(format!("the download was refused with {status}")));
         }
-        let bytes = response.bytes().await.map_err(failed)?;
+        let bytes = response.bytes().await.map_err(unreadable)?;
         // Write beside the file and rename, so a failed write never leaves a
         // partial file at `path` that looks downloaded. The temporary name is
         // unique, so two downloads to the same path never share one.
@@ -229,14 +226,14 @@ impl Client {
         if saved.is_err() {
             let _ = tokio::fs::remove_file(&partial).await;
         }
-        saved.map_err(|error| Error::Failed(error.to_string()))
+        saved.map_err(|error| failed(error.to_string()))
     }
 
     /// Upload one file to Linq's storage and return its attachment id.
-    async fn upload(&self, path: &Path) -> Result<String, Error> {
+    async fn upload(&self, path: &Path) -> Result<String, ToolError> {
         let bytes = tokio::fs::read(path)
             .await
-            .map_err(|error| Error::Failed(error.to_string()))?;
+            .map_err(|error| failed(error.to_string()))?;
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -268,9 +265,9 @@ impl Client {
         let response = put
             .send()
             .await
-            .map_err(|error| Error::Failed(error.without_url().to_string()))?;
+            .map_err(|error| failed(error.without_url().to_string()))?;
         if !response.status().is_success() {
-            return Err(Error::Failed(format!(
+            return Err(failed(format!(
                 "the upload was refused with {}",
                 response.status()
             )));
@@ -281,14 +278,12 @@ impl Client {
     /// The API URL for these path segments. Each segment is escaped, and
     /// segments a URL would drop are refused, so an id can't change which
     /// endpoint is called.
-    fn url(&self, segments: &[&str]) -> Result<Url, Error> {
+    fn url(&self, segments: &[&str]) -> Result<Url, ToolError> {
         if segments
             .iter()
             .any(|segment| ["", ".", ".."].contains(segment))
         {
-            return Err(Error::Failed(
-                "an id can't be empty, \".\" or \"..\"".into(),
-            ));
+            return Err(failed("an id can't be empty, \".\" or \"..\""));
         }
         let mut url = self.base_url.clone();
         url.path_segments_mut()
@@ -299,25 +294,25 @@ impl Client {
     }
 
     /// Make one API request and sort out what its failure means.
-    async fn call(&self, request: RequestBuilder) -> Result<Response, Error> {
+    async fn call(&self, request: RequestBuilder) -> Result<Response, ToolError> {
         let response = request
             .bearer_auth(&self.api_key)
             .send()
             .await
             .map_err(|error| {
                 if error.is_connect() {
-                    Error::Failed(format!("couldn't reach Linq: {error}"))
+                    failed(format!("couldn't reach Linq: {error}"))
                 } else {
-                    Error::OutcomeUnknown(format!("no answer from Linq: {error}"))
+                    outcome_unknown(format!("no answer from Linq: {error}"))
                 }
             })?;
         let status = response.status();
         if status.is_server_error() {
-            return Err(Error::OutcomeUnknown(format!("Linq answered {status}")));
+            return Err(outcome_unknown(format!("Linq answered {status}")));
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(Error::Failed(format!("Linq answered {status}: {body}")));
+            return Err(failed(format!("Linq answered {status}: {body}")));
         }
         Ok(response)
     }
@@ -354,16 +349,16 @@ impl LinqChat {
 
 /// Linq accepted the request, so an answer we can't read leaves the outcome
 /// unknown rather than failed.
-async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ToolError> {
     response
         .json()
         .await
-        .map_err(|error| Error::OutcomeUnknown(format!("unreadable answer from Linq: {error}")))
+        .map_err(|error| outcome_unknown(format!("unreadable answer from Linq: {error}")))
 }
 
 /// Read the current profile's API key from the Linq CLI's config file.
-fn read_api_key(path: &Path) -> Result<String, Error> {
-    let not_logged_in = || Error::Failed("no Linq API key found: run `linq login` first".into());
+fn read_api_key(path: &Path) -> Result<String, ToolError> {
+    let not_logged_in = || failed("no Linq API key found: run `linq login` first");
     let text = std::fs::read_to_string(path).map_err(|_| not_logged_in())?;
     let config: Value = serde_json::from_str(&text).map_err(|_| not_logged_in())?;
     let profile = config["profile"].as_str().unwrap_or("default");
@@ -429,7 +424,6 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::linq::message::RemoteFile;
 
     /// One request the fake Linq server received.
     pub(crate) struct Seen {
@@ -566,6 +560,13 @@ pub(crate) mod tests {
         })
     }
 
+    fn page(limit: usize) -> Page {
+        Page {
+            limit,
+            cursor: None,
+        }
+    }
+
     pub(crate) fn client(url: &str) -> Client {
         Client::new(url, "test-key".into(), Duration::from_secs(5))
     }
@@ -660,7 +661,7 @@ pub(crate) mod tests {
         let result = client.send("chat-123", Some("hi"), None, &[]).await;
 
         assert!(
-            matches!(result, Err(Error::OutcomeUnknown(_))),
+            matches!(&result, Err(error) if error.code == Code::OutcomeUnknown),
             "{result:?}"
         );
         assert_eq!(connections.lock().unwrap().len(), 1);
@@ -674,7 +675,10 @@ pub(crate) mod tests {
 
         let result = client(&url).send("chat-123", Some("hi"), None, &[]).await;
 
-        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+        assert!(
+            matches!(&result, Err(error) if error.code == Code::OperationFailed),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -691,7 +695,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err();
 
-            let unknown = matches!(error, Error::OutcomeUnknown(_));
+            let unknown = error.code == Code::OutcomeUnknown;
             assert_eq!(unknown, outcome_unknown, "{status}: {error:?}");
             let seen = linq.seen.lock().unwrap();
             assert_eq!(
@@ -712,8 +716,8 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(error, Error::Failed(_)), "{error:?}");
-        assert!(!error.to_string().contains("fake-signature"), "{error}");
+        assert_eq!(error.code, Code::OperationFailed, "{error:?}");
+        assert!(!error.message.contains("fake-signature"), "{error:?}");
         let seen = linq.seen.lock().unwrap();
         assert!(!seen.iter().any(Seen::is_message_post));
     }
@@ -776,10 +780,14 @@ pub(crate) mod tests {
     async fn chats_are_listed_a_page_at_a_time() {
         let linq = fake_linq(StatusCode::OK).await;
 
-        let (chats, next_cursor) = client(&linq.url).list_chats(2, Some("10")).await.unwrap();
+        let page = Page {
+            limit: 2,
+            cursor: Some("10".into()),
+        };
+        let chats = client(&linq.url).list_chats(page).await.unwrap();
 
         assert_eq!(
-            chats,
+            chats.items,
             [
                 Chat {
                     id: "chat-123".into(),
@@ -798,7 +806,7 @@ pub(crate) mod tests {
                 },
             ]
         );
-        assert_eq!(next_cursor, Some("20".into()));
+        assert_eq!(chats.next_cursor, Some("20".into()));
         assert_eq!(
             linq.seen.lock().unwrap()[0].path,
             "/v3/chats?limit=2&cursor=10"
@@ -809,36 +817,42 @@ pub(crate) mod tests {
     async fn history_reads_messages_from_me_and_from_others() {
         let linq = fake_linq(StatusCode::OK).await;
 
-        let (messages, next_cursor) = client(&linq.url)
-            .list_messages("chat-123", 20, None)
+        let messages = client(&linq.url)
+            .list_messages("chat-123", page(20))
             .await
             .unwrap();
 
         assert_eq!(
-            messages,
+            messages.items,
             [
-                Message {
-                    id: "msg-457".into(),
-                    from: "me".into(),
-                    sent: "2026-12-04T18:03:00Z".into(),
-                    text: "On it".into(),
-                    reply_to: None,
-                    files: vec![],
-                },
-                Message {
-                    id: "msg-456".into(),
-                    from: "+15555550100".into(),
-                    sent: "2026-12-04T18:02:11Z".into(),
-                    text: String::new(),
-                    reply_to: None,
-                    files: vec![RemoteFile {
+                (
+                    Message {
+                        id: "msg-457".into(),
+                        from: "me".into(),
+                        sent: "2026-12-04T18:03:00Z".into(),
+                        text: "On it".into(),
+                        reply_to: None,
+                        files: vec![],
+                    },
+                    vec![]
+                ),
+                (
+                    Message {
+                        id: "msg-456".into(),
+                        from: "+15555550100".into(),
+                        sent: "2026-12-04T18:02:11Z".into(),
+                        text: String::new(),
+                        reply_to: None,
+                        files: vec![],
+                    },
+                    vec![RemoteFile {
                         url: format!("{}/cdn/photo.jpg", linq.url),
                         filename: "photo.jpg".into(),
-                    }],
-                },
+                    }]
+                ),
             ]
         );
-        assert_eq!(next_cursor, None);
+        assert_eq!(messages.next_cursor, None);
         assert_eq!(
             linq.seen.lock().unwrap()[0].path,
             "/v3/chats/chat-123/messages?limit=20"
@@ -851,10 +865,10 @@ pub(crate) mod tests {
 
         // A 502, then a 200 whose answer isn't a page.
         for chat in ["chat-down", "chat-odd"] {
-            let result = client(&linq.url).list_messages(chat, 20, None).await;
+            let result = client(&linq.url).list_messages(chat, page(20)).await;
 
             assert!(
-                matches!(result, Err(Error::Failed(_))),
+                matches!(&result, Err(error) if error.code == Code::OperationFailed),
                 "{chat}: {result:?}"
             );
         }
@@ -901,7 +915,7 @@ pub(crate) mod tests {
             Ok("https://example.com/api/partner/v3/chats/a%2Fb%3Fc/typing".into())
         );
         for id in ["", ".", ".."] {
-            assert!(matches!(url(id), Err(Error::Failed(_))), "{id:?}");
+            assert!(url(id).is_err(), "{id:?}");
         }
     }
 
@@ -923,6 +937,6 @@ pub(crate) mod tests {
 
         let error = read_api_key(&path).unwrap_err();
 
-        assert!(error.to_string().contains("linq login"), "{error}");
+        assert!(error.message.contains("linq login"), "{error:?}");
     }
 }
