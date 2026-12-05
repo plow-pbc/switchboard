@@ -3,6 +3,7 @@
 
 mod claude;
 mod delivery;
+mod events;
 mod fake;
 mod install;
 mod installer;

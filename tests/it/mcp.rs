@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use switchboard::mcp::{INSTRUCTIONS, serve};
+use switchboard::mcp::{EVENTS_INSTRUCTIONS, Mode, POLLING_INSTRUCTIONS, serve};
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
@@ -31,14 +31,19 @@ pub fn connect() -> (Agent, DuplexStream, DuplexStream) {
 }
 
 impl Agent {
-    async fn write(&mut self, line: &str) {
+    pub async fn write(&mut self, line: &str) {
         let line = format!("{line}\n");
         self.to_server.write_all(line.as_bytes()).await.unwrap();
     }
 
-    async fn read(&mut self) -> Option<Value> {
+    pub async fn read(&mut self) -> Option<Value> {
         let line = self.from_server.next_line().await.unwrap()?;
         Some(serde_json::from_str(&line).unwrap())
+    }
+
+    /// Close the server's input, as an agent tool does when it exits.
+    pub async fn close(&mut self) {
+        self.to_server.shutdown().await.unwrap();
     }
 
     /// Send a request and return its whole reply.
@@ -53,14 +58,32 @@ impl Agent {
     }
 }
 
-/// Run `test` as an agent talking to a server over `service`.
+/// Run `test` as an agent talking to an agent-mode server over `service`.
 async fn with_server(service: FakeService, test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>)) {
+    with_server_in(Mode::Agent, service, test).await;
+}
+
+/// Run `test` as an agent talking to a server in `mode` over `service`.
+pub async fn with_server_in(
+    mode: Mode,
+    service: FakeService,
+    test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>),
+) {
     let (agent, input, output) = connect();
     let tools = Rc::new(linq_tools(service));
     tokio::select! {
-        served = serve(input, output, tools.clone(), INSTRUCTIONS, |_| {}) => panic!("server stopped: {served:?}"),
+        served = serve(input, output, tools.clone(), mode, |_| {}) => panic!("server stopped: {served:?}"),
         () = test(agent, tools) => {}
     }
+}
+
+/// `params` as a 2026-07-28 request sends them.
+pub fn modern(mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    params
 }
 
 fn one_chat() -> FakeService {
@@ -193,7 +216,7 @@ async fn a_call_still_running_at_end_of_input_is_answered() {
         agent.read().await
     };
     let (served, reply) = tokio::join!(
-        serve(input, output, tools.clone(), INSTRUCTIONS, |_| {}),
+        serve(input, output, tools.clone(), Mode::Agent, |_| {}),
         reply
     );
     served.unwrap();
@@ -215,8 +238,118 @@ async fn a_closed_output_stops_the_server() {
     // `to_server` stays open: the server stops because it can't reply.
     let tools = Rc::new(linq_tools(one_chat()));
     assert!(
-        serve(input, output, tools, INSTRUCTIONS, |_| {})
+        serve(input, output, tools, Mode::Agent, |_| {})
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn bare_mode_answers_server_discover_with_the_events_extension() {
+    with_server_in(Mode::Bare, FakeService::new(), async |mut agent, _| {
+        let reply = agent.request("server/discover", modern(json!({}))).await;
+        let result = &reply["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
+        assert_eq!(
+            result["capabilities"],
+            json!({"tools": {}, "extensions": {"io.modelcontextprotocol/events": {}}})
+        );
+        assert_eq!(result["instructions"], EVENTS_INSTRUCTIONS);
+        assert_eq!(
+            (&result["ttlMs"], &result["cacheScope"]),
+            (&json!(0), &json!("private"))
+        );
+        let server_info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
+        assert_eq!(server_info["name"], "switchboard");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bare_mode_serves_tools_to_a_2026_07_28_client() {
+    with_server_in(Mode::Bare, one_chat(), async |mut agent, tools| {
+        let list = agent.request("tools/list", modern(json!({}))).await;
+        let result = &list["result"];
+        assert_eq!(result["tools"], json!(tools.definitions()));
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["cacheScope"], "private");
+
+        let join =
+            json!({"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}});
+        let joined = agent.request("tools/call", modern(join)).await;
+        let result = &joined["result"];
+        assert_eq!(result["isError"], false, "{joined}");
+        assert_eq!(result["resultType"], "complete");
+        assert!(result["_meta"]["io.modelcontextprotocol/serverInfo"].is_object());
+
+        // The handshake versions still work alongside.
+        let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}});
+        let initialized = agent.request("initialize", params).await;
+        assert_eq!(initialized["result"]["instructions"], POLLING_INSTRUCTIONS);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_2026_07_28_request_must_name_a_version_bare_mode_speaks() {
+    with_server_in(Mode::Bare, FakeService::new(), async |mut agent, _| {
+        let missing = agent.request("server/discover", json!({})).await;
+        assert_eq!(missing["error"]["code"], -32602);
+
+        let mut old = modern(json!({}));
+        old["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2026-01-01");
+        let refused = agent.request("tools/list", old).await;
+        assert_eq!(refused["error"]["code"], -32022);
+        assert_eq!(
+            refused["error"]["data"],
+            json!({"supported": ["2026-07-28"], "requested": "2026-01-01"})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_modes_refuse_2026_07_28_and_events() {
+    with_server(FakeService::new(), async |mut agent, _| {
+        for method in ["server/discover", "events/list", "events/stream"] {
+            let reply = agent.request(method, modern(json!({}))).await;
+            assert_eq!(reply["error"]["code"], -32601, "{method}");
+        }
+        // A request with 2026-07-28 _meta is answered as before.
+        let list = agent.request("tools/list", modern(json!({}))).await;
+        assert_eq!(list["result"].get("resultType"), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_ends_an_open_request_in_bare_mode() {
+    with_server_in(Mode::Bare, one_chat(), async |mut agent, tools| {
+        let release = tools.service().hold_next_call();
+        agent.write(&history_call("held")).await;
+        agent
+            .write(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"held"}}"#)
+            .await;
+        release.notify_one();
+        // The cancelled call never answers: the next line is the ping's.
+        let ping = agent.request("ping", json!({})).await;
+        assert_eq!(ping["result"], json!({}));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_modes_answer_a_cancelled_request_as_before() {
+    with_server(one_chat(), async |mut agent, tools| {
+        let release = tools.service().hold_next_call();
+        agent.write(&history_call("held")).await;
+        agent
+            .write(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"held"}}"#)
+            .await;
+        release.notify_one();
+        assert_eq!(agent.read().await.unwrap()["id"], "held");
+    })
+    .await;
 }

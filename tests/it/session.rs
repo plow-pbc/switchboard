@@ -206,6 +206,27 @@ fn a_folder_without_a_config_serves_the_tools_and_stays_idle() {
     }
 }
 
+#[test]
+fn only_bare_mcp_speaks_2026_07_28() {
+    for agent in [Some("claude"), Some("codex"), None] {
+        let home = new_home(&format!("discover-{}", agent.unwrap_or("bare")));
+        let (mut child, mut stdout) = start_switchboard(&home, agent, "/usr/bin:/bin");
+
+        let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}});
+        let discover = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover",
+            "params": {"_meta": meta}});
+        let reply = request(&mut child, &mut stdout, discover);
+        match agent {
+            None => assert_eq!(reply["result"]["supportedVersions"], json!(["2026-07-28"])),
+            Some(_) => assert_eq!(reply["error"]["code"], -32601, "{agent:?}"),
+        }
+
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success(), "{agent:?}");
+    }
+}
+
 /// A home whose project folder sets up Linq, logged in to the Linq CLI,
 /// with `script` standing in for the CLI. Returns the home and the `PATH`
 /// that finds the stand-in.
