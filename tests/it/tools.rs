@@ -299,7 +299,7 @@ async fn react_adds_and_removes() {
 }
 
 #[tokio::test]
-async fn service_failures_keep_their_code() {
+async fn a_missing_chat_points_to_list_chats() {
     let tools = Tools::new("linq", one_chat());
     let missing = call(
         &tools,
@@ -312,30 +312,6 @@ async fn service_failures_keep_their_code() {
     assert_eq!(
         missing["error"]["next"],
         "Find the chat's id with list_chats."
-    );
-
-    let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
-    for code in [
-        Code::NotSupported,
-        Code::OperationFailed,
-        Code::OutcomeUnknown,
-    ] {
-        tools
-            .service()
-            .fail_next_call(ToolError::new(code, "It failed."));
-        let (body, is_error) = call(&tools, "send", send.clone()).await;
-        assert!(is_error);
-        assert_eq!(body["error"]["code"], code.as_str());
-        assert_eq!(body["error"]["message"], "It failed.");
-    }
-
-    tools
-        .service()
-        .fail_next_call(ToolError::new(Code::OutcomeUnknown, "Timed out."));
-    let unknown = call(&tools, "send", send.clone()).await.0;
-    assert_eq!(
-        unknown["error"]["next"],
-        "Check history to see whether it arrived before sending again."
     );
 }
 
@@ -382,15 +358,25 @@ async fn bad_arguments_are_invalid_argument() {
 #[tokio::test]
 async fn a_service_failure_keeps_its_code() {
     let tools = Tools::new("linq", one_chat());
-    tools
-        .service()
-        .fail_next_call(ToolError::new(Code::OperationFailed, "It failed."));
-    let (body, failed) = call(&tools, "list_chats", json!({})).await;
-    assert!(failed);
-    assert_eq!(
-        body,
-        json!({"error": {"code": "operation_failed", "message": "It failed."}})
-    );
+    let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+    let retry = "Check history to see whether it arrived before sending again.";
+    for (tool, arguments, code, next) in [
+        ("list_chats", json!({}), Code::OperationFailed, None),
+        ("send", send.clone(), Code::NotSupported, None),
+        ("send", send.clone(), Code::OperationFailed, None),
+        ("send", send, Code::OutcomeUnknown, Some(retry)),
+    ] {
+        tools
+            .service()
+            .fail_next_call(ToolError::new(code, "It failed."));
+        let (body, failed) = call(&tools, tool, arguments).await;
+        assert!(failed);
+        let mut error = json!({"code": code.as_str(), "message": "It failed."});
+        if let Some(next) = next {
+            error["next"] = json!(next);
+        }
+        assert_eq!(body, json!({ "error": error }), "{tool}");
+    }
 }
 
 #[tokio::test]
