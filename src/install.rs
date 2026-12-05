@@ -4,7 +4,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 /// switchboard's Claude Code plugin, a marketplace of one plugin, as files
 /// relative to the folder it is written to.
@@ -27,15 +27,19 @@ const CLAUDE_PLUGIN: [(&str, &str); 4] = [
     ),
 ];
 
+/// The Claude Code commands that remove switchboard's MCP server and plugin
+/// from the current folder: install runs them too, before adding.
+const MCP_REMOVE: &str = "mcp remove --scope local switchboard";
+const PLUGIN_UNINSTALL: &str = "plugin uninstall --scope local switchboard@switchboard";
+
 /// Register switchboard's MCP server and plugin with Claude Code for the
 /// current folder. `claude` is the Claude Code CLI to run, `switchboard` this
 /// binary, and `plugin` the folder to write the plugin to.
 pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::Result<()> {
-    // Removed first so a reinstall points at this binary; absent is fine.
-    let _ = run(claude, "mcp remove -s local switchboard");
-    let mut add = Command::new(claude);
-    add.args(["mcp", "add", "-s", "local", "switchboard", "--"]);
-    check(add.arg(switchboard).args(["mcp", "claude"]))?;
+    // Removed first so a reinstall points at this binary.
+    remove(&mut cli(claude, MCP_REMOVE))?;
+    let add = &mut cli(claude, "mcp add --scope local switchboard --");
+    run(add.arg(switchboard).args(["mcp", "claude"]))?;
 
     for (path, text) in CLAUDE_PLUGIN {
         let path = plugin.join(path);
@@ -43,23 +47,24 @@ pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::R
         fs::write(path, text)?;
     }
     // Claude Code installs its own copy of a plugin, so the old copy goes
-    // first; absent is fine.
-    let _ = run(claude, "plugin uninstall -s local switchboard@switchboard");
-    let add = ["plugin", "marketplace", "add", "--scope", "local"];
-    check(Command::new(claude).args(add).arg(plugin))?;
-    run(claude, "plugin install -s local switchboard@switchboard")
+    // first.
+    remove(&mut cli(claude, PLUGIN_UNINSTALL))?;
+    run(cli(claude, "plugin marketplace add --scope local").arg(plugin))?;
+    run(&mut cli(
+        claude,
+        "plugin install --scope local switchboard@switchboard",
+    ))
 }
 
 /// Remove switchboard's MCP server and plugin from Claude Code for the
-/// current folder. Each step runs even if an earlier one fails, since there
-/// may be nothing to remove.
-pub fn uninstall_claude(claude: &Path) {
-    let _ = run(claude, "mcp remove -s local switchboard");
-    let _ = run(claude, "plugin uninstall -s local switchboard@switchboard");
-    let _ = run(
+/// current folder.
+pub fn uninstall_claude(claude: &Path) -> io::Result<()> {
+    remove(&mut cli(claude, MCP_REMOVE))?;
+    remove(&mut cli(claude, PLUGIN_UNINSTALL))?;
+    remove(&mut cli(
         claude,
         "plugin marketplace remove --scope local switchboard",
-    );
+    ))
 }
 
 /// Register switchboard's MCP server with Codex for every folder of this
@@ -67,36 +72,42 @@ pub fn uninstall_claude(claude: &Path) {
 /// already there. `codex` is the Codex CLI to run and `switchboard` this
 /// binary.
 pub fn install_codex(codex: &Path, switchboard: &Path) -> io::Result<()> {
-    let mut add = Command::new(codex);
-    add.args(["mcp", "add", "switchboard", "--"]);
-    check(add.arg(switchboard).args(["mcp", "codex"]))
+    let add = &mut cli(codex, "mcp add switchboard --");
+    run(add.arg(switchboard).args(["mcp", "codex"]))
 }
 
 /// Remove switchboard's MCP server from Codex. Codex's CLI succeeds when
 /// there is nothing to remove.
 pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
-    run(codex, "mcp remove switchboard")
+    run(&mut cli(codex, "mcp remove switchboard"))
 }
 
-/// Run `program` with `args`, a list of words separated by spaces.
-fn run(program: &Path, args: &str) -> io::Result<()> {
-    check(Command::new(program).args(args.split(' ')))
+/// A command running `program` with `words`, separated by spaces. A path,
+/// which may hold a space, is added with `arg`.
+fn cli(program: &Path, words: &str) -> Command {
+    let mut command = Command::new(program);
+    command.args(words.split(' '));
+    command
 }
 
-/// Run `command`, failing if it exits unsuccessfully. Its output goes to
-/// ours, so the person running the install sees what the CLI says.
-fn check(command: &mut Command) -> io::Result<()> {
-    let status = command.status()?;
-    if status.success() {
-        return Ok(());
+/// Run `command`, failing if it can't start or exits unsuccessfully. Its
+/// output goes to ours, so the person installing sees what the CLI says.
+fn run(command: &mut Command) -> io::Result<()> {
+    let status = start(command)?;
+    if !status.success() {
+        return Err(io::Error::other(format!("{command:?} failed ({status})")));
     }
-    let args: Vec<_> = command
-        .get_args()
-        .map(|arg| arg.to_string_lossy())
-        .collect();
-    Err(io::Error::other(format!(
-        "`{} {}` failed ({status})",
-        command.get_program().to_string_lossy(),
-        args.join(" ")
-    )))
+    Ok(())
+}
+
+/// Run a removal, which exits unsuccessfully when there is nothing to
+/// remove: only failing to start it is an error.
+fn remove(command: &mut Command) -> io::Result<()> {
+    start(command).map(drop)
+}
+
+fn start(command: &mut Command) -> io::Result<ExitStatus> {
+    let program = command.get_program().to_owned();
+    let status = command.status();
+    status.map_err(|e| io::Error::new(e.kind(), format!("can't run {program:?}: {e}")))
 }

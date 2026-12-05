@@ -46,11 +46,11 @@ fn install_registers_the_server_and_the_plugin() {
     assert_eq!(
         calls(&folder),
         format!(
-            "mcp remove -s local switchboard\n\
-             mcp add -s local switchboard -- /bin/switchboard mcp claude\n\
-             plugin uninstall -s local switchboard@switchboard\n\
+            "mcp remove --scope local switchboard\n\
+             mcp add --scope local switchboard -- /bin/switchboard mcp claude\n\
+             plugin uninstall --scope local switchboard@switchboard\n\
              plugin marketplace add --scope local {}\n\
-             plugin install -s local switchboard@switchboard\n",
+             plugin install --scope local switchboard@switchboard\n",
             plugin.display()
         )
     );
@@ -70,17 +70,17 @@ fn a_failed_step_stops_the_install() {
     write_script(&claude, "#!/bin/sh\nexit 1\n");
     let error = install_claude(&claude, Path::new("/bin/switchboard"), &folder.join("p"));
     let error = error.unwrap_err().to_string();
-    assert!(error.contains("mcp add -s local switchboard"), "{error}");
+    assert!(error.contains(r#""mcp" "add""#), "{error}");
 }
 
 #[test]
 fn uninstall_removes_both_even_when_one_is_missing() {
     let (claude, folder) = fake_claude("uninstall");
-    uninstall_claude(&claude);
+    uninstall_claude(&claude).unwrap();
     assert_eq!(
         calls(&folder),
-        "mcp remove -s local switchboard\n\
-         plugin uninstall -s local switchboard@switchboard\n\
+        "mcp remove --scope local switchboard\n\
+         plugin uninstall --scope local switchboard@switchboard\n\
          plugin marketplace remove --scope local switchboard\n"
     );
 }
@@ -111,5 +111,22 @@ fn codex_install_and_uninstall_go_through_its_cli() {
 fn a_failing_codex_cli_fails_the_install() {
     let (codex, _) = fake_codex("failed-codex", 1);
     let error = install_codex(&codex, Path::new("/bin/switchboard")).unwrap_err();
-    assert!(error.to_string().contains("mcp add switchboard"), "{error}");
+    assert!(error.to_string().contains(r#""mcp" "add""#), "{error}");
+}
+
+#[test]
+fn uninstall_fails_when_the_agent_cli_cannot_run() {
+    for agent in ["claude", "codex"] {
+        let uninstall = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+            .args(["uninstall", agent])
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&uninstall.stderr);
+        assert!(!uninstall.status.success(), "{agent}: {stderr}");
+        assert!(
+            stderr.contains(&format!("can't run \"{agent}\"")),
+            "{stderr}"
+        );
+    }
 }
