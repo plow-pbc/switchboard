@@ -119,8 +119,8 @@ Every chat service exposes the same six MCP tools:
   one folder wait for the first tool call to bind.
 - **Delivery and catch-up.** First-time texters aren't delivered until an agent
   finds the chat via `list_chats` and calls `join`. Catch-up after downtime
-  reads only the latest ~50 messages per joined chat; dropped relay events or
-  silent listener reconnects recover only on restart. `SIGKILL` or power loss
+  reads only the latest ~50 messages per joined chat, and a catch-up every two
+  minutes delivers messages the Linq listener missed. `SIGKILL` or power loss
   can leave a stale Linq webhook, and reloading a plugin mid-delivery can show
   a message twice.
 - **Config and service quirks.** `join` and `leave` rewrite `switchboard.toml`

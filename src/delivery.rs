@@ -96,7 +96,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         loop {
             match self.service.receive().await {
                 Inbound::Message { chat_id, message } => self.arrived(&chat_id, &message).await,
-                Inbound::Reconnected => self.catch_up().await,
+                Inbound::CatchUp => self.catch_up().await,
             }
         }
     }
@@ -176,16 +176,16 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         Some(record.joined.clone())
     }
 
-    /// Deliver a message if it wakes the agent. Whether its chat is still
-    /// joined is checked last thing before the wake: the chat may have been
-    /// left while an earlier wake or a service call waited.
+    /// Deliver a message if it wakes the agent. That is checked before the
+    /// service is asked whether the chat is a group, since a catch-up sees
+    /// mostly messages already delivered, and again last thing before the
+    /// wake: the chat may have been left while a service call waited.
     async fn deliver_if_new(&mut self, chat_id: &str, message: &Message) {
-        let group = self.is_group(chat_id).await;
-        let Some(joined) = self.joined_at(chat_id) else {
+        if !self.is_new(chat_id, message) {
             return;
-        };
-        let delivered = self.records[chat_id].delivered.contains(&message.id);
-        if message.from == "me" || instant(&message.sent) < instant(&joined) || delivered {
+        }
+        let group = self.is_group(chat_id).await;
+        if !self.is_new(chat_id, message) {
             return;
         }
         let wake = wake::render(&self.provider, chat_id, group, message);
@@ -198,6 +198,16 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         if taken {
             self.mark_delivered(chat_id, &message.id);
         }
+    }
+
+    /// Whether a message wakes the agent: it is from someone else, in a
+    /// joined chat, sent no earlier than the join, and not delivered yet.
+    fn is_new(&mut self, chat_id: &str, message: &Message) -> bool {
+        let Some(joined) = self.joined_at(chat_id) else {
+            return false;
+        };
+        let delivered = self.records[chat_id].delivered.contains(&message.id);
+        message.from != "me" && instant(&message.sent) >= instant(&joined) && !delivered
     }
 
     fn mark_delivered(&mut self, chat_id: &str, message_id: &str) {

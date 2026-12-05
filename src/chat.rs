@@ -98,9 +98,10 @@ pub async fn newer_than<T>(
 pub enum Inbound {
     /// A new message, its attachments already downloaded.
     Message { chat_id: String, message: Message },
-    /// The connection to the service was lost and is back: messages may
-    /// have been missed, so the caller reads recent history to catch up.
-    Reconnected,
+    /// Messages may have been missed, so the caller reads recent history to
+    /// catch up: the connection to the service was lost and is back, or may
+    /// have stopped delivering without saying so.
+    CatchUp,
 }
 
 /// A chat service. Each method is something another chat API, such as
