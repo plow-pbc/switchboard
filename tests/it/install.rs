@@ -13,13 +13,9 @@ fn fake_claude(test: &str) -> (PathBuf, PathBuf) {
     let folder = std::env::temp_dir().join(format!("switchboard-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
-    let log = folder.join("calls.log");
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> {}\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") exit 1;; esac\n",
-        log.display()
-    );
+    let script = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") exit 1;; esac\n";
     let claude = folder.join("claude");
-    write_script(&claude, &script);
+    write_script(&claude, script);
     (claude, folder)
 }
 
@@ -93,11 +89,8 @@ fn uninstall_removes_both_even_when_one_is_missing() {
 /// is given in `calls.log` and exits with `status`.
 fn fake_codex(test: &str, status: u8) -> (PathBuf, PathBuf) {
     let (codex, folder) = fake_claude(test);
-    let log = folder.join("calls.log");
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> {}\nexit {status}\n",
-        log.display()
-    );
+    let script =
+        format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\nexit {status}\n");
     write_script(&codex, &script);
     (codex, folder)
 }
