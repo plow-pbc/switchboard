@@ -164,6 +164,7 @@ impl ChatService for FakeService {
         text: Option<&str>,
         reply_to: Option<&str>,
         files: &[PathBuf],
+        _effect: Option<&str>,
     ) -> Result<String, ToolError> {
         self.start_call().await?;
         self.with_chat(chat_id, |chat| {

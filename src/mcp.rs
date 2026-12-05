@@ -17,7 +17,7 @@ use crate::chat::ChatService;
 use crate::tools::Tools;
 
 /// What the agent is told about switchboard when it connects.
-const INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). A <switchboard> tag is a real person's message in a joined chat; copy its provider and chat_id when acting. Answer in that chat with send; senders never see terminal output (in groups, answer only when addressed). Write short plain text, no Markdown. <file path> is a saved attachment to read; <file error> couldn't download. When asked to text someone (e.g. \"text me if you get stuck\"), find the chat with list_chats, then send. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
+const INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). A <switchboard> tag is a real person's message in a joined chat; copy its provider and chat_id when acting. Answer in that chat with send; senders never see terminal output (in groups, answer only when addressed). Keep messages brief, like texts. <file path> is a saved attachment to read; <file error> couldn't download. When asked to text someone (e.g. \"text me if you get stuck\"), find the chat with list_chats, then send. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
 
 /// The MCP versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];

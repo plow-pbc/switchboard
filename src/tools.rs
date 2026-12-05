@@ -51,7 +51,27 @@ struct SendArgs {
     reply_to: Option<String>,
     #[serde(default)]
     files: Vec<PathBuf>,
+    effect: Option<String>,
 }
+
+/// iMessage's screen and bubble effects, which `send` can add.
+const EFFECTS: [&str; 15] = [
+    "confetti",
+    "fireworks",
+    "lasers",
+    "sparkles",
+    "celebration",
+    "hearts",
+    "love",
+    "balloons",
+    "happy_birthday",
+    "echo",
+    "spotlight",
+    "slam",
+    "loud",
+    "gentle",
+    "invisible",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,7 +159,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send plain text or local files to a chat; returns message_id.",
+                "Send Markdown text or local files; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -147,6 +167,7 @@ impl<S: ChatService> Tools<S> {
                     // agent tools refuse a schema with a top-level anyOf.
                     "text": {"type": "string", "description": "Required unless files are given."},
                     "files": {"type": "array", "items": string, "description": "Absolute paths of local files. Required unless text is given."},
+                    "effect": {"type": "string", "enum": EFFECTS, "description": "iMessage-only screen or bubble effect; use sparingly."},
                 }),
                 &["provider", "chat_id"],
                 &remote,
@@ -236,9 +257,14 @@ impl<S: ChatService> Tools<S> {
                 path.display()
             )));
         }
+        let effect = args.effect.as_deref();
+        if let Some(effect) = effect.filter(|effect| !EFFECTS.contains(effect)) {
+            return Err(invalid(format!("{effect} is not an effect.")));
+        }
+        let (reply_to, files) = (args.reply_to.as_deref(), &args.files);
         let sent = self
             .service
-            .send(&args.chat_id, text, args.reply_to.as_deref(), &args.files);
+            .send(&args.chat_id, text, reply_to, files, effect);
         let message_id = sent.await.map_err(|error| match error.code {
             Code::OutcomeUnknown => {
                 error.with_next("Check history to see whether it arrived before sending again.")
