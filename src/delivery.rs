@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::agent::AgentTool;
 use crate::chat::{ChatService, Inbound, Message, Page};
@@ -255,39 +256,23 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
 
 /// The current time as an RFC 3339 timestamp in UTC, such as
 /// `2026-12-04T18:02:11Z`: the form chat services stamp messages with.
-pub fn now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    timestamp(seconds)
-}
-
-/// Format seconds since 1970 as RFC 3339, turning days into a date with
-/// Howard Hinnant's `civil_from_days`, which counts in 400-year eras of
-/// 146,097 days, each year starting in March so leap days fall last.
-fn timestamp(seconds: u64) -> String {
-    let (days, second) = (seconds / 86_400, seconds % 86_400);
-    let days = days + 719_468; // from 0000-03-01 instead of 1970-01-01
-    let (era, day_of_era) = (days / 146_097, days % 146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = (month_from_march + 2) % 12 + 1;
-    let year = era * 400 + year_of_era + u64::from(month <= 2);
-    let (hour, minute, second) = (second / 3_600, second % 3_600 / 60, second % 60);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+fn now() -> String {
+    // Whole seconds, so the timestamp has no fraction.
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0);
+    let now = now.expect("0 is a valid nanosecond");
+    now.format(&Rfc3339)
+        .expect("a UTC time formats as RFC 3339")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp;
-
     #[test]
-    fn timestamps_are_rfc_3339() {
-        assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
-        assert_eq!(timestamp(951_868_799), "2000-02-29T23:59:59Z");
-        assert_eq!(timestamp(1_796_407_331), "2026-12-04T18:02:11Z");
+    fn now_is_in_whole_seconds_utc() {
+        let now = super::now();
+        assert_eq!(
+            (now.len(), &now[10..11], &now[19..]),
+            (20, "T", "Z"),
+            "{now}"
+        );
     }
 }
