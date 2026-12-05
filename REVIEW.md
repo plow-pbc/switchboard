@@ -15,7 +15,7 @@ every reviewer and is not restated here.
   verbatim.
 - **No security model by design:** switchboard runs with the user's own
   authority and adds no auth, trust or approval steps; don't ask for them.
-  List the exposure under the spec's Known limits instead.
+  Record the exposure as a known limit instead.
 
 ## What good code looks like here
 
