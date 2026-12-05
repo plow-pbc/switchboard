@@ -2,6 +2,7 @@
 //! service and the helpers below.
 
 mod claude;
+mod delivery;
 mod fake;
 mod install;
 mod mcp;

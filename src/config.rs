@@ -4,6 +4,10 @@
 //! ```toml
 //! [linq]
 //! joined = ["chat-123", "chat-456"]
+//!
+//! [linq.joined_at]
+//! chat-123 = "2026-12-04T18:00:00Z"
+//! chat-456 = "2026-12-04T18:05:00Z"
 //! ```
 //!
 //! `join` and `leave` rewrite the file at once, so joins survive a restart.
@@ -14,6 +18,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Code, ToolError};
 
@@ -33,6 +39,10 @@ pub struct Config {
 struct Provider {
     #[serde(default)]
     joined: Vec<String>,
+    /// When each chat was joined, as an RFC 3339 timestamp. A chat added to
+    /// `joined` by hand has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    joined_at: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -64,36 +74,49 @@ impl Config {
         self.providers.keys().map(String::as_str).collect()
     }
 
+    /// The chats joined on `provider`; none if it isn't configured.
+    pub fn joined_chats(&self, provider: &str) -> &[String] {
+        self.providers.get(provider).map_or(&[], |p| &p.joined)
+    }
+
+    /// When a chat was joined, if `join` recorded it.
+    pub fn joined_at(&self, provider: &str, chat_id: &str) -> Option<&str> {
+        let provider = self.providers.get(provider)?;
+        provider.joined_at.get(chat_id).map(String::as_str)
+    }
+
     pub fn is_joined(&self, provider: &str, chat_id: &str) -> bool {
         self.providers
             .get(provider)
             .is_some_and(|p| p.joined.iter().any(|id| id == chat_id))
     }
 
-    /// Join a chat and save. Joining a joined chat changes nothing.
-    pub fn join(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
-        let mut joined = self.joined(provider)?.clone();
-        if joined.iter().any(|id| id == chat_id) {
+    /// Join a chat at `at` (an RFC 3339 timestamp, usually [`now`]) and
+    /// save. Joining a joined chat changes nothing.
+    pub fn join(&mut self, provider: &str, chat_id: &str, at: &str) -> Result<(), ToolError> {
+        let mut chats = self.provider(provider)?.clone();
+        if chats.joined.iter().any(|id| id == chat_id) {
             return Ok(());
         }
-        joined.push(chat_id.to_owned());
-        self.save(provider, joined)
+        chats.joined.push(chat_id.to_owned());
+        chats.joined_at.insert(chat_id.to_owned(), at.to_owned());
+        self.save(provider, chats)
     }
 
     /// Leave a chat and save. Leaving a chat not joined changes nothing.
     pub fn leave(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
-        let mut joined = self.joined(provider)?.clone();
-        let before = joined.len();
-        joined.retain(|id| id != chat_id);
-        if joined.len() == before {
+        let mut chats = self.provider(provider)?.clone();
+        let before = chats.joined.len();
+        chats.joined.retain(|id| id != chat_id);
+        if chats.joined.len() == before {
             return Ok(());
         }
-        self.save(provider, joined)
+        chats.joined_at.remove(chat_id);
+        self.save(provider, chats)
     }
 
-    fn joined(&self, provider: &str) -> Result<&Vec<String>, ToolError> {
-        let found = self.providers.get(provider).map(|p| &p.joined);
-        found.ok_or_else(|| {
+    fn provider(&self, provider: &str) -> Result<&Provider, ToolError> {
+        self.providers.get(provider).ok_or_else(|| {
             ToolError::new(
                 Code::InvalidArgument,
                 format!("{provider} is not a provider in {FILE_NAME}."),
@@ -101,13 +124,13 @@ impl Config {
         })
     }
 
-    /// Save the file with `provider`'s joined chats replaced, then use the
-    /// new state. A failed save leaves the state and the file as they were:
-    /// the new text goes to a temporary file that then replaces the old one.
-    fn save(&mut self, provider: &str, joined: Vec<String>) -> Result<(), ToolError> {
+    /// Save the file with `provider`'s chats replaced, then use the new
+    /// state. A failed save leaves the state and the file as they were: the
+    /// new text goes to a temporary file that then replaces the old one.
+    fn save(&mut self, provider: &str, chats: Provider) -> Result<(), ToolError> {
         let mut providers = self.providers.clone();
-        providers.insert(provider.to_owned(), Provider { joined });
-        let text = toml::to_string(&providers).expect("a map of string lists is valid TOML");
+        providers.insert(provider.to_owned(), chats);
+        let text = toml::to_string(&providers).expect("maps of strings are valid TOML");
         let temp = self.path.with_extension("toml.tmp");
         let written = fs::write(&temp, text).and_then(|()| fs::rename(&temp, &self.path));
         written.map_err(|e| {
@@ -119,6 +142,16 @@ impl Config {
         self.providers = providers;
         Ok(())
     }
+}
+
+/// The current time as an RFC 3339 timestamp in UTC, such as
+/// `2026-12-04T18:02:11Z`: the form chat services stamp messages with.
+pub fn now() -> String {
+    // Whole seconds, so the timestamp has no fraction.
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0);
+    let now = now.expect("0 is a valid nanosecond");
+    now.format(&Rfc3339)
+        .expect("a UTC time formats as RFC 3339")
 }
 
 #[cfg(test)]
@@ -146,20 +179,27 @@ mod tests {
     fn joins_survive_a_restart() {
         let path = config_file("restart", "[linq]\n");
         let mut config = Config::load(&path).unwrap();
-        config.join("linq", "chat-123").unwrap();
-        config.join("linq", "chat-456").unwrap();
+        config
+            .join("linq", "chat-123", "2026-12-04T18:00:00Z")
+            .unwrap();
+        config
+            .join("linq", "chat-456", "2026-12-04T18:05:00Z")
+            .unwrap();
         config.leave("linq", "chat-123").unwrap();
 
         let restarted = Config::load(&path).unwrap();
         assert!(!restarted.is_joined("linq", "chat-123"));
+        assert_eq!(restarted.joined_at("linq", "chat-123"), None);
         assert!(restarted.is_joined("linq", "chat-456"));
+        let joined_at = restarted.joined_at("linq", "chat-456");
+        assert_eq!(joined_at, Some("2026-12-04T18:05:00Z"));
     }
 
     #[test]
     fn join_and_leave_are_idempotent() {
         let path = config_file("idempotent", "[linq]\njoined = [\"chat-123\"]\n");
         let mut config = Config::load(&path).unwrap();
-        config.join("linq", "chat-123").unwrap();
+        config.join("linq", "chat-123", &now()).unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "[linq]\njoined = [\"chat-123\"]\n"
@@ -174,7 +214,7 @@ mod tests {
     fn an_unconfigured_provider_is_an_invalid_argument() {
         let path = config_file("unknown", "[linq]\n");
         let mut config = Config::load(&path).unwrap();
-        let error = config.join("slack", "chat-123").unwrap_err();
+        let error = config.join("slack", "chat-123", &now()).unwrap_err();
         assert_eq!(error.code, Code::InvalidArgument);
     }
 
@@ -193,8 +233,18 @@ mod tests {
         let path = config_file("failed-save", "[linq]\n");
         let mut config = Config::load(&path).unwrap();
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        let error = config.join("linq", "chat-123").unwrap_err();
+        let error = config.join("linq", "chat-123", &now()).unwrap_err();
         assert_eq!(error.code, Code::OperationFailed);
         assert!(!config.is_joined("linq", "chat-123"));
+    }
+
+    #[test]
+    fn now_is_in_whole_seconds_utc() {
+        let now = now();
+        assert_eq!(
+            (now.len(), &now[10..11], &now[19..]),
+            (20, "T", "Z"),
+            "{now}"
+        );
     }
 }

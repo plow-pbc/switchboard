@@ -114,6 +114,19 @@ impl FakeService {
     }
 }
 
+/// A message from someone else in the tests' usual form; a test changes the
+/// fields it cares about with `Message { field, ..message(id, text) }`.
+pub fn message(id: &str, text: &str) -> Message {
+    Message {
+        id: id.to_owned(),
+        from: "+1 555 0100".to_owned(),
+        sent: "2026-12-04T18:02:11Z".to_owned(),
+        text: text.to_owned(),
+        reply_to: None,
+        files: Vec::new(),
+    }
+}
+
 fn unknown_cursor(cursor: &str) -> ToolError {
     ToolError::new(Code::InvalidArgument, format!("Unknown cursor {cursor}."))
 }
@@ -228,21 +241,6 @@ impl ChatService for FakeService {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn message(id: &str, text: &str) -> Message {
-        message_at(id, text, "2026-12-04T18:02:11Z")
-    }
-
-    fn message_at(id: &str, text: &str, sent: &str) -> Message {
-        Message {
-            id: id.to_owned(),
-            from: "+1 555 0100".to_owned(),
-            sent: sent.to_owned(),
-            text: text.to_owned(),
-            reply_to: None,
-            files: Vec::new(),
-        }
-    }
 
     fn page(limit: usize, cursor: Option<&str>) -> Page {
         Page {
@@ -368,10 +366,11 @@ mod tests {
     async fn a_reply_is_the_newest_message_with_its_own_id() {
         let service = FakeService::new();
         service.add_chat("chat-123", None, false);
-        service.push(
-            "chat-123",
-            message_at("sent-1", "hi", "2026-12-04T18:05:00Z"),
-        );
+        let sent_at_five = Message {
+            sent: "2026-12-04T18:05:00Z".to_owned(),
+            ..message("sent-1", "hi")
+        };
+        service.push("chat-123", sent_at_five);
         let reply = service
             .send("chat-123", Some("ok"), None, &[])
             .await

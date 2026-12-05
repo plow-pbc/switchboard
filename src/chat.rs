@@ -103,7 +103,8 @@ pub trait ChatService {
     ) -> Result<(), ToolError>;
 
     /// One page of a chat's messages, newest page first, each page oldest
-    /// message first. Attachments not already downloaded are `Unavailable`.
+    /// message first. Attachments are downloaded if they weren't already;
+    /// one that can't be is `Unavailable`.
     ///
     /// Slack: `conversations.history` passing `cursor` through, the page
     /// reversed to oldest first.
