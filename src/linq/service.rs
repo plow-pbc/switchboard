@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::client::{Chat, Client, Error};
+use super::client::Client;
 use super::listener::Listener;
-use super::message::{Message, RemoteFile};
-use crate::chat::{self, Attachment, ChatService, Inbound, Listing, Page, instant};
-use crate::error::{Code, ToolError};
+use super::message::{Received, RemoteFile};
+use crate::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant};
+use crate::error::ToolError;
 
 /// How long to wait before starting the listener again after it exits, so a
 /// CLI that fails at once doesn't spin.
@@ -32,7 +32,7 @@ pub struct LinqService {
 impl LinqService {
     /// Connect with the Linq CLI's API key and start its webhook listener.
     pub async fn start(downloads: PathBuf) -> Result<LinqService, String> {
-        let client = Client::from_cli_config().map_err(|error| error.to_string())?;
+        let client = Client::from_cli_config().map_err(|error| error.message)?;
         LinqService::with(client, "linq", downloads).await
     }
 
@@ -73,17 +73,22 @@ impl LinqService {
     /// A message's attachments, downloading any not saved yet: a message
     /// first read from history may never have come in live. A download that
     /// fails leaves that attachment unavailable.
-    async fn attachments(&self, chat_id: &str, message: &Message) -> Vec<Attachment> {
-        let mut files = Vec::new();
-        for (index, file) in message.files.iter().enumerate() {
-            let path = self.download_path(chat_id, &message.id, index, file);
-            files.push(if path.exists() {
+    async fn attachments(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        files: &[RemoteFile],
+    ) -> Vec<Attachment> {
+        let mut attachments = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let path = self.download_path(chat_id, message_id, index, file);
+            attachments.push(if path.exists() {
                 Attachment::Downloaded(path)
             } else {
-                self.download(chat_id, &message.id, index, file).await
+                self.download(chat_id, message_id, index, file).await
             });
         }
-        files
+        attachments
     }
 
     async fn download(
@@ -96,8 +101,12 @@ impl LinqService {
         let path = self.download_path(chat_id, message_id, index, file);
         let folder = path.parent().expect("a download path has a folder");
         let downloaded = match std::fs::create_dir_all(folder) {
-            Ok(()) => self.client.download(&file.url, &path).await,
-            Err(error) => Err(Error::Failed(error.to_string())),
+            Ok(()) => self
+                .client
+                .download(&file.url, &path)
+                .await
+                .map_err(|error| error.message),
+            Err(error) => Err(error.to_string()),
         };
         match downloaded {
             Ok(()) => Attachment::Downloaded(path),
@@ -111,12 +120,7 @@ impl LinqService {
 
 impl ChatService for LinqService {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
-        let (items, next_cursor) = self
-            .client
-            .list_chats(page.limit, page.cursor.as_deref())
-            .await
-            .map_err(tool_error)?;
-        Ok(Listing { items, next_cursor })
+        self.client.list_chats(page).await
     }
 
     async fn send(
@@ -126,8 +130,7 @@ impl ChatService for LinqService {
         reply_to: Option<&str>,
         files: &[PathBuf],
     ) -> Result<String, ToolError> {
-        let sent = self.client.send(chat_id, text, reply_to, files).await;
-        sent.map_err(tool_error)
+        self.client.send(chat_id, text, reply_to, files).await
     }
 
     /// Linq reacts by message id alone, so `chat_id` is not used.
@@ -138,32 +141,28 @@ impl ChatService for LinqService {
         emoji: &str,
         remove: bool,
     ) -> Result<(), ToolError> {
-        let reacted = self.client.react(message_id, emoji, remove).await;
-        reacted.map_err(tool_error)
+        self.client.react(message_id, emoji, remove).await
     }
 
-    async fn history(
-        &self,
-        chat_id: &str,
-        page: Page,
-    ) -> Result<Listing<chat::Message>, ToolError> {
-        let (mut messages, next_cursor) = self
-            .client
-            .list_messages(chat_id, page.limit, page.cursor.as_deref())
-            .await
-            .map_err(tool_error)?;
+    async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
+        let mut listing = self.client.list_messages(chat_id, page).await?;
         // Oldest first, whatever order Linq returns.
-        messages.sort_by_key(|m| (instant(&m.sent), m.id.clone()));
+        listing
+            .items
+            .sort_by_key(|(message, _)| (instant(&message.sent), message.id.clone()));
         let mut items = Vec::new();
-        for message in messages {
-            let files = self.attachments(chat_id, &message).await;
-            items.push(chat_message(message, files));
+        for (mut message, files) in listing.items {
+            message.files = self.attachments(chat_id, &message.id, &files).await;
+            items.push(message);
         }
-        Ok(Listing { items, next_cursor })
+        Ok(Listing {
+            items,
+            next_cursor: listing.next_cursor,
+        })
     }
 
     async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
-        self.client.start_typing(chat_id).await.map_err(tool_error)
+        self.client.start_typing(chat_id).await
     }
 
     /// When the listener's CLI exits, it is started again and the caller is
@@ -171,10 +170,13 @@ impl ChatService for LinqService {
     async fn receive(&self) -> Inbound {
         let mut listener = self.listener.lock().await;
         loop {
-            if let Some(received) = listener.next().await {
-                let files = self.attachments(&received.chat_id, &received.message).await;
-                let message = chat_message(received.message, files);
-                let chat_id = received.chat_id;
+            if let Some(Received {
+                chat_id,
+                mut message,
+                files,
+            }) = listener.next().await
+            {
+                message.files = self.attachments(&chat_id, &message.id, &files).await;
                 return Inbound::Message { chat_id, message };
             }
             tokio::time::sleep(RESTART_DELAY).await;
@@ -186,25 +188,6 @@ impl ChatService for LinqService {
                 Err(error) => eprintln!("switchboard: couldn't restart the Linq listener: {error}"),
             }
         }
-    }
-}
-
-fn chat_message(message: Message, files: Vec<Attachment>) -> chat::Message {
-    chat::Message {
-        id: message.id,
-        from: message.from,
-        sent: message.sent,
-        text: message.text,
-        reply_to: message.reply_to,
-        files,
-    }
-}
-
-fn tool_error(error: Error) -> ToolError {
-    match error {
-        Error::Failed(message) => ToolError::new(Code::OperationFailed, message),
-        Error::OutcomeUnknown(message) => ToolError::new(Code::OutcomeUnknown, message)
-            .with_next("Check history before trying again."),
     }
 }
 
@@ -340,22 +323,5 @@ mod tests {
             assert_eq!(history.items[0].files, files, "{name}");
             assert!(photo.exists(), "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_send_with_an_unknown_outcome_says_to_check_history() {
-        let api = fake_api(StatusCode::BAD_GATEWAY).await;
-        let (service, _) = service("send", &api.url, &format!("{LISTENING}\nsleep 5")).await;
-
-        let error = service
-            .send("chat-123", Some("hi"), None, &[])
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.code, Code::OutcomeUnknown);
-        assert_eq!(
-            error.next.as_deref(),
-            Some("Check history before trying again.")
-        );
     }
 }

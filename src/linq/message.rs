@@ -6,18 +6,7 @@
 
 use serde::Deserialize;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Message {
-    /// Unique within its chat.
-    pub id: String,
-    /// The sender's handle, or `"me"` for the connected account.
-    pub from: String,
-    /// When it was sent, as Linq's RFC 3339 timestamp.
-    pub sent: String,
-    pub text: String,
-    pub reply_to: Option<String>,
-    pub files: Vec<RemoteFile>,
-}
+use crate::chat::Message;
 
 /// An attachment still on Linq's servers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,11 +15,13 @@ pub struct RemoteFile {
     pub filename: String,
 }
 
-/// A new message in a chat, from a `message.received` event.
+/// A new message in a chat, from a `message.received` event. Its
+/// attachments are still on Linq's servers, so `message.files` is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     pub chat_id: String,
     pub message: Message,
+    pub files: Vec<RemoteFile>,
 }
 
 /// Read the body of one event forwarded by `linq webhooks listen`. Returns
@@ -61,9 +52,11 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
     let mut message = data.message;
     // Fall back to when the event was created if the message has no time.
     message.created_at = message.created_at.or(event.created_at);
+    let (message, files) = message.into_message()?;
     Some(Received {
         chat_id: data.chat?.id?,
-        message: message.into_message()?,
+        message,
+        files,
     })
 }
 
@@ -102,7 +95,9 @@ struct ReplyTo {
 }
 
 impl LinqMessage {
-    pub(super) fn into_message(self) -> Option<Message> {
+    /// The message, with no files yet, and its attachments still on Linq's
+    /// servers for the caller to download.
+    pub(super) fn into_message(self) -> Option<(Message, Vec<RemoteFile>)> {
         let sender = self.from_handle.unwrap_or_default();
         let from = if self.is_from_me.or(sender.is_me) == Some(true) {
             "me".to_string()
@@ -123,14 +118,15 @@ impl LinqMessage {
             }
         }
 
-        Some(Message {
+        let message = Message {
             id: self.id?,
             from,
             sent: self.sent_at.or(self.created_at)?,
             text: text.join("\n"),
             reply_to: self.reply_to.and_then(|reply_to| reply_to.message_id),
-            files,
-        })
+            files: Vec::new(),
+        };
+        Some((message, files))
     }
 }
 
@@ -193,11 +189,12 @@ mod tests {
                     sent: "2026-12-04T18:02:11Z".into(),
                     text: "Can you send me the slides?".into(),
                     reply_to: Some("msg-100".into()),
-                    files: vec![RemoteFile {
-                        url: "https://cdn.example.com/photo.jpg".into(),
-                        filename: "photo.jpg".into(),
-                    }],
+                    files: vec![],
                 },
+                files: vec![RemoteFile {
+                    url: "https://cdn.example.com/photo.jpg".into(),
+                    filename: "photo.jpg".into(),
+                }],
             }
         );
     }
@@ -211,10 +208,10 @@ mod tests {
         data["sender_handle"]["handle"] = Value::Null;
         data["sent_at"] = Value::Null;
 
-        let message = parse(&event).unwrap().message;
+        let Received { message, files, .. } = parse(&event).unwrap();
 
         assert_eq!(message.text, "");
-        assert_eq!(message.files, []);
+        assert_eq!(files, []);
         assert_eq!(message.reply_to, None);
         assert_eq!(message.from, "unknown");
         assert_eq!(message.sent, "2026-12-04T18:02:12.345Z");
@@ -241,10 +238,10 @@ mod tests {
             {"type": "text", "value": "hello"},
         ]);
 
-        let message = parse(&event).unwrap().message;
+        let Received { message, files, .. } = parse(&event).unwrap();
 
         assert_eq!(message.text, "hello");
-        assert_eq!(message.files, []);
+        assert_eq!(files, []);
     }
 
     #[test]
