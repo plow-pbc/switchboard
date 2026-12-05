@@ -101,7 +101,21 @@ async fn a_chat_joined_while_streaming_sends_its_new_messages() {
         agent.write(&open_stream("s")).await;
         notification(&mut agent, "s").await;
         join(&mut agent, "chat-456").await;
-        tools.service().push("chat-456", from_them("first"));
+        let joined = tools
+            .config()
+            .borrow()
+            .joined_at("linq", "chat-456")
+            .unwrap()
+            .to_owned();
+        // Half a second after the whole-second join time.
+        let sent = joined.replace('Z', ".5Z");
+        tools.service().push(
+            "chat-456",
+            Message {
+                sent,
+                ..message("first", "hi")
+            },
+        );
         let event = notification(&mut agent, "s").await;
         assert_eq!(event["params"]["eventId"], "linq:chat-456:first");
     })
@@ -183,33 +197,6 @@ async fn a_folder_without_a_chat_service_lists_no_events() {
     };
     let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_| {}), client);
     served.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_message_later_in_the_second_of_the_join_is_an_event() {
-    with_server_in(Mode::Bare, two_chats(), async |mut agent, tools| {
-        agent.write(&open_stream("s")).await;
-        notification(&mut agent, "s").await;
-        join(&mut agent, "chat-456").await;
-        let joined = tools
-            .config()
-            .borrow()
-            .joined_at("linq", "chat-456")
-            .unwrap()
-            .to_owned();
-        // Half a second after the whole-second join time.
-        let sent = joined.replace('Z', ".5Z");
-        tools.service().push(
-            "chat-456",
-            Message {
-                sent,
-                ..message("first", "hi")
-            },
-        );
-        let event = notification(&mut agent, "s").await;
-        assert_eq!(event["params"]["eventId"], "linq:chat-456:first");
-    })
-    .await;
 }
 
 #[tokio::test(start_paused = true)]
