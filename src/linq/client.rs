@@ -196,11 +196,12 @@ impl Client {
             Error::OutcomeUnknown(message) => Error::Failed(message),
             failed => failed,
         })?;
-        let rows = match page[rows].take() {
-            Value::Array(rows) => rows,
-            _ => Vec::new(),
+        let Some(Value::Array(list)) = page.get_mut(rows).map(Value::take) else {
+            return Err(Error::Failed(format!(
+                "Linq's answer has no list of {rows}"
+            )));
         };
-        Ok((rows, page["next_cursor"].as_str().map(String::from)))
+        Ok((list, page["next_cursor"].as_str().map(String::from)))
     }
 
     /// Save an attachment to `path`. Its link is public, so no API key goes
@@ -496,6 +497,7 @@ pub(crate) mod tests {
             ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
+            ("GET", "/v3/chats/chat-odd/messages") => (StatusCode::OK, json!(["not a page"])),
             _ => (StatusCode::OK, json!({})),
         };
         seen.push(Seen {
@@ -841,6 +843,15 @@ pub(crate) mod tests {
         let linq = fake_linq(StatusCode::OK).await;
 
         let result = client(&linq.url).list_messages("chat-down", 20, None).await;
+
+        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_page_that_is_not_an_object_is_a_failure() {
+        let linq = fake_linq(StatusCode::OK).await;
+
+        let result = client(&linq.url).list_messages("chat-odd", 20, None).await;
 
         assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
     }
