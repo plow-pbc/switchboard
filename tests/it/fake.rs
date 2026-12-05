@@ -19,17 +19,9 @@ pub struct FakeService {
 
 struct FakeChat {
     chat: Chat,
-    /// Oldest first by `sent`. The fake's timestamps all share one RFC 3339
-    /// form (UTC, whole seconds), so they sort correctly as strings.
+    /// In arrival order, which the fake treats as time order: tests push
+    /// messages oldest first.
     messages: Vec<Message>,
-}
-
-impl FakeChat {
-    /// Add a message in time order, after any sent at the same moment.
-    fn insert(&mut self, message: Message) {
-        let at = self.messages.partition_point(|m| m.sent <= message.sent);
-        self.messages.insert(at, message);
-    }
 }
 
 impl Default for FakeService {
@@ -62,10 +54,10 @@ impl FakeService {
         });
     }
 
-    /// A message arrives in `chat_id`: it joins the chat's history and comes
-    /// out of `receive`.
+    /// A message arrives in `chat_id`: it joins the end of the chat's history
+    /// and comes out of `receive`. Its id must be new in that chat.
     pub fn push(&self, chat_id: &str, message: Message) {
-        self.with_chat(chat_id, |chat| chat.insert(message.clone()))
+        self.with_chat(chat_id, |chat| chat.messages.push(message.clone()))
             .expect("push into a chat added with add_chat");
         let arrived = Inbound::Message {
             chat_id: chat_id.to_owned(),
@@ -152,21 +144,30 @@ impl ChatService for FakeService {
         files: &[PathBuf],
     ) -> Result<String, ToolError> {
         self.take_failure()?;
-        let id = format!("sent-{}", self.sent.get() + 1);
-        // Sent "now": no earlier than the chat's newest message.
-        let newest =
-            self.with_chat(chat_id, |chat| chat.messages.last().map(|m| m.sent.clone()))?;
-        let message = Message {
-            id: id.clone(),
-            from: "me".to_owned(),
-            sent: newest.unwrap_or_else(|| "2026-12-04T18:00:00Z".to_owned()),
-            text: text.unwrap_or_default().to_owned(),
-            reply_to: reply_to.map(str::to_owned),
-            files: files.iter().cloned().map(Attachment::Downloaded).collect(),
-        };
-        self.with_chat(chat_id, |chat| chat.insert(message))?;
-        self.sent.set(self.sent.get() + 1);
-        Ok(id)
+        self.with_chat(chat_id, |chat| {
+            // Ids are unique within a chat, even next to pushed ones.
+            let id = loop {
+                self.sent.set(self.sent.get() + 1);
+                let id = format!("sent-{}", self.sent.get());
+                if chat.messages.iter().all(|m| m.id != id) {
+                    break id;
+                }
+            };
+            // Sent "now": stamped like the chat's newest message.
+            let sent = chat
+                .messages
+                .last()
+                .map_or("2026-12-04T18:00:00Z", |m| &m.sent);
+            chat.messages.push(Message {
+                id: id.clone(),
+                from: "me".to_owned(),
+                sent: sent.to_owned(),
+                text: text.unwrap_or_default().to_owned(),
+                reply_to: reply_to.map(str::to_owned),
+                files: files.iter().cloned().map(Attachment::Downloaded).collect(),
+            });
+            id
+        })
     }
 
     async fn react(
@@ -281,21 +282,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_pages_go_back_in_time_each_oldest_first() {
+    async fn history_pages_go_back_in_time_even_as_messages_arrive() {
         let service = FakeService::new();
         service.add_chat("chat-123", None, false);
         for id in ["msg-1", "msg-2", "msg-3"] {
             service.push("chat-123", message(id, "hi"));
         }
         let newest = service.history("chat-123", page(2, None)).await.unwrap();
-        let ids: Vec<_> = newest.items.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["msg-2", "msg-3"]);
+        assert_eq!(ids(&newest), ["msg-2", "msg-3"]);
+        service.push("chat-123", message("msg-4", "hi"));
         let older = service
             .history("chat-123", page(2, newest.next_cursor.as_deref()))
             .await
             .unwrap();
-        let ids: Vec<_> = older.items.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["msg-1"]);
+        assert_eq!(ids(&older), ["msg-1"]);
         assert_eq!(older.next_cursor, None);
     }
 
@@ -348,42 +348,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_is_in_time_order_and_a_reply_is_newest() {
+    async fn a_reply_is_the_newest_message_with_its_own_id() {
         let service = FakeService::new();
         service.add_chat("chat-123", None, false);
         service.push(
             "chat-123",
-            message_at("msg-2", "on time", "2026-12-04T18:05:00Z"),
-        );
-        service.push(
-            "chat-123",
-            message_at("msg-1", "late", "2026-12-04T18:01:00Z"),
+            message_at("sent-1", "hi", "2026-12-04T18:05:00Z"),
         );
         let reply = service
             .send("chat-123", Some("ok"), None, &[])
             .await
             .unwrap();
+        assert_ne!(reply, "sent-1");
 
-        let all = service.history("chat-123", page(20, None)).await.unwrap();
-        assert_eq!(ids(&all), ["msg-1", "msg-2", reply.as_str()]);
         let latest = service.history("chat-123", page(1, None)).await.unwrap();
         assert_eq!(ids(&latest), [reply.as_str()]);
-    }
-
-    #[tokio::test]
-    async fn a_history_cursor_still_reaches_back_after_new_messages() {
-        let service = FakeService::new();
-        service.add_chat("chat-123", None, false);
-        for id in ["msg-1", "msg-2", "msg-3"] {
-            service.push("chat-123", message(id, "hi"));
-        }
-        let newest = service.history("chat-123", page(2, None)).await.unwrap();
-        service.push("chat-123", message("msg-4", "hi"));
-        let older = service
-            .history("chat-123", page(2, newest.next_cursor.as_deref()))
+        assert_eq!(latest.items[0].sent, "2026-12-04T18:05:00Z");
+        let before = service
+            .history("chat-123", page(1, latest.next_cursor.as_deref()))
             .await
             .unwrap();
-        assert_eq!(ids(&older), ["msg-1"]);
+        assert_eq!(ids(&before), ["sent-1"]);
     }
 
     #[tokio::test]
