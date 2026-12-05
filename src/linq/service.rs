@@ -316,47 +316,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_is_oldest_first_with_saved_attachments() {
+    async fn history_is_oldest_first_with_its_attachments_saved() {
         let api = fake_api(StatusCode::OK).await;
-        let (service, folder) =
-            service("history", &api.url, &format!("{LISTENING}\nsleep 5")).await;
-        let photo = folder.join("downloads/chat-chat-123/msg-456-0-photo.jpg");
-        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
-        std::fs::write(&photo, b"saved earlier").unwrap();
+        for (name, saved_earlier) in [("history-saved", true), ("history-download", false)] {
+            let listen = format!("{LISTENING}\nsleep 5");
+            let (service, folder) = service(name, &api.url, &listen).await;
+            let photo = folder.join("downloads/chat-chat-123/msg-456-0-photo.jpg");
+            if saved_earlier {
+                std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+                std::fs::write(&photo, b"saved earlier").unwrap();
+            }
 
-        let page = Page {
-            limit: 20,
-            cursor: None,
-        };
-        let history = service.history("chat-123", page).await.unwrap();
+            let page = Page {
+                limit: 20,
+                cursor: None,
+            };
+            let history = service.history("chat-123", page).await.unwrap();
 
-        let ids: Vec<&str> = history.items.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["msg-456", "msg-457"]);
-        assert_eq!(history.items[0].files, [Attachment::Downloaded(photo)]);
-    }
-
-    #[tokio::test]
-    async fn history_downloads_an_attachment_not_saved_yet() {
-        let api = fake_api(StatusCode::OK).await;
-        let (service, folder) = service(
-            "history-download",
-            &api.url,
-            &format!("{LISTENING}\nsleep 5"),
-        )
-        .await;
-
-        let page = Page {
-            limit: 20,
-            cursor: None,
-        };
-        let history = service.history("chat-123", page).await.unwrap();
-
-        let photo = folder.join("downloads/chat-chat-123/msg-456-0-photo.jpg");
-        assert_eq!(
-            history.items[0].files,
-            [Attachment::Downloaded(photo.clone())]
-        );
-        assert!(photo.exists());
+            let ids: Vec<&str> = history.items.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["msg-456", "msg-457"]);
+            let files = [Attachment::Downloaded(photo.clone())];
+            assert_eq!(history.items[0].files, files, "{name}");
+            assert!(photo.exists(), "{name}");
+        }
     }
 
     #[tokio::test]
