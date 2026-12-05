@@ -6,18 +6,17 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
+use serde_json::Value;
+
 use crate::config;
 
 /// switchboard's Claude Code plugin, a marketplace of one plugin, as files
-/// relative to the folder it is written to.
-const CLAUDE_PLUGIN: [(&str, &str); 4] = [
+/// relative to the folder it is written to. The plugin's manifest, which
+/// declares switchboard's MCP server, is written apart: see `manifest_for`.
+const CLAUDE_PLUGIN: [(&str, &str); 3] = [
     (
         ".claude-plugin/marketplace.json",
         include_str!("../plugin/.claude-plugin/marketplace.json"),
-    ),
-    (
-        "switchboard/.claude-plugin/plugin.json",
-        include_str!("../plugin/switchboard/.claude-plugin/plugin.json"),
     ),
     (
         "switchboard/hooks/hooks.json",
@@ -29,27 +28,24 @@ const CLAUDE_PLUGIN: [(&str, &str); 4] = [
     ),
 ];
 
-/// The Claude Code commands that remove switchboard's MCP server and plugin
-/// from the current folder: install runs them too, before adding.
-const MCP_REMOVE: &str = "mcp remove --scope local switchboard";
+/// Removes the MCP server earlier versions registered on their own. Claude
+/// Code files a local-scope server under the folder's git repository, so it
+/// showed up in every worktree; the plugin is enabled for one folder only.
+const OLD_MCP_REMOVE: &str = "mcp remove --scope local switchboard";
+/// Removes switchboard's plugin from the current folder.
 const PLUGIN_UNINSTALL: &str = "plugin uninstall --scope local switchboard@switchboard";
 
-/// Register switchboard's MCP server and plugin with Claude Code for the
-/// current folder. `claude` is the Claude Code CLI to run, `switchboard` this
-/// binary, and `plugin` the folder to write the plugin to.
+/// Enable switchboard's plugin, which carries its MCP server, in Claude Code
+/// for the current folder. `claude` is the Claude Code CLI to run,
+/// `switchboard` this binary, and `plugin` the folder to write the plugin to.
 pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::Result<()> {
-    // Removed first so a reinstall points at this binary.
-    remove_quietly(&mut cli(claude, MCP_REMOVE))?;
-    let add = &mut cli(claude, "mcp add --scope local switchboard --");
-    run(add.arg(switchboard).args(["mcp", "claude"]))?;
-
+    remove_quietly(&mut cli(claude, OLD_MCP_REMOVE))?;
     for (path, text) in CLAUDE_PLUGIN {
-        let path = plugin.join(path);
-        fs::create_dir_all(path.parent().expect("each file is in a folder"))?;
-        fs::write(path, text)?;
+        write_file(&plugin.join(path), text)?;
     }
-    // Claude Code installs its own copy of a plugin, so the old copy goes
-    // first.
+    let manifest = plugin.join("switchboard/.claude-plugin/plugin.json");
+    write_file(&manifest, &manifest_for(switchboard))?;
+    // Installed again so Claude Code reads the plugin afresh.
     remove_quietly(&mut cli(claude, PLUGIN_UNINSTALL))?;
     run(cli(claude, "plugin marketplace add --scope local").arg(plugin))?;
     run(&mut cli(
@@ -58,10 +54,10 @@ pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::R
     ))
 }
 
-/// Remove switchboard's MCP server and plugin from Claude Code for the
-/// current folder.
+/// Remove switchboard's plugin, and with it its MCP server, from Claude Code
+/// for the current folder.
 pub fn uninstall_claude(claude: &Path) -> io::Result<()> {
-    remove(&mut cli(claude, MCP_REMOVE))?;
+    remove_quietly(&mut cli(claude, OLD_MCP_REMOVE))?;
     remove(&mut cli(claude, PLUGIN_UNINSTALL))?;
     remove(&mut cli(
         claude,
@@ -82,6 +78,19 @@ pub fn install_codex(codex: &Path, switchboard: &Path) -> io::Result<()> {
 /// there is nothing to remove.
 pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
     run(&mut cli(codex, "mcp remove switchboard"))
+}
+
+/// The plugin's manifest, its MCP server started as `switchboard`.
+fn manifest_for(switchboard: &Path) -> String {
+    let manifest = include_str!("../plugin/switchboard/.claude-plugin/plugin.json");
+    let mut manifest: Value = serde_json::from_str(manifest).expect("the manifest is JSON");
+    manifest["mcpServers"]["switchboard"]["command"] = switchboard.to_string_lossy().into();
+    manifest.to_string()
+}
+
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    fs::create_dir_all(path.parent().expect("each file is in a folder"))?;
+    fs::write(path, text)
 }
 
 /// Write `switchboard.toml` in `folder` with Linq set up, unless the folder
