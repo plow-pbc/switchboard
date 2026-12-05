@@ -55,7 +55,7 @@ pub async fn run<S: ChatService + 'static, A: AgentTool>(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> Result<(), String> {
-    let delivery = Delivery::load(
+    let mut delivery = Delivery::load(
         tools.provider(),
         tools.service(),
         tools.config(),
