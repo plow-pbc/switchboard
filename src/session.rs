@@ -17,7 +17,7 @@ use crate::config::{self, Config};
 use crate::delivery::Delivery;
 use crate::error::{Code, ToolError};
 use crate::linq::LinqService;
-use crate::mcp;
+use crate::mcp::{self, Mode};
 use crate::tools::Tools;
 
 /// The only chat service so far.
@@ -27,20 +27,19 @@ const PROVIDER: &str = "linq";
 /// attachments.
 const STATE: &str = ".switchboard";
 
-/// `switchboard mcp`: the folder's tools alone, for any MCP client. Nothing
-/// is pushed: no listener, no delivery, no wake. The agent polls with
-/// `history`'s `after`. Ends once the client closes stdin, or on SIGINT or
-/// SIGTERM.
+/// `switchboard mcp`: the folder's tools, for any MCP client. No listener,
+/// no delivery, no wake: the agent polls with `history`'s `after`, or its
+/// client listens for MCP Events. Ends once the client closes stdin, or on
+/// SIGINT or SIGTERM.
 pub async fn bare(folder: &Path) -> Result<(), String> {
     let config = Config::load(&folder.join(config::FILE_NAME))?;
-    let polling = mcp::POLLING_INSTRUCTIONS;
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
-        return until_signal(serve_tools(tools, polling)).await;
+        return until_signal(serve_tools(tools, Mode::Bare)).await;
     }
     let service = LinqService::connect(folder.join(STATE).join("downloads"))?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
-    until_signal(serve_tools(tools, polling)).await
+    until_signal(serve_tools(tools, Mode::Bare)).await
 }
 
 /// `switchboard mcp claude`: the session of the Claude Code process
@@ -72,7 +71,7 @@ async fn serve_folder<A: AgentTool + 'static>(
     let config = Config::load(&folder.join(config::FILE_NAME))?;
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
-        return until_signal(serve_tools(tools, mcp::INSTRUCTIONS)).await;
+        return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     let state = folder.join(STATE);
@@ -105,7 +104,7 @@ pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
     let watcher = agent.clone();
     let saw_call = move |params: &Value| watcher.saw_call(params);
     tokio::select! {
-        served = mcp::serve(input, output, tools.clone(), mcp::INSTRUCTIONS, saw_call) => {
+        served = mcp::serve(input, output, tools.clone(), Mode::Agent, saw_call) => {
             served.map_err(io_failed)
         }
         () = delivery.run() => Ok(()),
@@ -116,10 +115,10 @@ pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
 /// stdin ends.
 async fn serve_tools<S: ChatService + 'static>(
     tools: Rc<Tools<S>>,
-    instructions: &'static str,
+    mode: Mode,
 ) -> Result<(), String> {
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let served = mcp::serve(stdin, stdout, tools, instructions, |_| {});
+    let served = mcp::serve(stdin, stdout, tools, mode, |_| {});
     served.await.map_err(io_failed)
 }
 

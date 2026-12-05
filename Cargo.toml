@@ -35,3 +35,5 @@ semicolon_if_nothing_returned = "warn"
 
 [dev-dependencies]
 minisign = "0.10"
+# Paused time, for the events stream's timers.
+tokio = { version = "1", features = ["test-util"] }

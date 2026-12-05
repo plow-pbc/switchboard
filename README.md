@@ -76,6 +76,10 @@ Nothing is pushed into the session in this mode: the agent joins a chat, calls
 `send`, and polls for replies with `history` passing `after` set to its last
 `message_id`.
 
+Clients that support MCP Events (such as OpenCode automations) can subscribe to
+`message.received` on bare `switchboard mcp` to start a turn when a text
+arrives. Events carry ids only; the agent reads the message with `history`.
+
 ## Tools
 
 Every chat service exposes the same six MCP tools:
