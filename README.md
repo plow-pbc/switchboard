@@ -69,8 +69,7 @@ to it.
 
 Use switchboard from any MCP client by registering `switchboard mcp` (no agent
 argument) as a stdio MCP server. Run it from a folder whose `switchboard.toml`
-has `[linq]` (`echo '[linq]' > switchboard.toml` creates one), after
-`linq login`.
+has a `[linq]` table (see [Configuration](#configuration)), after `linq login`.
 
 Nothing is pushed into the session in this mode: the agent joins a chat, calls
 `send`, and polls for replies with `history` passing `after` set to its last
@@ -82,9 +81,9 @@ arrives. Events carry ids only; the agent reads the message with `history`.
 
 ## ACP agents
 
-From a folder with `[linq]` in `switchboard.toml` (after `linq login`,
-`echo "[linq]" > switchboard.toml`), start an ACP agent (tested: `opencode acp`)
-with `switchboard acp [--prompt TEXT] -- <agent command…>`.
+From a folder whose `switchboard.toml` has a `[linq]` table (see
+[Configuration](#configuration)), after `linq login`, start an ACP agent
+(tested: `opencode acp`) with `switchboard acp [--prompt TEXT] -- <agent command…>`.
 
 switchboard starts its own session (it can't attach to one you already have
 open), gives the agent its tools, sends the optional `--prompt` (e.g. to join a
