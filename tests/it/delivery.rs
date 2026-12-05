@@ -252,34 +252,27 @@ fn delivery(tools: &Tools<FakeService>) -> Delivery<'_, FakeService, FakeAgent> 
 }
 
 #[tokio::test]
-async fn of_two_sessions_in_a_folder_only_the_one_that_joined_is_woken() {
-    let path = crate::config_file();
-    let (joins, stays_out) = (session(&path), session(&path));
-    join_chat(&joins).await;
-    let mut sessions = [
-        (&joins, delivery(&joins)),
-        (&stays_out, delivery(&stays_out)),
+async fn sessions_receive_only_chats_they_joined() {
+    // Which of two sessions in one folder join, and what each then gets.
+    let rows: [([bool; 2], [&[&str]; 2]); 2] = [
+        ([true, false], [&["msg-1"], &[]]),
+        ([true, true], [&["msg-1"], &["msg-1"]]),
     ];
+    for (joins, expected) in rows {
+        let path = crate::config_file();
+        let (first, second) = (session(&path), session(&path));
+        for (tools, join) in [(&first, joins[0]), (&second, joins[1])] {
+            if join {
+                join_chat(tools).await;
+            }
+        }
+        let mut sessions = [(&first, delivery(&first)), (&second, delivery(&second))];
 
-    text_all(&mut sessions, "msg-1").await;
+        text_all(&mut sessions, "msg-1").await;
 
-    assert_eq!(sessions[0].1.agent().delivered(), ["msg-1"]);
-    assert!(sessions[1].1.agent().delivered().is_empty());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[linq]\n");
-}
-
-#[tokio::test]
-async fn two_sessions_joined_to_one_chat_are_both_woken() {
-    let path = crate::config_file();
-    let (first, second) = (session(&path), session(&path));
-    join_chat(&first).await;
-    join_chat(&second).await;
-    let mut sessions = [(&first, delivery(&first)), (&second, delivery(&second))];
-
-    text_all(&mut sessions, "msg-1").await;
-
-    for (_, delivery) in &sessions {
-        assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+        let delivered = sessions.map(|(_, delivery)| delivery.agent().delivered());
+        assert_eq!(delivered, expected, "joins: {joins:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[linq]\n");
     }
 }
 
