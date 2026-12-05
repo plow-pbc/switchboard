@@ -97,7 +97,7 @@ async fn definitions_are_exactly_the_six_tools() {
             (json!(false), json!(true))
         );
     }
-    assert_eq!(hints("react")["destructiveHint"], true);
+    assert_eq!(hints("react")["destructiveHint"], false);
     assert_eq!(hints("send")["destructiveHint"], false);
 }
 
@@ -328,12 +328,16 @@ async fn bad_arguments_are_invalid_argument() {
 async fn a_service_failure_keeps_its_code() {
     let tools = linq_tools(one_chat());
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+    let react =
+        json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
     let retry = "Check history to see whether it arrived before sending again.";
+    let maybe = "It may or may not have happened; don't repeat it blindly.";
     for (tool, arguments, code, next) in [
         ("list_chats", json!({}), Code::OperationFailed, None),
         ("send", send.clone(), Code::NotSupported, None),
         ("send", send.clone(), Code::OperationFailed, None),
         ("send", send, Code::OutcomeUnknown, Some(retry)),
+        ("react", react, Code::OutcomeUnknown, Some(maybe)),
     ] {
         tools
             .service()

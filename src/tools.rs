@@ -105,66 +105,66 @@ impl<S: ChatService> Tools<S> {
         let string = json!({"type": "string"});
         let chat = json!({"provider": provider, "chat_id": string});
         let limit = |default: usize| json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": default});
+        let cursor = |description: &str| json!({"type": "string", "description": description});
         let read_only = json!({"readOnlyHint": true});
         let local = json!({
             "readOnlyHint": false, "destructiveHint": false,
             "idempotentHint": true, "openWorldHint": false,
         });
+        let remote = json!({
+            "readOnlyHint": false, "destructiveHint": false,
+            "idempotentHint": false, "openWorldHint": true,
+        });
         vec![
             tool(
                 "list_chats",
-                "List available chats with their ids, unread counts, and whether they wake this session.",
-                json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": string}),
+                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number; if unsure which is theirs, ask them to text and see whose unread rises.",
+                json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
             ),
             tool(
                 "join",
-                "Subscribe this switchboard session to future messages in an existing chat.",
+                "Subscribe this session to future messages in a chat. Only later messages arrive; call history after joining to read earlier ones.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "leave",
-                "Unsubscribe this switchboard session from future messages; you stay in the chat.",
+                "Stop delivering future messages from a chat to this session; you stay in the chat.",
                 chat,
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "send",
-                "Send text or local files to the person's chat, optionally replying to a message there.",
+                "Send plain text or local files to a chat; returns message_id.",
                 json!({
-                    "provider": provider, "chat_id": string, "reply_to": string,
+                    "provider": provider, "chat_id": string,
+                    "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
                     // Needing text or a file is checked when called: some
                     // agent tools refuse a schema with a top-level anyOf.
                     "text": {"type": "string", "description": "Required unless files are given."},
                     "files": {"type": "array", "items": string, "description": "Absolute paths of local files. Required unless text is given."},
                 }),
                 &["provider", "chat_id"],
-                &json!({
-                    "readOnlyHint": false, "destructiveHint": false,
-                    "idempotentHint": false, "openWorldHint": true,
-                }),
+                &remote,
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message, or remove your matching reaction.",
+                "Add one emoji reaction to a message, or remove your matching reaction when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
-                    "emoji": string, "remove": {"type": "boolean", "default": false},
+                    "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
                 }),
                 &["provider", "chat_id", "message_id", "emoji"],
-                &json!({
-                    "readOnlyHint": false, "destructiveHint": true,
-                    "idempotentHint": false, "openWorldHint": true,
-                }),
+                &remote,
             ),
             tool(
                 "history",
-                "Read the latest messages, oldest first, with local paths for downloaded attachments; pass `next_cursor` back for older ones.",
-                json!({"provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT), "cursor": string}),
+                "Read recent messages oldest first, with local file paths (or unavailable: true). In results, from is the sender, or \"me\" for this account.",
+                json!({"provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT), "cursor": cursor("next_cursor from a previous history call for older messages.")}),
                 &["provider", "chat_id"],
                 &read_only,
             ),
@@ -257,7 +257,12 @@ impl<S: ChatService> Tools<S> {
         let reacted = self
             .service
             .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);
-        reacted.await?;
+        reacted.await.map_err(|error| match error.code {
+            Code::OutcomeUnknown => {
+                error.with_next("It may or may not have happened; don't repeat it blindly.")
+            }
+            _ => error,
+        })?;
         Ok(json!({
             "provider": self.provider,
             "chat_id": args.chat_id,
