@@ -1,0 +1,159 @@
+# A pushed `v<version>` tag builds the release and attaches it to a draft;
+# publishing the draft is the release. Run by hand on any branch, or on a pull
+# request that changes how releases are made, it is a dry run: everything is
+# built, signed with a throwaway key and checked, and no release is made.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, install.sh, about.toml, about.hbs]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tag
+        run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml's version doesn't make a release tag: $tag" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match Cargo.toml's version, $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    name: ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin, asset: switchboard-darwin-arm64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, asset: switchboard-darwin-x86_64 }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, asset: switchboard-linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: switchboard-linux-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Compiled in as the release this binary is.
+      SWITCHBOARD_RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install && rustup target add "$TARGET"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and check the binary
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          cp "target/$TARGET/release/switchboard" "$ASSET"
+          version=$("./$ASSET" --version)
+          echo "$version"
+          [[ "$version" == "switchboard ${SWITCHBOARD_RELEASE_TAG#v}" ]]
+          # --version doesn't show the tag, so look for it in the binary.
+          grep -qaF "$SWITCHBOARD_RELEASE_TAG" "$ASSET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  notices:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-about@0.9.3
+      # The license text of every crate the binaries link, per about.toml.
+      - run: cargo about generate --locked --fail -o THIRD-PARTY-LICENSES.txt about.hbs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  package:
+    needs: [version, build, notices]
+    runs-on: ubuntu-24.04
+    # Only a tag push gets the release environment, which holds the signing key.
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Hash the release files
+        run: |
+          cp install.sh LICENSE NOTICE dist/
+          cd dist
+          sha256sum switchboard-darwin-arm64 switchboard-darwin-x86_64 \
+            switchboard-linux-x86_64 switchboard-linux-aarch64 \
+            install.sh LICENSE NOTICE THIRD-PARTY-LICENSES.txt > SHA256SUMS
+          # SHA256SUMS covers every other file, and nothing else is here.
+          export LC_ALL=C
+          diff <(printf '%s\n' *) <({ cut -d ' ' -f 3 SHA256SUMS; echo SHA256SUMS; } | sort)
+      - name: Sign SHA256SUMS
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          # The key `switchboard update` checks with; a dry run checks it is there.
+          public_key=$(tr '\n' ' ' < src/update.rs |
+            grep -o 'SWITCHBOARD_RELEASE_PUBKEY: &str = *"[^"]*"' | cut -d '"' -f 2)
+          if [[ -z "$public_key" ]]; then
+            echo 'SWITCHBOARD_RELEASE_PUBKEY in src/update.rs is empty' >&2
+            exit 1
+          fi
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            (umask 077 && printf '%s\n' "${MINISIGN_SECRET_KEY:?}" > "$keys/secret.key")
+          else
+            minisign -G -W -p "$keys/public.key" -s "$keys/secret.key"
+            public_key=$(tail -n 1 "$keys/public.key")
+          fi
+          unset MINISIGN_SECRET_KEY
+          minisign -S -s "$keys/secret.key" -m dist/SHA256SUMS -t "switchboard $TAG"
+          # Checked as `switchboard update` will check it.
+          comment=$(minisign -V -Q -P "$public_key" -m dist/SHA256SUMS)
+          [[ "$comment" == "switchboard $TAG" ]]
+      - name: Attach the files to a draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "switchboard $TAG" --generate-notes
+      - if: github.event_name != 'push'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dry-run-release
+          path: dist
+          if-no-files-found: error

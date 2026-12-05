@@ -1,0 +1,12 @@
+Third-party software in switchboard's release binaries, with each license's text.
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{id}}), used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

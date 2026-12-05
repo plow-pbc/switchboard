@@ -14,15 +14,15 @@ use axum::response::{IntoResponse, Response};
 use minisign::KeyPair;
 use sha2::{Digest, Sha256};
 
-use switchboard::update::{asset, update};
+use switchboard::update::{SWITCHBOARD_RELEASE_PUBKEY, asset, update};
 
-const OLD: &[u8] = b"the old switchboard";
-const NEW: &[u8] = b"the new switchboard";
+pub(crate) const OLD: &[u8] = b"the old switchboard";
+pub(crate) const NEW: &[u8] = b"the new switchboard";
 
 /// A release as published: its tag and its files by name.
-struct Release {
+pub(crate) struct Release {
     tag: String,
-    files: HashMap<String, Vec<u8>>,
+    pub(crate) files: HashMap<String, Vec<u8>>,
 }
 
 /// Release `tag` of `binary` for this platform, its `SHA256SUMS` signed by
@@ -48,18 +48,18 @@ fn release(tag: &str, binary: &[u8], key: &KeyPair, comment: &str) -> Release {
     }
 }
 
-fn key() -> KeyPair {
+pub(crate) fn key() -> KeyPair {
     KeyPair::generate_unencrypted_keypair().unwrap()
 }
 
 /// A good release `v0.2.0` of `NEW`, signed by `key`.
-fn good(key: &KeyPair) -> Release {
+pub(crate) fn good(key: &KeyPair) -> Release {
     release("v0.2.0", NEW, key, "switchboard v0.2.0")
 }
 
 /// A server for `release`; returns its releases URL and a count of the
 /// requests it answers.
-async fn serve(release: Release) -> (String, Arc<AtomicUsize>) {
+pub(crate) async fn serve(release: Release) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/releases", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
@@ -233,4 +233,9 @@ async fn a_local_build_refuses_without_a_network_call() {
     );
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     assert_untouched(&exe);
+}
+
+#[test]
+fn the_release_key_is_a_minisign_public_key() {
+    assert!(minisign_verify::PublicKey::from_base64(SWITCHBOARD_RELEASE_PUBKEY).is_ok());
 }

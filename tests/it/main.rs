@@ -5,6 +5,7 @@ mod claude;
 mod delivery;
 mod fake;
 mod install;
+mod installer;
 mod mcp;
 mod session;
 mod tools;
