@@ -198,9 +198,13 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
     join(&config, JOINED);
     let delivery = start(&service, &config, &record);
 
-    // Arrived while switchboard was down, some late.
+    // Arrived while switchboard was down, some late. msg-j1 and msg-j2 are
+    // in the second of the join: as text, "…00.5Z" would sort before
+    // "…00Z" and so before the join.
     let missed = [
         from_them("msg-before-join", "2026-12-04T17:59:00Z"),
+        from_them("msg-j2", "2026-12-04T18:00:00.5Z"),
+        from_them("msg-j1", "2026-12-04T18:00:00Z"),
         from_them("msg-c", "2026-12-04T18:03:00Z"),
         from_them("msg-b", "2026-12-04T18:02:00Z"),
         from_them("msg-a2", "2026-12-04T18:01:00Z"),
@@ -211,7 +215,7 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
         service.push("chat-123", message.clone());
     }
     delivery.catch_up().await;
-    let in_order = ["msg-a1", "msg-a2", "msg-b", "msg-c"];
+    let in_order = ["msg-j1", "msg-j2", "msg-a1", "msg-a2", "msg-b", "msg-c"];
     assert_eq!(delivery.agent().delivered(), in_order);
 
     // Running catches up again, then takes the same messages live: none is
@@ -281,21 +285,6 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
     };
     tokio::join!(delivery.catch_up(), leave);
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
-}
-
-#[tokio::test]
-async fn times_compare_as_instants_not_text() {
-    let service = FakeService::new();
-    service.add_chat("chat-123", None, false);
-    let (config, record) = setup();
-    join(&config, "2026-12-04T18:02:12Z");
-    // As text, "…12.5Z" sorts before "…12Z" and so before the join.
-    service.push("chat-123", from_them("msg-1", "2026-12-04T18:02:12.5Z"));
-    service.push("chat-123", from_them("msg-2", "2026-12-04T18:02:12Z"));
-
-    let delivery = start(&service, &config, &record);
-    delivery.catch_up().await;
-    assert_eq!(delivery.agent().delivered(), ["msg-2", "msg-1"]);
 }
 
 #[tokio::test]
