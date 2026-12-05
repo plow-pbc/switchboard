@@ -13,6 +13,9 @@ every reviewer and is not restated here.
 - **Origin of the code:** much of it is lifted from a larger codebase. Lifted
   code is expected to be simplified to what this repo needs, not copied
   verbatim.
+- **No security model by design:** switchboard runs with the user's own
+  authority and adds no auth, trust or approval steps; don't ask for them.
+  List the exposure under the spec's Known limits instead.
 
 ## What good code looks like here
 

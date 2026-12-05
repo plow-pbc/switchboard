@@ -1,0 +1,21 @@
+[package]
+name = "switchboard"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Wake live AI agent sessions with chat messages and route their replies back."
+repository = "https://github.com/plow-pbc/switchboard"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+manual_let_else = "warn"
+redundant_else = "warn"
+semicolon_if_nothing_returned = "warn"
