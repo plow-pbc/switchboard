@@ -26,7 +26,8 @@ pub const EXTENSION: &str = "io.modelcontextprotocol/events";
 const MESSAGE_RECEIVED: &str = "message.received";
 
 /// What a client is told the event is.
-const DESCRIPTION: &str = "A new message from someone else in a joined chat, by ids only. Read it with history on that chat.";
+const DESCRIPTION: &str =
+    "A new incoming message in a joined chat (ids only); read it with history.";
 
 /// How often an open stream reads the joined chats.
 const POLL: Duration = Duration::from_secs(5);
@@ -82,7 +83,8 @@ pub async fn stream<S: ChatService>(
     replies: &UnboundedSender<Value>,
 ) -> RpcError {
     if params["name"] != MESSAGE_RECEIVED || !has_service(tools) {
-        let error = RpcError::new(NOT_FOUND, format!("No event {}.", params["name"]));
+        let name = params["name"].as_str().unwrap_or_default();
+        let error = RpcError::new(NOT_FOUND, format!("Unknown event {name}."));
         return error.with_data(json!({"kind": "event"}));
     }
     let no_arguments = match &params["arguments"] {
