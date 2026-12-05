@@ -63,32 +63,26 @@ async fn the_latest_release_is_installed() {
 }
 
 #[tokio::test]
-async fn a_missing_binary_leaves_the_installed_one() {
-    let home = home("missing");
-    let mut release = good(&key());
-    release.files.remove(asset().unwrap());
-
-    let output = install(release, &home).await;
-
-    assert!(!output.status.success());
-    assert_untouched(&home);
-}
-
-#[tokio::test]
-async fn a_binary_that_does_not_match_its_hash_leaves_the_installed_one() {
-    let home = home("bad-hash");
-    let mut release = good(&key());
-    release
+async fn failed_downloads_leave_the_installed_one() {
+    let asset = asset().unwrap();
+    let mut missing = good(&key());
+    missing.files.remove(asset);
+    let mut bad_hash = good(&key());
+    bad_hash
         .files
-        .insert(asset().unwrap().to_owned(), b"something else".to_vec());
+        .insert(asset.to_owned(), b"something else".to_vec());
 
-    let output = install(release, &home).await;
+    for (name, release, expected) in [
+        ("missing", missing, "404"),
+        ("bad-hash", bad_hash, "doesn't match its hash in SHA256SUMS"),
+    ] {
+        let home = home(name);
 
-    assert!(!output.status.success());
-    let said = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        said.contains("doesn't match its hash in SHA256SUMS"),
-        "{said}"
-    );
-    assert_untouched(&home);
+        let output = install(release, &home).await;
+
+        assert!(!output.status.success(), "{name}");
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(said.contains(expected), "{name}: {said}");
+        assert_untouched(&home);
+    }
 }
