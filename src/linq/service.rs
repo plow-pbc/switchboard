@@ -51,16 +51,37 @@ impl LinqService {
         })
     }
 
-    /// Where an attachment of a message is saved. Ids and file names come from
-    /// Linq, so path separators are replaced to keep the file in `downloads`.
-    fn download_path(&self, message_id: &str, index: usize, file: &RemoteFile) -> PathBuf {
-        let name = format!("{message_id}-{index}-{}", file.filename);
-        self.downloads.join(name.replace(['/', '\\'], "_"))
+    /// Where an attachment of a message is saved: one folder per chat, since
+    /// message ids are only unique within a chat. Ids and file names come
+    /// from Linq, so path separators are replaced to keep files inside
+    /// `downloads`.
+    fn download_path(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        index: usize,
+        file: &RemoteFile,
+    ) -> PathBuf {
+        let safe = |name: String| name.replace(['/', '\\'], "_");
+        let folder = safe(format!("chat-{chat_id}"));
+        let name = safe(format!("{message_id}-{index}-{}", file.filename));
+        self.downloads.join(folder).join(name)
     }
 
-    async fn download(&self, message_id: &str, index: usize, file: &RemoteFile) -> Attachment {
-        let path = self.download_path(message_id, index, file);
-        match self.client.download(&file.url, &path).await {
+    async fn download(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        index: usize,
+        file: &RemoteFile,
+    ) -> Attachment {
+        let path = self.download_path(chat_id, message_id, index, file);
+        let folder = path.parent().expect("a download path has a folder");
+        let downloaded = match std::fs::create_dir_all(folder) {
+            Ok(()) => self.client.download(&file.url, &path).await,
+            Err(error) => Err(Error::Failed(error.to_string())),
+        };
+        match downloaded {
             Ok(()) => Attachment::Downloaded(path),
             Err(error) => {
                 eprintln!("switchboard: couldn't download an attachment: {error}");
@@ -123,7 +144,9 @@ impl ChatService for LinqService {
                     .files
                     .iter()
                     .enumerate()
-                    .map(|(index, file)| saved(&self.download_path(&message.id, index, file)))
+                    .map(|(index, file)| {
+                        saved(&self.download_path(chat_id, &message.id, index, file))
+                    })
                     .collect();
                 chat_message(message, files)
             })
@@ -143,7 +166,11 @@ impl ChatService for LinqService {
             if let Some(received) = listener.next().await {
                 let mut files = Vec::new();
                 for (index, file) in received.message.files.iter().enumerate() {
-                    files.push(self.download(&received.message.id, index, file).await);
+                    let message_id = &received.message.id;
+                    files.push(
+                        self.download(&received.chat_id, message_id, index, file)
+                            .await,
+                    );
                 }
                 let message = chat_message(received.message, files);
                 let chat_id = received.chat_id;
@@ -236,7 +263,7 @@ mod tests {
 
         assert_eq!(chat_id, "chat-123");
         assert_eq!(message.text, "photo attached");
-        let photo = folder.join("downloads/msg-1-0-photo.jpg");
+        let photo = folder.join("downloads/chat-chat-123/msg-1-0-photo.jpg");
         assert_eq!(
             message.files,
             [
@@ -245,6 +272,42 @@ mod tests {
             ]
         );
         assert!(photo.exists());
+    }
+
+    #[tokio::test]
+    async fn the_same_message_id_in_two_chats_keeps_two_attachments() {
+        let api = fake_api(StatusCode::OK).await;
+        let event = |chat_id: &str| {
+            json!({
+                "event_type": "message.received",
+                "data": {
+                    "id": "msg-1",
+                    "chat": {"id": chat_id},
+                    "parts": [{"type": "media", "url": format!("{}/cdn/photo.jpg", api.url), "filename": "photo.jpg"}],
+                    "sent_at": "2026-12-04T18:02:11Z",
+                },
+            })
+        };
+        let forward = format!(
+            "{LISTENING}\ncurl -s --data-binary '{}' \"$4\"\ncurl -s --data-binary '{}' \"$4\"\nsleep 5",
+            event("chat-123"),
+            event("chat-124"),
+        );
+        let (service, _) = service("two-chats", &api.url, &forward).await;
+
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let Inbound::Message { message, .. } = service.receive().await else {
+                panic!("expected a message");
+            };
+            let [Attachment::Downloaded(path)] = &message.files[..] else {
+                panic!("expected one downloaded attachment");
+            };
+            paths.push(path.clone());
+        }
+
+        assert_ne!(paths[0], paths[1]);
+        assert!(paths.iter().all(|path| path.exists()));
     }
 
     #[tokio::test]
@@ -266,7 +329,8 @@ mod tests {
         let api = fake_api(StatusCode::OK).await;
         let (service, folder) =
             service("history", &api.url, &format!("{LISTENING}\nsleep 5")).await;
-        let photo = folder.join("downloads/msg-456-0-photo.jpg");
+        let photo = folder.join("downloads/chat-chat-123/msg-456-0-photo.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
         std::fs::write(&photo, b"saved earlier").unwrap();
 
         let page = Page {
