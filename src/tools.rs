@@ -1,0 +1,337 @@
+//! The six tools the agent calls, the same for every chat service.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::chat::{Attachment, ChatService, Message, Page};
+use crate::error::{Code, ToolError};
+
+/// The most items one page of a list may ask for.
+const MAX_LIMIT: usize = 100;
+const LIST_CHATS_LIMIT: usize = 50;
+const HISTORY_LIMIT: usize = 20;
+
+/// The tools of one switchboard session, acting on one chat service.
+pub struct Tools<S> {
+    /// The service's name as the agent sees it, such as `"linq"`.
+    provider: String,
+    service: S,
+    joined: RefCell<BTreeSet<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListChatsArgs {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatArgs {
+    provider: String,
+    chat_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendArgs {
+    provider: String,
+    chat_id: String,
+    text: Option<String>,
+    reply_to: Option<String>,
+    #[serde(default)]
+    files: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReactArgs {
+    provider: String,
+    chat_id: String,
+    message_id: String,
+    emoji: String,
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryArgs {
+    provider: String,
+    chat_id: String,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+impl<S: ChatService> Tools<S> {
+    pub fn new(provider: impl Into<String>, service: S) -> Tools<S> {
+        Tools {
+            provider: provider.into(),
+            service,
+            joined: RefCell::default(),
+        }
+    }
+
+    pub fn service(&self) -> &S {
+        &self.service
+    }
+
+    /// The tool definitions `tools/list` returns.
+    pub fn definitions(&self) -> Vec<Value> {
+        let provider = json!({"type": "string", "enum": [self.provider]});
+        let string = json!({"type": "string"});
+        let chat = json!({"provider": provider, "chat_id": string});
+        let limit = |default: usize| json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": default});
+        let read_only = json!({"readOnlyHint": true});
+        let local = json!({
+            "readOnlyHint": false, "destructiveHint": false,
+            "idempotentHint": true, "openWorldHint": false,
+        });
+        vec![
+            tool(
+                "list_chats",
+                "List available chats with their ids, unread counts, and whether they wake this session.",
+                json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": string}),
+                &[],
+                &read_only,
+            ),
+            tool(
+                "join",
+                "Subscribe this switchboard session to future messages in an existing chat.",
+                chat.clone(),
+                &["provider", "chat_id"],
+                &local,
+            ),
+            tool(
+                "leave",
+                "Unsubscribe this switchboard session from future messages; you stay in the chat.",
+                chat.clone(),
+                &["provider", "chat_id"],
+                &local,
+            ),
+            tool(
+                "send",
+                "Send text or local files to the person's chat, optionally replying to a message there.",
+                json!({
+                    "provider": provider, "chat_id": string, "reply_to": string,
+                    // Needing text or a file is checked when called: some
+                    // agent tools refuse a schema with a top-level anyOf.
+                    "text": {"type": "string", "description": "Required unless files are given."},
+                    "files": {"type": "array", "items": string, "description": "Absolute paths of local files. Required unless text is given."},
+                }),
+                &["provider", "chat_id"],
+                &json!({
+                    "readOnlyHint": false, "destructiveHint": false,
+                    "idempotentHint": false, "openWorldHint": true,
+                }),
+            ),
+            tool(
+                "react",
+                "Add one emoji reaction to a message, or remove your matching reaction.",
+                json!({
+                    "provider": provider, "chat_id": string, "message_id": string,
+                    "emoji": string, "remove": {"type": "boolean", "default": false},
+                }),
+                &["provider", "chat_id", "message_id", "emoji"],
+                &json!({
+                    "readOnlyHint": false, "destructiveHint": true,
+                    "idempotentHint": false, "openWorldHint": true,
+                }),
+            ),
+            tool(
+                "history",
+                "Read the latest messages, oldest first, with local paths for downloaded attachments; pass `next_cursor` back for older ones.",
+                json!({"provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT), "cursor": string}),
+                &["provider", "chat_id"],
+                &read_only,
+            ),
+        ]
+    }
+
+    /// Run the tool called `name`; `None` when there is no such tool.
+    pub async fn call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolError>> {
+        let result = match name {
+            "list_chats" => self.list_chats(args).await,
+            "join" => self.set_joined(args, true),
+            "leave" => self.set_joined(args, false),
+            "send" => self.send(args).await,
+            "react" => self.react(args).await,
+            "history" => self.history(args).await,
+            _ => return None,
+        };
+        Some(result)
+    }
+
+    async fn list_chats(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: ListChatsArgs = parse(args)?;
+        let listing = self
+            .service
+            .list_chats(page(args.limit, LIST_CHATS_LIMIT, args.cursor)?)
+            .await?;
+        let joined = self.joined.borrow();
+        let chats: Vec<Value> = listing
+            .items
+            .iter()
+            .map(|chat| {
+                json!({
+                    "provider": self.provider,
+                    "chat_id": chat.id,
+                    "title": chat.title,
+                    "group": chat.group,
+                    "joined": joined.contains(&chat.id),
+                    // Messages are counted as unread once switchboard receives them.
+                    "unread": 0,
+                })
+            })
+            .collect();
+        Ok(with_cursor(json!({"chats": chats}), listing.next_cursor))
+    }
+
+    fn set_joined(&self, args: &Value, joined: bool) -> Result<Value, ToolError> {
+        let args: ChatArgs = parse(args)?;
+        self.check_provider(&args.provider)?;
+        let mut chats = self.joined.borrow_mut();
+        if joined {
+            chats.insert(args.chat_id.clone());
+        } else {
+            chats.remove(&args.chat_id);
+        }
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": joined}))
+    }
+
+    async fn send(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: SendArgs = parse(args)?;
+        self.check_provider(&args.provider)?;
+        let text = args.text.as_deref().filter(|text| !text.is_empty());
+        if text.is_none() && args.files.is_empty() {
+            return Err(invalid("send needs text or at least one file."));
+        }
+        if let Some(path) = args.files.iter().find(|path| !path.is_absolute()) {
+            return Err(invalid(format!(
+                "{} is not an absolute path.",
+                path.display()
+            )));
+        }
+        let sent = self
+            .service
+            .send(&args.chat_id, text, args.reply_to.as_deref(), &args.files);
+        let message_id = sent.await.map_err(|error| match error.code {
+            Code::OutcomeUnknown => {
+                error.with_next("Check history to see whether it arrived before sending again.")
+            }
+            _ => error,
+        })?;
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "message_id": message_id}))
+    }
+
+    async fn react(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: ReactArgs = parse(args)?;
+        self.check_provider(&args.provider)?;
+        if args.emoji.is_empty() {
+            return Err(invalid("emoji is empty."));
+        }
+        let reacted = self
+            .service
+            .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);
+        reacted.await?;
+        Ok(json!({
+            "provider": self.provider,
+            "chat_id": args.chat_id,
+            "message_id": args.message_id,
+            "emoji": args.emoji,
+            "removed": args.remove,
+        }))
+    }
+
+    async fn history(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: HistoryArgs = parse(args)?;
+        self.check_provider(&args.provider)?;
+        let page = page(args.limit, HISTORY_LIMIT, args.cursor)?;
+        let listing = self.service.history(&args.chat_id, page).await?;
+        let messages: Vec<Value> = listing.items.iter().map(message_json).collect();
+        let result =
+            json!({"provider": self.provider, "chat_id": args.chat_id, "messages": messages});
+        Ok(with_cursor(result, listing.next_cursor))
+    }
+
+    fn check_provider(&self, provider: &str) -> Result<(), ToolError> {
+        match provider == self.provider {
+            true => Ok(()),
+            false => Err(invalid(format!(
+                "Unknown provider {provider}; this session has {}.",
+                self.provider
+            ))),
+        }
+    }
+}
+
+fn tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    annotations: &Value,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "annotations": annotations,
+    })
+}
+
+fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
+    serde_json::from_value(args.clone()).map_err(|error| invalid(format!("{error}.")))
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::new(Code::InvalidArgument, message)
+}
+
+fn page(limit: Option<usize>, default: usize, cursor: Option<String>) -> Result<Page, ToolError> {
+    let limit = limit.unwrap_or(default);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(invalid(format!("limit must be between 1 and {MAX_LIMIT}.")));
+    }
+    Ok(Page { limit, cursor })
+}
+
+fn with_cursor(mut result: Value, next_cursor: Option<String>) -> Value {
+    if let Some(cursor) = next_cursor {
+        result["next_cursor"] = json!(cursor);
+    }
+    result
+}
+
+fn message_json(message: &Message) -> Value {
+    let files: Vec<Value> = message
+        .files
+        .iter()
+        .map(|file| match file {
+            Attachment::Downloaded(path) => json!({"path": path.display().to_string()}),
+            Attachment::Unavailable => json!({"unavailable": true}),
+        })
+        .collect();
+    let mut result = json!({
+        "message_id": message.id,
+        "from": message.from,
+        "sent": message.sent,
+        "text": message.text,
+        "files": files,
+    });
+    if let Some(reply_to) = &message.reply_to {
+        result["reply_to"] = json!(reply_to);
+    }
+    result
+}
