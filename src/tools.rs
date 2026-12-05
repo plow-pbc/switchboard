@@ -145,7 +145,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "join",
-                "Subscribe this session to future messages in a chat. Only later messages arrive; call history after joining to read earlier ones.",
+                "Receive a chat's future messages here, and remember the chat for this folder; send and react need it. Only later messages arrive; call history after joining to read earlier ones.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
@@ -159,7 +159,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send Markdown text or local files; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a joined chat; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -174,7 +174,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message, or remove your matching reaction when remove is true.",
+                "Add one emoji reaction to a message in a joined chat, or remove your matching reaction when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
@@ -261,6 +261,7 @@ impl<S: ChatService> Tools<S> {
         if let Some(effect) = effect.filter(|effect| !EFFECTS.contains(effect)) {
             return Err(invalid(format!("{effect} is not an effect.")));
         }
+        self.check_joined(&args.chat_id)?;
         let (reply_to, files) = (args.reply_to.as_deref(), &args.files);
         let sent = self
             .service
@@ -280,6 +281,7 @@ impl<S: ChatService> Tools<S> {
         if args.emoji.is_empty() {
             return Err(invalid("emoji is empty."));
         }
+        self.check_joined(&args.chat_id)?;
         let reacted = self
             .service
             .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);
@@ -307,6 +309,18 @@ impl<S: ChatService> Tools<S> {
         let result =
             json!({"provider": self.provider, "chat_id": args.chat_id, "messages": messages});
         Ok(with_cursor(result, listing.next_cursor))
+    }
+
+    /// Send and react act only in chats this folder has joined, so replies
+    /// to them reach the agent.
+    fn check_joined(&self, chat_id: &str) -> Result<(), ToolError> {
+        if self.config.borrow().is_joined(&self.provider, chat_id) {
+            Ok(())
+        } else {
+            Err(invalid(
+                "Join this chat to send and receive replies. Then retry.",
+            ))
+        }
     }
 
     fn check_provider(&self, provider: &str) -> Result<(), ToolError> {

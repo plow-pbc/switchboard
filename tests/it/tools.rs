@@ -183,6 +183,12 @@ fn the_provider_enum_comes_from_the_config() {
 #[tokio::test]
 async fn send_returns_the_message_id_and_history_shows_it() {
     let tools = linq_tools(one_chat());
+    ok(
+        &tools,
+        "join",
+        json!({"provider": "linq", "chat_id": "chat-123"}),
+    )
+    .await;
     let sent = ok(&tools,
             "send",
             json!({"provider": "linq", "chat_id": "chat-123", "text": "Here they are", "reply_to": "msg-1", "files": ["/tmp/slides.pdf"]}),
@@ -257,6 +263,12 @@ async fn react_adds_and_removes() {
     let service = one_chat();
     service.push("chat-123", message("msg-1", "hi"));
     let tools = linq_tools(service);
+    ok(
+        &tools,
+        "join",
+        json!({"provider": "linq", "chat_id": "chat-123"}),
+    )
+    .await;
     let reaction =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
     let added = ok(&tools, "react", reaction.clone()).await;
@@ -267,6 +279,30 @@ async fn react_adds_and_removes() {
     let mut removal = reaction.clone();
     removal["remove"] = json!(true);
     assert_eq!(ok(&tools, "react", removal).await["removed"], true);
+}
+
+#[tokio::test]
+async fn send_and_react_in_a_chat_not_joined_are_refused_before_the_service() {
+    let tools = linq_tools(one_chat());
+    let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+    let react =
+        json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    ok(&tools, "join", chat.clone()).await;
+    ok(&tools, "leave", chat).await;
+    for (tool, arguments) in [("send", send), ("react", react)] {
+        let (body, failed) = call(&tools, tool, arguments).await;
+        assert!(failed, "{tool} succeeded: {body}");
+        assert_eq!(
+            body,
+            json!({"error": {
+                "code": "invalid_argument",
+                "message": "Join this chat to send and receive replies. Then retry.",
+            }}),
+            "{tool}"
+        );
+    }
+    assert_eq!(tools.service().calls(), 0, "the service was never called");
 }
 
 #[tokio::test]
@@ -333,6 +369,12 @@ async fn bad_arguments_are_invalid_argument() {
 #[tokio::test]
 async fn a_service_failure_keeps_its_code() {
     let tools = linq_tools(one_chat());
+    ok(
+        &tools,
+        "join",
+        json!({"provider": "linq", "chat_id": "chat-123"}),
+    )
+    .await;
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let react =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});

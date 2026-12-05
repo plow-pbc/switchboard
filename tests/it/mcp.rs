@@ -103,6 +103,8 @@ async fn tools_list_gives_the_six_definitions() {
 #[tokio::test]
 async fn a_tool_result_or_failure_is_one_text_block_of_json() {
     with_server(one_chat(), async |mut agent, _| {
+        let join = json!({"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}});
+        agent.request("tools/call", join).await;
         let send = json!({"name": "send", "arguments": {"provider": "linq", "chat_id": "chat-123", "text": "hi"}});
         let sent = agent.request("tools/call", send).await;
         assert_eq!(
