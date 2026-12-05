@@ -128,24 +128,29 @@ async fn failed_update(release: Release, key: &KeyPair, exe: &Path) -> String {
     error.to_string()
 }
 
+/// A running `v0.1.0`, from before releases had builds, is build 0.
 #[tokio::test]
 async fn a_newer_build_is_renamed_over_the_binary() {
-    let key = key();
-    let (url, _) = serve(good(&key)).await;
-    let exe = installed();
+    for running in ["v0.1.0-1", "v0.1.0"] {
+        let key = key();
+        let (url, _) = serve(good(&key)).await;
+        let exe = installed();
 
-    let said = update(&url, &key.pk.to_base64(), Some("v0.1.0-1"), &exe)
-        .await
-        .unwrap();
+        let said = update(&url, &key.pk.to_base64(), Some(running), &exe)
+            .await
+            .unwrap();
 
-    assert_eq!(
-        said,
-        "updated switchboard from v0.1.0-1 to v0.1.0-2; restart your Claude Code and Codex sessions to use it"
-    );
-    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
-    let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o755);
-    assert_eq!(folder(&exe), ["switchboard"], "no temp file is left");
+        assert_eq!(
+            said,
+            format!(
+                "updated switchboard from {running} to v0.1.0-2; restart your Claude Code and Codex sessions to use it"
+            )
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), NEW);
+        let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(folder(&exe), ["switchboard"], "no temp file is left");
+    }
 }
 
 #[tokio::test]
@@ -162,19 +167,6 @@ async fn the_same_or_a_newer_build_running_is_up_to_date() {
         assert_eq!(said, format!("switchboard {running} is already up to date"));
         assert_untouched(&exe);
     }
-}
-
-#[tokio::test]
-async fn a_release_tagged_without_a_build_is_build_0() {
-    let key = key();
-    let (url, _) = serve(good(&key)).await;
-    let exe = installed();
-
-    update(&url, &key.pk.to_base64(), Some("v0.1.0"), &exe)
-        .await
-        .unwrap();
-
-    assert_eq!(std::fs::read(&exe).unwrap(), NEW);
 }
 
 #[test]
