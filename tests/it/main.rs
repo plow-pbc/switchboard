@@ -8,6 +8,7 @@ mod install;
 mod mcp;
 mod session;
 mod tools;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

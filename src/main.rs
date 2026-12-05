@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{fs, io};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use switchboard::{install, session};
+use switchboard::{install, session, update};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -19,6 +20,8 @@ enum Command {
     Install { agent: Agent },
     /// Remove switchboard from an agent tool.
     Uninstall { agent: Agent },
+    /// Replace this binary with the latest release.
+    Update,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -46,6 +49,7 @@ fn main() -> ExitCode {
         Command::Uninstall {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
+        Command::Update => self_update(),
         Command::Mcp {
             agent: Agent::Claude,
         } => mcp_claude(),
@@ -78,6 +82,22 @@ fn mcp_claude() -> std::io::Result<()> {
     ran.map_err(std::io::Error::other)
 }
 
+/// `switchboard update`, on the running binary's real path.
+fn self_update() -> io::Result<()> {
+    let exe = std::env::current_exe().and_then(fs::canonicalize)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let message = runtime.block_on(update::update(
+        update::RELEASES,
+        update::SWITCHBOARD_RELEASE_PUBKEY,
+        update::RELEASE_TAG,
+        &exe,
+    ))?;
+    println!("{message}");
+    Ok(())
+}
+
 /// Where `install claude` writes switchboard's Claude Code plugin.
 fn claude_plugin() -> PathBuf {
     let home = std::env::home_dir().expect("a home folder");
@@ -96,9 +116,9 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_the_three_subcommands() {
+    fn help_lists_the_subcommands() {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
-        assert_eq!(names, ["mcp", "install", "uninstall"]);
+        assert_eq!(names, ["mcp", "install", "uninstall", "update"]);
     }
 }
