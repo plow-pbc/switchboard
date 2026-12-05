@@ -9,7 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::{RequestBuilder, Response};
+use reqwest::{RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ impl fmt::Display for Error {
 /// Holds the API key, so it deliberately doesn't implement `Debug`.
 pub struct Client {
     http: reqwest::Client,
-    base_url: String,
+    base_url: Url,
     api_key: String,
 }
 
@@ -60,7 +60,7 @@ impl Client {
             .expect("the HTTP client settings are valid");
         Client {
             http,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: Url::parse(base_url).expect("the base URL is valid"),
             api_key,
         }
     }
@@ -92,7 +92,7 @@ impl Client {
         }
         let request = self
             .http
-            .post(self.url(&format!("/v3/chats/{chat_id}/messages")))
+            .post(self.url(&["v3", "chats", chat_id, "messages"])?)
             .json(&json!({"message": message}));
 
         #[derive(Deserialize)]
@@ -118,7 +118,7 @@ impl Client {
         };
         let request = self
             .http
-            .post(self.url(&format!("/v3/messages/{message_id}/reactions")))
+            .post(self.url(&["v3", "messages", message_id, "reactions"])?)
             .json(&body);
         self.call(request).await?;
         Ok(())
@@ -129,7 +129,7 @@ impl Client {
     pub async fn start_typing(&self, chat_id: &str) -> Result<(), Error> {
         let request = self
             .http
-            .post(self.url(&format!("/v3/chats/{chat_id}/typing")));
+            .post(self.url(&["v3", "chats", chat_id, "typing"])?);
         self.call(request).await?;
         Ok(())
     }
@@ -141,11 +141,14 @@ impl Client {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let request = self.http.post(self.url("/v3/attachments")).json(&json!({
-            "filename": filename,
-            "content_type": content_type(path),
-            "size_bytes": bytes.len(),
-        }));
+        let request = self
+            .http
+            .post(self.url(&["v3", "attachments"])?)
+            .json(&json!({
+                "filename": filename,
+                "content_type": content_type(path),
+                "size_bytes": bytes.len(),
+            }));
 
         #[derive(Deserialize)]
         struct Slot {
@@ -174,8 +177,24 @@ impl Client {
         Ok(slot.attachment_id)
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url)
+    /// The API URL for these path segments. Each segment is escaped, and
+    /// segments a URL would drop are refused, so an id can't change which
+    /// endpoint is called.
+    fn url(&self, segments: &[&str]) -> Result<Url, Error> {
+        if segments
+            .iter()
+            .any(|segment| ["", ".", ".."].contains(segment))
+        {
+            return Err(Error::Failed(
+                "an id can't be empty, \".\" or \"..\"".into(),
+            ));
+        }
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .expect("the base URL is http(s)")
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
     }
 
     /// Make one API request and sort out what its failure means.
@@ -550,6 +569,25 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].method, Method::POST);
         assert_eq!(seen[0].path, "/v3/chats/chat-123/typing");
+    }
+
+    #[test]
+    fn ids_stay_inside_their_own_path_segment() {
+        let client = Client::new(
+            "https://example.com/api/partner",
+            "test-key".into(),
+            TIMEOUT,
+        );
+
+        let url = |id| client.url(&["v3", "chats", id, "typing"]);
+
+        assert_eq!(
+            url("a/b?c").map(String::from),
+            Ok("https://example.com/api/partner/v3/chats/a%2Fb%3Fc/typing".into())
+        );
+        for id in ["", ".", ".."] {
+            assert!(matches!(url(id), Err(Error::Failed(_))), "{id:?}");
+        }
     }
 
     #[test]
