@@ -99,15 +99,7 @@ async fn answer(
 
 /// An installed switchboard holding `OLD`, alone in a new folder.
 fn installed() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let folder = format!(
-        "switchboard-update-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let dir = std::env::temp_dir().join(folder);
-    std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join("switchboard");
+    let exe = crate::temp_dir().join("switchboard");
     std::fs::write(&exe, OLD).unwrap();
     exe
 }
@@ -171,69 +163,36 @@ async fn the_latest_release_already_running_is_up_to_date() {
 }
 
 #[tokio::test]
-async fn a_tampered_hash_list_is_refused() {
-    let key = key();
-    let mut release = good(&key);
-    let sums = release.files.get_mut("SHA256SUMS").unwrap();
-    sums[0] = if sums[0] == b'0' { b'1' } else { b'0' };
-    let exe = installed();
-
-    let error = failed_update(release, &key, &exe).await;
-
-    assert!(
-        error.ends_with("/download/v0.2.0/SHA256SUMS is not signed with switchboard's release key"),
-        "{error}"
-    );
-    assert_untouched(&exe);
-}
-
-#[tokio::test]
-async fn a_release_signed_with_another_key_is_refused() {
-    let exe = installed();
-
-    let error = failed_update(good(&key()), &key(), &exe).await;
-
-    assert!(
-        error.contains("is not signed with switchboard's release key"),
-        "{error}"
-    );
-    assert_untouched(&exe);
-}
-
-#[tokio::test]
-async fn a_signature_for_another_tag_is_refused() {
-    let key = key();
-    let release = release("v0.2.0", NEW, &key, "switchboard v0.1.5");
-    let exe = installed();
-
-    let error = failed_update(release, &key, &exe).await;
-
-    assert!(
-        error.ends_with("SHA256SUMS is signed for another release"),
-        "{error}"
-    );
-    assert_untouched(&exe);
-}
-
-#[tokio::test]
-async fn a_binary_that_does_not_match_its_hash_is_refused() {
-    let key = key();
-    let mut release = good(&key);
-    release
-        .files
-        .insert(asset().unwrap().to_owned(), b"something else".to_vec());
-    let exe = installed();
-
-    let error = failed_update(release, &key, &exe).await;
-
+async fn invalid_releases_leave_the_install_untouched() {
+    let (key, other) = (key(), key());
     let asset = asset().unwrap();
-    assert!(
-        error.ends_with(&format!(
-            "/download/v0.2.0/{asset} doesn't match its hash in SHA256SUMS"
-        )),
-        "{error}"
-    );
-    assert_untouched(&exe);
+    let mut tampered = good(&key);
+    let sums = tampered.files.get_mut("SHA256SUMS").unwrap();
+    sums[0] = if sums[0] == b'0' { b'1' } else { b'0' };
+    let mut mismatched = good(&key);
+    mismatched
+        .files
+        .insert(asset.to_owned(), b"something else".to_vec());
+    let not_signed = "/download/v0.2.0/SHA256SUMS is not signed with switchboard's release key";
+    let cases = [
+        (tampered, not_signed.to_owned()),
+        (good(&other), not_signed.to_owned()),
+        (
+            release("v0.2.0", NEW, &key, "switchboard v0.1.5"),
+            "/download/v0.2.0/SHA256SUMS is signed for another release".to_owned(),
+        ),
+        (
+            mismatched,
+            format!("/download/v0.2.0/{asset} doesn't match its hash in SHA256SUMS"),
+        ),
+    ];
+
+    for (release, expected) in cases {
+        let exe = installed();
+        let error = failed_update(release, &key, &exe).await;
+        assert!(error.ends_with(&expected), "{error}");
+        assert_untouched(&exe);
+    }
 }
 
 #[tokio::test]
