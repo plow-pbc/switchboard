@@ -3,4 +3,5 @@
 
 pub mod chat;
 pub mod error;
+pub mod mcp;
 pub mod tools;
