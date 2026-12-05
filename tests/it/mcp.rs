@@ -62,7 +62,7 @@ pub async fn with_server(
     let (agent, input, output) = connect();
     let tools = Rc::new(linq_tools(service));
     tokio::select! {
-        served = serve(input, output, tools.clone(), mode, |_| {}) => panic!("server stopped: {served:?}"),
+        served = serve(input, output, tools.clone(), mode, |_, _| {}) => panic!("server stopped: {served:?}"),
         () = test(agent, tools) => {}
     }
 }
@@ -206,7 +206,7 @@ async fn a_call_still_running_at_end_of_input_is_answered() {
         agent.read().await
     };
     let (served, reply) = tokio::join!(
-        serve(input, output, tools.clone(), Mode::Agent, |_| {}),
+        serve(input, output, tools.clone(), Mode::Agent, |_, _| {}),
         reply
     );
     served.unwrap();
@@ -228,7 +228,7 @@ async fn a_closed_output_stops_the_server() {
     // `to_server` stays open: the server stops because it can't reply.
     let tools = Rc::new(linq_tools(one_chat()));
     assert!(
-        serve(input, output, tools, Mode::Agent, |_| {})
+        serve(input, output, tools, Mode::Agent, |_, _| {})
             .await
             .is_err()
     );
@@ -319,6 +319,6 @@ async fn the_end_of_input_ends_an_open_stream() {
         assert_eq!(agent.read().await, None);
     };
     let tools = Rc::new(linq_tools(FakeService::new()));
-    let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_| {}), client);
+    let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_, _| {}), client);
     served.unwrap();
 }
