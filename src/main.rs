@@ -17,8 +17,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the MCP server (started by Claude Code or Codex).
-    Mcp { agent: Agent },
+    /// Run the MCP server (bare for any polling client, or pass claude/codex to push incoming messages).
+    Mcp { agent: Option<Agent> },
     /// Register switchboard with an agent tool.
     Install { agent: Agent },
     /// Remove switchboard from an agent tool.
@@ -54,11 +54,12 @@ fn main() -> ExitCode {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
         Command::Update => self_update(),
+        Command::Mcp { agent: None } => mcp_bare(),
         Command::Mcp {
-            agent: Agent::Claude,
+            agent: Some(Agent::Claude),
         } => mcp_claude(),
         Command::Mcp {
-            agent: Agent::Codex,
+            agent: Some(Agent::Codex),
         } => mcp_codex(),
     };
     match done {
@@ -68,6 +69,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Serve any MCP client the tools of the folder it started switchboard in.
+fn mcp_bare() -> io::Result<()> {
+    let folder = std::env::current_dir()?;
+    run_session(session::bare(&folder))
 }
 
 /// Serve the Claude Code session that started switchboard, in its folder.
@@ -121,9 +128,9 @@ fn claude_plugin() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser, ValueEnum};
 
-    use super::Cli;
+    use super::{Cli, Command};
 
     #[test]
     fn cli_definition_is_valid() {
@@ -135,5 +142,19 @@ mod tests {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
         assert_eq!(names, ["mcp", "install", "uninstall", "update"]);
+    }
+
+    #[test]
+    fn mcp_takes_an_optional_agent() {
+        for (args, agent) in [
+            (&["switchboard", "mcp"][..], None),
+            (&["switchboard", "mcp", "codex"], Some("codex")),
+        ] {
+            let Command::Mcp { agent: parsed } = Cli::try_parse_from(args).unwrap().command else {
+                panic!("not mcp");
+            };
+            let parsed = parsed.map(|a| a.to_possible_value().unwrap().get_name().to_owned());
+            assert_eq!(parsed.as_deref(), agent);
+        }
     }
 }

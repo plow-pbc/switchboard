@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use switchboard::mcp::serve;
+use switchboard::mcp::{EVENTS_INSTRUCTIONS, Mode, POLLING_INSTRUCTIONS, serve};
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
@@ -31,12 +31,12 @@ pub fn connect() -> (Agent, DuplexStream, DuplexStream) {
 }
 
 impl Agent {
-    async fn write(&mut self, line: &str) {
+    pub async fn write(&mut self, line: &str) {
         let line = format!("{line}\n");
         self.to_server.write_all(line.as_bytes()).await.unwrap();
     }
 
-    async fn read(&mut self) -> Option<Value> {
+    pub async fn read(&mut self) -> Option<Value> {
         let line = self.from_server.next_line().await.unwrap()?;
         Some(serde_json::from_str(&line).unwrap())
     }
@@ -53,14 +53,27 @@ impl Agent {
     }
 }
 
-/// Run `test` as an agent talking to a server over `service`.
-async fn with_server(service: FakeService, test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>)) {
+/// Run `test` as an agent talking to a server in `mode` over `service`.
+pub async fn with_server(
+    mode: Mode,
+    service: FakeService,
+    test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>),
+) {
     let (agent, input, output) = connect();
     let tools = Rc::new(linq_tools(service));
     tokio::select! {
-        served = serve(input, output, tools.clone(), |_| {}) => panic!("server stopped: {served:?}"),
+        served = serve(input, output, tools.clone(), mode, |_| {}) => panic!("server stopped: {served:?}"),
         () = test(agent, tools) => {}
     }
+}
+
+/// `params` as a 2026-07-28 request sends them.
+pub fn modern(mut params: Value) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    params
 }
 
 fn one_chat() -> FakeService {
@@ -77,7 +90,7 @@ fn history_call(id: &str) -> String {
 
 #[tokio::test]
 async fn initialize_gives_the_server_instructions() {
-    with_server(FakeService::new(), async |mut agent, _| {
+    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
         let params = json!({"protocolVersion": "2025-03-26", "capabilities": {}});
         let reply = agent.request("initialize", params).await;
         let result = &reply["result"];
@@ -92,7 +105,7 @@ async fn initialize_gives_the_server_instructions() {
 
 #[tokio::test]
 async fn tools_list_gives_the_six_definitions() {
-    with_server(FakeService::new(), async |mut agent, tools| {
+    with_server(Mode::Agent, FakeService::new(), async |mut agent, tools| {
         let reply = agent.request("tools/list", json!({})).await;
         assert_eq!(reply["result"]["tools"], json!(tools.definitions()));
         assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 6);
@@ -102,7 +115,7 @@ async fn tools_list_gives_the_six_definitions() {
 
 #[tokio::test]
 async fn a_tool_result_or_failure_is_one_text_block_of_json() {
-    with_server(one_chat(), async |mut agent, _| {
+    with_server(Mode::Agent, one_chat(), async |mut agent, _| {
         let join = json!({"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}});
         agent.request("tools/call", join).await;
         let send = json!({"name": "send", "arguments": {"provider": "linq", "chat_id": "chat-123", "text": "hi"}});
@@ -127,7 +140,7 @@ async fn a_tool_result_or_failure_is_one_text_block_of_json() {
 
 #[tokio::test]
 async fn protocol_errors_are_json_rpc_errors() {
-    with_server(FakeService::new(), async |mut agent, _| {
+    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
         let unknown_tool = agent
             .request(
                 "tools/call",
@@ -164,7 +177,7 @@ async fn protocol_errors_are_json_rpc_errors() {
 
 #[tokio::test]
 async fn a_held_call_does_not_block_later_requests() {
-    with_server(one_chat(), async |mut agent, tools| {
+    with_server(Mode::Agent, one_chat(), async |mut agent, tools| {
         let release = tools.service().hold_next_call();
         agent.write(&history_call("held")).await;
         let list = agent.request("tools/list", json!({})).await;
@@ -192,7 +205,10 @@ async fn a_call_still_running_at_end_of_input_is_answered() {
         release.notify_one();
         agent.read().await
     };
-    let (served, reply) = tokio::join!(serve(input, output, tools.clone(), |_| {}), reply);
+    let (served, reply) = tokio::join!(
+        serve(input, output, tools.clone(), Mode::Agent, |_| {}),
+        reply
+    );
     served.unwrap();
     assert_eq!(reply.expect("a reply")["id"], "last");
 }
@@ -211,5 +227,98 @@ async fn a_closed_output_stops_the_server() {
 
     // `to_server` stays open: the server stops because it can't reply.
     let tools = Rc::new(linq_tools(one_chat()));
-    assert!(serve(input, output, tools, |_| {}).await.is_err());
+    assert!(
+        serve(input, output, tools, Mode::Agent, |_| {})
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn bare_mode_speaks_2026_07_28_beside_the_handshake() {
+    with_server(Mode::Bare, FakeService::new(), async |mut agent, tools| {
+        let discover = agent.request("server/discover", modern(json!({}))).await;
+        let result = &discover["result"];
+        assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
+        let extensions = json!({"io.modelcontextprotocol/events": {}});
+        assert_eq!(result["capabilities"]["extensions"], extensions);
+        assert_eq!(result["instructions"], EVENTS_INSTRUCTIONS);
+        let list = agent.request("tools/list", modern(json!({}))).await;
+        for result in [&discover["result"], &list["result"]] {
+            assert_eq!(result["resultType"], "complete");
+            assert_eq!(
+                (&result["ttlMs"], &result["cacheScope"]),
+                (&json!(0), &json!("private"))
+            );
+            assert_eq!(
+                result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                "switchboard"
+            );
+        }
+        assert_eq!(list["result"]["tools"], json!(tools.definitions()));
+
+        let missing = agent.request("server/discover", json!({})).await;
+        assert_eq!(missing["error"]["code"], -32602);
+        let mut old = modern(json!({}));
+        old["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2026-01-01");
+        let refused = agent.request("tools/list", old).await;
+        let data = json!({"supported": ["2026-07-28"], "requested": "2026-01-01"});
+        assert_eq!(
+            (&refused["error"]["code"], &refused["error"]["data"]),
+            (&json!(-32022), &data)
+        );
+
+        let params = json!({"protocolVersion": "2025-06-18", "capabilities": {}});
+        let initialized = agent.request("initialize", params).await;
+        assert_eq!(initialized["result"]["instructions"], POLLING_INSTRUCTIONS);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_modes_refuse_2026_07_28_and_events() {
+    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
+        for method in ["server/discover", "events/list", "events/stream"] {
+            let reply = agent.request(method, modern(json!({}))).await;
+            assert_eq!(reply["error"]["code"], -32601, "{method}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_bare_mode_honours_a_cancel() {
+    for (mode, next) in [(Mode::Bare, json!(1)), (Mode::Agent, json!("held"))] {
+        with_server(mode, one_chat(), async |mut agent, tools| {
+            let release = tools.service().hold_next_call();
+            agent.write(&history_call("held")).await;
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": "held"}});
+            agent.write(&cancel.to_string()).await;
+            release.notify_one();
+            agent
+                .write(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                .await;
+            assert_eq!(agent.read().await.unwrap()["id"], next);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_input_ends_an_open_stream() {
+    let (mut agent, input, output) = connect();
+    let client = async {
+        let stream = json!({"jsonrpc": "2.0", "id": 1, "method": "events/stream",
+            "params": modern(json!({"name": "message.received"}))});
+        agent.write(&stream.to_string()).await;
+        let active = agent.read().await.unwrap();
+        assert_eq!(active["method"], "notifications/events/active");
+        agent.to_server.shutdown().await.unwrap();
+        // No final reply: the output just ends.
+        assert_eq!(agent.read().await, None);
+    };
+    let tools = Rc::new(linq_tools(FakeService::new()));
+    let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_| {}), client);
+    served.unwrap();
 }

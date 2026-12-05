@@ -8,6 +8,7 @@ pub mod codex;
 pub mod config;
 pub mod delivery;
 pub mod error;
+mod events;
 pub mod install;
 mod linq;
 pub mod mcp;
