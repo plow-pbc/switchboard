@@ -1,12 +1,19 @@
 //! The Claude Code agent tool's socket, driven by a fake plugin.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use serde_json::Value;
 use switchboard::agent::AgentTool;
+use switchboard::chat::Message;
 use switchboard::claude::{ClaudeCode, socket_path};
+use switchboard::config::Config;
+use switchboard::delivery::{Delivery, Unread};
+
+use crate::fake::{FakeService, message};
 
 /// The plugin's side: HTTP over the session's socket.
 pub struct Plugin {
@@ -132,4 +139,50 @@ async fn a_stale_socket_file_is_replaced() {
         plugin.ack(wake["id"].as_str().unwrap()).await;
     };
     tokio::join!(claude.deliver("wake"), session);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
+    let service = FakeService::new();
+    service.add_chat("chat-123", None, false);
+    let path = crate::config_file();
+    let record = path.with_file_name("delivered.json");
+    let config = RefCell::new(Config::load(&path).unwrap());
+    config
+        .borrow_mut()
+        .join("linq", "chat-123", "2026-12-04T18:00:00Z")
+        .unwrap();
+    let unread = Unread::default();
+    let socket = new_socket();
+    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let mut delivery =
+        Delivery::load("linq", &service, &config, &unread, &claude, &record).unwrap();
+    let from_them = |id: &str| Message {
+        sent: "2026-12-04T18:02:11Z".to_owned(),
+        ..message(id, "hi")
+    };
+
+    // No plugin is running: the wake is given up on, with the clock paused
+    // so the wait passes at once. Code that waits forever fails here.
+    let first = from_them("msg-1");
+    tokio::time::timeout(
+        Duration::from_secs(3600),
+        delivery.arrived("chat-123", &first),
+    )
+    .await
+    .expect("delivery gives up on a wake no plugin takes");
+
+    // A plugin shows up for the next message, in real time.
+    tokio::time::resume();
+    let plugin = Plugin::new(&socket);
+    let session = async {
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains("msg-2"), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+    let second = from_them("msg-2");
+    tokio::join!(delivery.arrived("chat-123", &second), session);
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(saved["chat-123"]["delivered"], serde_json::json!(["msg-2"]));
 }

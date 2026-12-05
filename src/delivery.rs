@@ -189,7 +189,9 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             return;
         }
         let wake = wake::render(&self.provider, chat_id, group, message);
-        self.agent.deliver(&wake).await;
+        if !self.agent.deliver(&wake).await {
+            return;
+        }
         self.mark_delivered(chat_id, &message.id);
         // Typing is a courtesy: a service that refuses it (Linq does in
         // groups) must not hold up the next wake.

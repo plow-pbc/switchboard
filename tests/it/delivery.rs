@@ -19,11 +19,12 @@ struct FakeAgent {
 }
 
 impl AgentTool for FakeAgent {
-    async fn deliver(&self, wake: &str) {
+    async fn deliver(&self, wake: &str) -> bool {
         if self.crashed {
             std::future::pending::<()>().await;
         }
         self.wakes.borrow_mut().push(wake.to_owned());
+        true
     }
 }
 
