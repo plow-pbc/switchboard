@@ -1,28 +1,25 @@
 //! Delivery, from the fake chat service to a fake agent tool.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::chat::{ChatService, Inbound, Message};
-use switchboard::config::Config;
-use switchboard::delivery::{Delivery, Unread};
+use switchboard::config::{self, Config};
+use switchboard::delivery::Delivery;
+use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeService, message};
 
-/// An agent tool that takes every wake at once, or, when `crashed`, never.
+/// An agent tool that takes every wake at once.
 #[derive(Default)]
 struct FakeAgent {
     wakes: RefCell<Vec<String>>,
-    crashed: bool,
 }
 
 impl AgentTool for FakeAgent {
     async fn deliver(&self, wake: &str) -> bool {
-        if self.crashed {
-            std::future::pending::<()>().await;
-        }
         self.wakes.borrow_mut().push(wake.to_owned());
         true
     }
@@ -43,28 +40,15 @@ impl FakeAgent {
 
 const JOINED: &str = "2026-12-04T18:00:00Z";
 
-/// A fresh `switchboard.toml` with no chats joined, no unread counts, and
-/// where delivery saves its record next to it.
-fn setup() -> (RefCell<Config>, Unread, PathBuf) {
-    let path = crate::config_file();
-    let record = path.with_file_name("delivered.json");
-    let config = RefCell::new(Config::load(&path).unwrap());
-    (config, Unread::default(), record)
+/// Join chat-123 as if at `at`.
+fn join(joined: &Joined, at: &str) {
+    joined
+        .borrow_mut()
+        .insert("chat-123".to_owned(), at.to_owned());
 }
 
-fn join(config: &RefCell<Config>, at: &str) {
-    config.borrow_mut().join("linq", "chat-123", at).unwrap();
-}
-
-/// switchboard starting, or starting again after a restart.
-fn start<'a>(
-    service: &'a FakeService,
-    config: &'a RefCell<Config>,
-    unread: &'a Unread,
-    record: &Path,
-) -> Delivery<'a, FakeService, FakeAgent> {
-    let agent = FakeAgent::default();
-    Delivery::load("linq", service, config, unread, agent, record).unwrap()
+fn start<'a>(service: &'a FakeService, joined: &'a Joined) -> Delivery<'a, FakeService, FakeAgent> {
+    Delivery::new("linq", service, joined, FakeAgent::default())
 }
 
 fn from_them(id: &str, sent: &str) -> Message {
@@ -106,9 +90,9 @@ async fn receive(delivery: &mut Delivery<'_, FakeService, FakeAgent>, service: &
 async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    let mut delivery = start(&service, &config, &unread, &record);
+    let joined = Joined::default();
+    join(&joined, JOINED);
+    let mut delivery = start(&service, &joined);
 
     // It comes in live, again live, and in history. The fake refuses
     // typing, as Linq does in groups; the wake still goes.
@@ -122,80 +106,38 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
             "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"false\" sent=\"2026-12-04T18:02:11Z\">\n  <text>hi</text>\n</switchboard>"
         ]
     );
-
-    let mut restarted = start(&service, &config, &unread, &record);
-    restarted.catch_up().await;
-    assert!(restarted.agent().delivered().is_empty());
 }
 
 #[tokio::test]
-async fn an_unjoined_chat_counts_unread_and_a_joined_one_wakes() {
+async fn an_unjoined_chat_is_skipped_and_a_joined_one_wakes() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, true);
-    let (config, unread, record) = setup();
-    let mut delivery = start(&service, &config, &unread, &record);
-    for id in ["msg-1", "msg-2"] {
-        arrive(
-            &mut delivery,
-            &service,
-            "chat-123",
-            from_them(id, "2026-12-04T18:01:00Z"),
-        )
-        .await;
-    }
-    arrive(
-        &mut delivery,
-        &service,
-        "chat-123",
-        from_me("msg-3", "2026-12-04T18:02:00Z"),
-    )
-    .await;
-    assert_eq!(unread.borrow()["chat-123"], 2);
+    let joined = Joined::default();
+    let mut delivery = start(&service, &joined);
+    let before = from_them("msg-1", "2026-12-04T18:01:00Z");
+    arrive(&mut delivery, &service, "chat-123", before).await;
     assert!(delivery.agent().delivered().is_empty());
 
-    join(&config, "2026-12-04T18:03:00Z");
+    join(&joined, "2026-12-04T18:03:00Z");
     arrive(
         &mut delivery,
         &service,
         "chat-123",
-        from_them("msg-4", "2026-12-04T18:04:00Z"),
+        from_them("msg-2", "2026-12-04T18:04:00Z"),
     )
     .await;
     delivery.catch_up().await;
-    assert_eq!(delivery.agent().delivered(), ["msg-4"]);
+    assert_eq!(delivery.agent().delivered(), ["msg-2"]);
     assert!(delivery.agent().wakes.borrow()[0].contains(" group=\"true\" "));
-}
-
-#[tokio::test]
-async fn a_crash_before_the_agent_takes_a_message_repeats_it() {
-    let service = FakeService::new();
-    service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    let crashed = FakeAgent {
-        crashed: true,
-        ..FakeAgent::default()
-    };
-    let mut delivery =
-        Delivery::load("linq", &service, &config, &unread, crashed, &record).unwrap();
-    let hello = from_them("msg-456", "2026-12-04T18:02:11Z");
-    let delivering = arrive(&mut delivery, &service, "chat-123", hello);
-    let taken = tokio::time::timeout(Duration::from_millis(10), delivering).await;
-    assert!(taken.is_err(), "the agent never takes it");
-    drop(delivery);
-
-    let mut restarted = start(&service, &config, &unread, &record);
-    restarted.catch_up().await;
-    assert_eq!(restarted.agent().delivered(), ["msg-456"]);
 }
 
 #[tokio::test]
 async fn catch_up_delivers_what_was_missed_oldest_first() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    let mut delivery = start(&service, &config, &unread, &record);
+    let joined = Joined::default();
+    join(&joined, JOINED);
+    let mut delivery = start(&service, &joined);
 
     // Arrived while switchboard was down, some late. msg-j1 and msg-j2 are
     // in the second of the join: as text, "…00.5Z" would sort before
@@ -235,31 +177,18 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
 }
 
 #[tokio::test]
-async fn messages_since_a_join_reach_a_switchboard_started_later() {
-    let service = FakeService::new();
-    service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
-
-    let mut delivery = start(&service, &config, &unread, &record);
-    delivery.catch_up().await;
-    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
-}
-
-#[tokio::test]
 async fn joining_again_skips_what_came_while_left() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    let mut delivery = start(&service, &config, &unread, &record);
+    let joined = Joined::default();
+    join(&joined, JOINED);
+    let mut delivery = start(&service, &joined);
     let first = from_them("msg-1", "2026-12-04T18:01:00Z");
     arrive(&mut delivery, &service, "chat-123", first).await;
 
-    config.borrow_mut().leave("linq", "chat-123").unwrap();
+    joined.borrow_mut().remove("chat-123");
     service.push("chat-123", from_them("msg-left", "2026-12-04T18:02:00Z"));
-    join(&config, "2026-12-04T18:03:00Z");
+    join(&joined, "2026-12-04T18:03:00Z");
     service.push("chat-123", from_them("msg-2", "2026-12-04T18:04:00Z"));
     delivery.catch_up().await;
     assert_eq!(delivery.agent().delivered(), ["msg-1", "msg-2"]);
@@ -269,9 +198,9 @@ async fn joining_again_skips_what_came_while_left() {
 async fn a_chat_left_during_catch_up_does_not_wake() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let (config, unread, record) = setup();
-    join(&config, JOINED);
-    let mut delivery = start(&service, &config, &unread, &record);
+    let joined = Joined::default();
+    join(&joined, JOINED);
+    let mut delivery = start(&service, &joined);
     let first = from_them("msg-1", "2026-12-04T18:01:00Z");
     arrive(&mut delivery, &service, "chat-123", first).await;
     service.push("chat-123", from_them("msg-2", "2026-12-04T18:02:00Z"));
@@ -279,34 +208,146 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
     // Leave while catch-up waits for the chat's history.
     let history_read = service.hold_next_call();
     let leave = async {
-        config.borrow_mut().leave("linq", "chat-123").unwrap();
+        joined.borrow_mut().remove("chat-123");
         history_read.notify_one();
     };
     tokio::join!(delivery.catch_up(), leave);
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }
 
-#[tokio::test]
-async fn a_chat_joined_by_hand_counts_from_when_catch_up_starts() {
+/// A session in the folder of `path`: its tools, each with a fake service of
+/// its own, as each session has its own Linq listener.
+fn session(path: &std::path::Path) -> Tools<FakeService> {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let path = crate::config_file();
-    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
-    let config = RefCell::new(Config::load(&path).unwrap());
-    let unread = Unread::default();
-    let record = path.with_file_name("delivered.json");
-    let mut delivery = start(&service, &config, &unread, &record);
+    Tools::new("linq", service, Config::load(path).unwrap())
+}
 
-    // A message sent once catch-up has started arrives a second later,
-    // while catch-up still waits for history; delivery takes it after.
-    let history_read = service.hold_next_call();
-    let late_arrival = async {
-        let sent = switchboard::config::now();
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        service.push("chat-123", from_them("msg-1", &sent));
-        history_read.notify_one();
-    };
-    tokio::join!(delivery.catch_up(), late_arrival);
-    receive(&mut delivery, &service).await;
-    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+async fn join_chat(tools: &Tools<FakeService>) {
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    tools.call("join", &chat).await.unwrap().unwrap();
+}
+
+/// A text sent now, reaching every session's listener.
+async fn text_all(
+    sessions: &mut [(&Tools<FakeService>, Delivery<'_, FakeService, FakeAgent>)],
+    id: &str,
+) {
+    let sent = config::now();
+    for (tools, delivery) in sessions {
+        let text = Message {
+            sent: sent.clone(),
+            ..message(id, "hi")
+        };
+        arrive(delivery, tools.service(), "chat-123", text).await;
+    }
+}
+
+fn delivery(tools: &Tools<FakeService>) -> Delivery<'_, FakeService, FakeAgent> {
+    start(tools.service(), tools.joined())
+}
+
+#[tokio::test]
+async fn sessions_receive_only_chats_they_joined() {
+    // Which of two sessions in one folder join, and what each then gets.
+    let rows: [([bool; 2], [&[&str]; 2]); 2] = [
+        ([true, false], [&["msg-1"], &[]]),
+        ([true, true], [&["msg-1"], &["msg-1"]]),
+    ];
+    for (joins, expected) in rows {
+        let path = crate::config_file();
+        let (first, second) = (session(&path), session(&path));
+        for (tools, join) in [(&first, joins[0]), (&second, joins[1])] {
+            if join {
+                join_chat(tools).await;
+            }
+        }
+        let mut sessions = [(&first, delivery(&first)), (&second, delivery(&second))];
+
+        text_all(&mut sessions, "msg-1").await;
+
+        let delivered = sessions.map(|(_, delivery)| delivery.agent().delivered());
+        assert_eq!(delivered, expected, "joins: {joins:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[linq]\n");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_sends_without_joining_is_woken_by_the_reply() {
+    let path = crate::config_file();
+    let sender = session(&path);
+    let mut sessions = [(&sender, delivery(&sender))];
+
+    let text = json!({"provider": "linq", "chat_id": "chat-123", "text": "Stuck: which branch?"});
+    sender.call("send", &text).await.unwrap().unwrap();
+    text_all(&mut sessions, "msg-reply").await;
+
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-reply"]);
+}
+
+#[tokio::test]
+async fn a_text_sent_just_before_the_join_does_not_wake() {
+    let path = crate::config_file();
+    let tools = session(&path);
+    let mut sessions = [(&tools, delivery(&tools))];
+    // Sent a moment before the join, most likely in the same second.
+    let before = from_them("msg-before", &config::now());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    join_chat(&tools).await;
+
+    let (_, delivery) = &mut sessions[0];
+    arrive(delivery, tools.service(), "chat-123", before).await;
+    delivery.catch_up().await;
+    text_all(&mut sessions, "msg-after").await;
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-after"]);
+}
+
+#[tokio::test]
+async fn an_old_message_seen_again_does_not_wake_again() {
+    let path = crate::config_file();
+    let tools = session(&path);
+    join_chat(&tools).await;
+    let mut sessions = [(&tools, delivery(&tools))];
+    // More messages than a fixed-size memory of delivered ids would keep.
+    let ids: Vec<String> = (0..250).map(|n| format!("msg-{n}")).collect();
+    for id in &ids {
+        text_all(&mut sessions, id).await;
+    }
+    let first = from_them("msg-0", &config::now());
+
+    let (_, delivery) = &mut sessions[0];
+    delivery.arrived("chat-123", &first).await;
+    assert_eq!(delivery.agent().delivered(), ids);
+}
+
+#[tokio::test]
+async fn a_restarted_session_receives_nothing_until_it_joins_again() {
+    let path = crate::config_file();
+    {
+        let before = session(&path);
+        join_chat(&before).await;
+        let mut sessions = [(&before, delivery(&before))];
+        text_all(&mut sessions, "msg-1").await;
+        assert_eq!(sessions[0].1.agent().delivered(), ["msg-1"]);
+    }
+
+    // The restarted session finds msg-1 in the chat, and msg-2 sent while
+    // it was down; msg-3 comes once it is up.
+    let restarted = session(&path);
+    let mut sessions = [(&restarted, delivery(&restarted))];
+    for id in ["msg-1", "msg-2"] {
+        let text = from_them(id, "2026-12-04T18:01:00Z");
+        restarted.service().push("chat-123", text);
+        receive(&mut sessions[0].1, restarted.service()).await;
+    }
+    sessions[0].1.catch_up().await;
+    text_all(&mut sessions, "msg-3").await;
+    assert!(sessions[0].1.agent().delivered().is_empty());
+
+    // So the join comes after msg-3.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    join_chat(&restarted).await;
+    sessions[0].1.catch_up().await;
+    text_all(&mut sessions, "msg-4").await;
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-4"]);
 }

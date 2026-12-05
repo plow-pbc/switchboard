@@ -155,7 +155,13 @@ pub trait ChatService {
     /// Show a typing indicator once; the service clears it on its own.
     async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError>;
 
-    /// Wait for the next message or reconnect. The adapter owns its
+    /// Start receiving, if this service receives at all; once started, do
+    /// nothing. Fails with `operation_failed` if it can't start.
+    async fn listen(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    /// Wait for the next message or catch-up. The adapter owns its
     /// connection and reconnects on its own.
     async fn receive(&self) -> Inbound;
 }

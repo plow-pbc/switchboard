@@ -48,14 +48,13 @@ async fn a_new_message_from_someone_else_in_a_joined_chat_is_an_event() {
     with_server(Mode::Bare, two_chats(), async |mut agent, tools| {
         open_stream(&mut agent, "s").await;
         call(&mut agent, "join", "chat-123").await;
-        let joined = tools
-            .config()
-            .borrow()
-            .joined_at("linq", "chat-123")
-            .unwrap()
-            .to_owned();
-        // Later in the second of the (whole-second) join: as text it sorts
-        // earlier, as a time it isn't.
+        let joined = "2026-12-04T18:00:00Z";
+        tools
+            .joined()
+            .borrow_mut()
+            .insert("chat-123".into(), joined.into());
+        // Later in the second of the join: as text it sorts earlier, as a
+        // time it isn't.
         let sent = joined.replace('Z', ".5Z");
         let service = tools.service();
         service.push(

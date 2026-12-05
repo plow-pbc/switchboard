@@ -1,6 +1,7 @@
 //! The six tools the agent calls, the same for every chat service.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -8,8 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::chat::{Attachment, ChatService, Message, Page};
-use crate::config::Config;
-use crate::delivery::Unread;
+use crate::config::{self, Config};
 use crate::error::{Code, ToolError};
 
 /// The most items one page of a list may ask for.
@@ -17,15 +17,18 @@ const MAX_LIMIT: usize = 100;
 const LIST_CHATS_LIMIT: usize = 50;
 const HISTORY_LIMIT: usize = 20;
 
+/// The chats this session has joined: when each was joined, as an RFC 3339
+/// timestamp, by chat id. Kept in memory only, so each session has its own.
+pub type Joined = RefCell<BTreeMap<String, String>>;
+
 /// The tools of one switchboard session, acting on one chat service.
 pub struct Tools<S> {
     /// The service's name as the agent sees it, such as `"linq"`.
     provider: String,
     service: S,
-    /// The configured providers and joined chats, saved to `switchboard.toml`.
-    config: RefCell<Config>,
-    /// Counted by delivery; joining a chat clears its count.
-    unread: Unread,
+    /// The configured providers, from `switchboard.toml`.
+    config: Config,
+    joined: Joined,
 }
 
 #[derive(Deserialize)]
@@ -99,8 +102,8 @@ impl<S: ChatService> Tools<S> {
         Tools {
             provider: provider.into(),
             service,
-            config: RefCell::new(config),
-            unread: Unread::default(),
+            config,
+            joined: Joined::default(),
         }
     }
 
@@ -112,17 +115,17 @@ impl<S: ChatService> Tools<S> {
         &self.service
     }
 
-    pub fn config(&self) -> &RefCell<Config> {
+    pub fn config(&self) -> &Config {
         &self.config
     }
 
-    pub fn unread(&self) -> &Unread {
-        &self.unread
+    pub fn joined(&self) -> &Joined {
+        &self.joined
     }
 
     /// The tool definitions `tools/list` returns.
     pub fn definitions(&self) -> Vec<Value> {
-        let provider = json!({"type": "string", "enum": self.config.borrow().providers()});
+        let provider = json!({"type": "string", "enum": self.config.providers()});
         let string = json!({"type": "string"});
         let chat = json!({"provider": provider, "chat_id": string});
         let limit = |default: usize| json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": default});
@@ -139,14 +142,14 @@ impl<S: ChatService> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number.",
+                "List chats with ids, titles, and whether this session joined them. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
             ),
             tool(
                 "join",
-                "Subscribe this folder to a chat (required for send and react). Only future messages arrive; call history for earlier ones.",
+                "Subscribe this session to a chat's future messages. Join only chats your instructions or the user name; call history for earlier messages.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
@@ -160,7 +163,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send Markdown text or local files to a joined chat; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a chat (joins it for this session); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -175,7 +178,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message in a joined chat, or remove it when remove is true.",
+                "Add one emoji reaction to a message (joins the chat for this session), or remove it when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
@@ -201,8 +204,8 @@ impl<S: ChatService> Tools<S> {
     pub async fn call(&self, name: &str, args: &Value) -> Option<Result<Value, ToolError>> {
         let result = match name {
             "list_chats" => self.list_chats(args).await,
-            "join" => self.set_joined(args, true),
-            "leave" => self.set_joined(args, false),
+            "join" => self.join(args).await,
+            "leave" => self.leave(args),
             "send" => self.send(args).await,
             "react" => self.react(args).await,
             "history" => self.history(args).await,
@@ -217,8 +220,7 @@ impl<S: ChatService> Tools<S> {
             .service
             .list_chats(page(args.limit, LIST_CHATS_LIMIT, args.cursor)?)
             .await?;
-        let config = self.config.borrow();
-        let unread = self.unread.borrow();
+        let joined = self.joined.borrow();
         let chats: Vec<Value> = listing
             .items
             .iter()
@@ -228,25 +230,39 @@ impl<S: ChatService> Tools<S> {
                     "chat_id": chat.id,
                     "title": chat.title,
                     "group": chat.group,
-                    "joined": config.is_joined(&self.provider, &chat.id),
-                    "unread": unread.get(&chat.id).copied().unwrap_or(0),
+                    "joined": joined.contains_key(&chat.id),
                 })
             })
             .collect();
         Ok(with_cursor(json!({"chats": chats}), listing.next_cursor))
     }
 
-    fn set_joined(&self, args: &Value, joined: bool) -> Result<Value, ToolError> {
+    async fn join(&self, args: &Value) -> Result<Value, ToolError> {
         let args: ChatArgs = parse(args)?;
-        self.check_provider(&args.provider)?;
-        let mut config = self.config.borrow_mut();
-        if joined {
-            config.join(&args.provider, &args.chat_id, &crate::config::now())?;
-            self.unread.borrow_mut().remove(&args.chat_id);
-        } else {
-            config.leave(&args.provider, &args.chat_id)?;
+        self.check_configured(&args.provider)?;
+        self.join_chat(&args.chat_id).await?;
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true}))
+    }
+
+    /// Join a chat if this session hasn't, starting the service's listener
+    /// first if this is the session's first join. The join counts from
+    /// before the listener started, so a catch-up finds what was sent while
+    /// it started. `send` and `react` join too, so the session sees replies.
+    async fn join_chat(&self, chat_id: &str) -> Result<(), ToolError> {
+        if !self.joined.borrow().contains_key(chat_id) {
+            let at = config::now();
+            self.service.listen().await?;
+            let mut joined = self.joined.borrow_mut();
+            joined.entry(chat_id.to_owned()).or_insert(at);
         }
-        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": joined}))
+        Ok(())
+    }
+
+    fn leave(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: ChatArgs = parse(args)?;
+        self.check_configured(&args.provider)?;
+        self.joined.borrow_mut().remove(&args.chat_id);
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": false}))
     }
 
     async fn send(&self, args: &Value) -> Result<Value, ToolError> {
@@ -266,7 +282,7 @@ impl<S: ChatService> Tools<S> {
         if let Some(effect) = effect.filter(|effect| !EFFECTS.contains(effect)) {
             return Err(invalid(format!("{effect} is not an effect.")));
         }
-        self.check_joined(&args.chat_id)?;
+        self.join_chat(&args.chat_id).await?;
         let (reply_to, files) = (args.reply_to.as_deref(), &args.files);
         let sent = self
             .service
@@ -286,7 +302,7 @@ impl<S: ChatService> Tools<S> {
         if args.emoji.is_empty() {
             return Err(invalid("emoji is empty."));
         }
-        self.check_joined(&args.chat_id)?;
+        self.join_chat(&args.chat_id).await?;
         let reacted = self
             .service
             .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);
@@ -324,15 +340,16 @@ impl<S: ChatService> Tools<S> {
         Ok(result(newer.await?))
     }
 
-    /// Send and react act only in chats this folder has joined, so replies
-    /// to them reach the agent.
-    fn check_joined(&self, chat_id: &str) -> Result<(), ToolError> {
-        if self.config.borrow().is_joined(&self.provider, chat_id) {
+    /// Joining needs the provider set up in `switchboard.toml`.
+    fn check_configured(&self, provider: &str) -> Result<(), ToolError> {
+        self.check_provider(provider)?;
+        if self.config.providers().contains(&provider) {
             Ok(())
         } else {
-            Err(invalid(
-                "Chat not joined. Call join to receive replies, then retry.",
-            ))
+            Err(invalid(format!(
+                "{provider} is not a provider in {}.",
+                config::FILE_NAME
+            )))
         }
     }
 

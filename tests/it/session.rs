@@ -43,7 +43,7 @@ fn from_them(id: &str) -> Message {
 }
 
 #[tokio::test]
-async fn a_message_reaches_the_plugin_and_the_tools_show_joins_and_unread() {
+async fn a_message_reaches_the_plugin_and_the_tools_show_joins() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
     service.add_chat("chat-456", None, false);
@@ -53,9 +53,8 @@ async fn a_message_reaches_the_plugin_and_the_tools_show_joins_and_unread() {
     let claude = ClaudeCode::listen(socket.clone()).unwrap();
     let plugin = Plugin::new(&socket);
     let (mut agent, input, output) = connect();
-    let record = path.with_file_name("delivered.json");
 
-    let session = run(tools.clone(), claude, &record, input, output);
+    let session = run(tools.clone(), claude, input, output);
     let agent_and_chat = async {
         let chat_123 = json!({"provider": "linq", "chat_id": "chat-123"});
         call(&mut agent, "join", chat_123).await;
@@ -74,15 +73,14 @@ async fn a_message_reaches_the_plugin_and_the_tools_show_joins_and_unread() {
         assert_eq!(
             listed["chats"],
             json!([
-                {"provider": "linq", "chat_id": "chat-123", "title": null, "group": false, "joined": true, "unread": 0},
-                {"provider": "linq", "chat_id": "chat-456", "title": null, "group": false, "joined": false, "unread": 1},
+                {"provider": "linq", "chat_id": "chat-123", "title": null, "group": false, "joined": true},
+                {"provider": "linq", "chat_id": "chat-456", "title": null, "group": false, "joined": false},
             ])
         );
         let chat_456 = json!({"provider": "linq", "chat_id": "chat-456"});
         call(&mut agent, "join", chat_456).await;
         let listed = call(&mut agent, "list_chats", json!({})).await;
         assert_eq!(listed["chats"][1]["joined"], true);
-        assert_eq!(listed["chats"][1]["unread"], 0);
         // The agent tool closes switchboard's stdin when the session ends.
         drop(agent);
     };
@@ -120,9 +118,8 @@ async fn the_agent_tool_sees_each_tool_call() {
         calls: Rc::clone(&calls),
     };
     let (mut agent, input, output) = connect();
-    let record = path.with_file_name("delivered.json");
 
-    let session = run(tools, watcher, &record, input, output);
+    let session = run(tools, watcher, input, output);
     let agent_calls = async {
         let params =
             json!({"name": "list_chats", "arguments": {}, "_meta": {"threadId": "thread-1"}});
@@ -269,11 +266,33 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
-    assert!(config.contains("chat-123"), "the join is saved: {config}");
+    assert_eq!(config, "[linq]\n", "the join is not saved");
     assert!(!home.join("ran").exists(), "the Linq CLI never ran");
-    let state = home.join("project/.switchboard");
-    assert!(!state.join("delivered.json").exists(), "no delivery record");
     assert!(!socket_path(&home, std::process::id()).exists(), "no wake");
+}
+
+#[test]
+fn signed_out_the_session_starts_and_join_says_so() {
+    let home = new_home("signed-out");
+    fs::write(home.join("project").join(config::FILE_NAME), "[linq]\n").unwrap();
+    let (mut child, mut stdout) = start_switchboard(&home, Some("claude"), "/usr/bin:/bin");
+
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18"}});
+    let reply = request(&mut child, &mut stdout, initialize);
+    assert!(reply["result"]["instructions"].is_string(), "{reply}");
+    let join = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
+    let reply = request(&mut child, &mut stdout, join);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let error = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        error.contains("operation_failed") && error.contains("linq login"),
+        "{error}"
+    );
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -292,8 +311,10 @@ fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
         eventually(|| socket.exists()),
         "the plugin's socket is served"
     );
-    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
-    assert_eq!(request(&mut child, &mut stdout, ping)["result"], json!({}));
+    let join = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
+    let joined = request(&mut child, &mut stdout, join);
+    assert_eq!(joined["result"]["isError"], false, "{joined}");
 
     // Claude Code may still hold switchboard's stdin open when it signals it.
     let stdin = child.stdin.take();

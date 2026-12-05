@@ -1,6 +1,6 @@
 //! One switchboard session: the MCP server the agent calls and, for an agent
-//! tool switchboard can wake, the delivery of joined chats' messages to it,
-//! running side by side until the agent goes away.
+//! tool switchboard can wake, the delivery of the session's joined chats'
+//! messages to it, running side by side until the agent goes away.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,7 @@ use crate::tools::Tools;
 /// The only chat service so far.
 const PROVIDER: &str = "linq";
 
-/// The folder, next to the config, holding delivery's record and downloaded
-/// attachments.
+/// The folder, next to the config, holding downloaded attachments.
 const STATE: &str = ".switchboard";
 
 /// `switchboard mcp`: the folder's tools, for any MCP client. No listener,
@@ -68,9 +67,10 @@ pub async fn codex(folder: &Path) -> Result<(), String> {
 
 /// The session in `folder`, waking the agent tool `agent` makes. A folder
 /// whose `switchboard.toml` doesn't set up Linq gets the tools but no
-/// listener and no delivery. Ends once the agent tool closes stdin, or on
-/// SIGINT or SIGTERM; ending stops the Linq listener, which deletes its
-/// webhook subscription.
+/// listener and no delivery; otherwise the session's first join starts the
+/// Linq listener. Ends once the agent tool closes stdin, or on SIGINT or
+/// SIGTERM; ending stops the Linq listener, which deletes its webhook
+/// subscription.
 async fn serve_folder<A: AgentTool + 'static>(
     folder: &Path,
     agent: impl FnOnce() -> Result<A, String>,
@@ -81,12 +81,10 @@ async fn serve_folder<A: AgentTool + 'static>(
         return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let state = folder.join(STATE);
-    let service = LinqService::start(state.join("downloads")).await?;
+    let service = LinqService::receiving(folder.join(STATE).join("downloads"))?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
-    let record = state.join("delivered.json");
-    until_signal(run(tools, agent, &record, stdin, stdout)).await
+    until_signal(run(tools, agent, stdin, stdout)).await
 }
 
 /// `switchboard acp [--prompt TEXT] -- COMMAND…`: start the ACP agent
@@ -102,7 +100,7 @@ pub async fn acp(
     if !config.providers().contains(&PROVIDER) {
         return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
     }
-    let service = LinqService::start(folder.join(STATE).join("downloads")).await?;
+    let service = LinqService::receiving(folder.join(STATE).join("downloads"))?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     let switchboard =
         std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
@@ -138,8 +136,9 @@ pub async fn acp(
 
 /// An ACP agent's session in `folder`: serve the tools on `socket` to the
 /// agent's relay, open the session, wait for the agent to list the tools,
-/// run `prompt` if given, then deliver joined chats' messages one turn at
-/// a time. Ends if the agent closes the connection mid-turn.
+/// run `prompt` if given (such as one telling it which chat to join), then
+/// deliver joined chats' messages one turn at a time. Ends if the agent
+/// closes the connection mid-turn.
 pub async fn run_acp<S: ChatService + 'static>(
     tools: Rc<Tools<S>>,
     from_agent: impl AsyncRead + Unpin + 'static,
@@ -182,10 +181,8 @@ pub async fn run_acp<S: ChatService + 'static>(
         if let Some(prompt) = prompt {
             agent.deliver(prompt).await;
         }
-        let record = folder.join(STATE).join("delivered.json");
-        let (service, config, unread) = (tools.service(), tools.config(), tools.unread());
-        let mut delivery =
-            Delivery::load(tools.provider(), service, config, unread, &agent, &record)?;
+        let (service, joined) = (tools.service(), tools.joined());
+        let mut delivery = Delivery::new(tools.provider(), service, joined, &agent);
         tokio::select! {
             () = delivery.run() => Ok(()),
             () = agent.closed.notified() => Err("can't reach the agent: it closed its connection".to_owned()),
@@ -204,24 +201,16 @@ pub async fn run_acp<S: ChatService + 'static>(
 }
 
 /// Answer the agent's requests from `input` on `output`, and deliver joined
-/// chats' messages to `agent`, until `input` ends. Delivery keeps its record
-/// at `record`. `agent` sees each tool call too.
+/// chats' messages to `agent`, until `input` ends. `agent` sees each tool
+/// call too.
 pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
     tools: Rc<Tools<S>>,
     agent: A,
-    record: &Path,
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> Result<(), String> {
     let agent = Rc::new(agent);
-    let mut delivery = Delivery::load(
-        tools.provider(),
-        tools.service(),
-        tools.config(),
-        tools.unread(),
-        &*agent,
-        record,
-    )?;
+    let mut delivery = Delivery::new(tools.provider(), tools.service(), tools.joined(), &*agent);
     let watcher = agent.clone();
     let saw_call = move |method: &str, params: &Value| {
         if method == "tools/call" {
