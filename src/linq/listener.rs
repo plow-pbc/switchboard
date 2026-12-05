@@ -81,8 +81,8 @@ impl Listener {
         // Keep reading so the CLI never blocks on a full pipe.
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                if shown(&line) {
-                    eprintln!("switchboard: Linq listener: {line}");
+                if let Some(notice) = notice(&line) {
+                    eprintln!("switchboard: Linq listener {notice}");
                 }
             }
         });
@@ -100,19 +100,29 @@ impl Listener {
     }
 }
 
-/// Whether a line the CLI prints once listening is passed on to stderr: only
-/// its reconnect messages are, so a listener that stopped receiving shows.
-/// Everything else it prints, such as the signing secret and events, is not.
-fn shown(line: &str) -> bool {
+/// What to show for a line the CLI prints once listening: a fixed notice for
+/// each of its reconnect messages, so a listener that stopped receiving
+/// shows. The line itself is never shown: the CLI prints the signing secret
+/// and events, and the rest of a line may hold anything.
+fn notice(line: &str) -> Option<&'static str> {
     [
-        "Disconnected. Reconnecting",
-        "Reconnected to relay",
-        "Reconnect failed:",
-        "Warning: Failed to update webhook target",
+        ("Disconnected. Reconnecting", "disconnected; reconnecting"),
+        ("Reconnected to relay", "reconnected"),
+        ("Reconnect failed:", "reconnect failed"),
+        (
+            "Warning: Failed to update webhook target",
+            "failed to update webhook target",
+        ),
     ]
-    .iter()
-    .any(|start| line.starts_with(start))
+    .into_iter()
+    .find(|(start, _)| line.starts_with(start))
+    .map(|(_, notice)| notice)
 }
+
+/// Deletes subscription `$2` with the Linq CLI `$1`, showing a fixed line
+/// instead of the CLI's output if that fails.
+const DELETE: &str = "\"$1\" webhooks delete \"$2\" >/dev/null 2>&1 || \
+    echo \"switchboard: couldn't delete the Linq listener's webhook\" >&2";
 
 /// Every event that reaches here gets a 200, even one we skip.
 async fn receive(State(sender): State<mpsc::UnboundedSender<Received>>, body: Bytes) {
@@ -131,20 +141,20 @@ impl Drop for Listener {
                 .args(["-INT", &id.to_string()])
                 .status();
         }
-        // Not waited for, so switchboard can exit at once; the CLI prints
-        // to switchboard's stderr if the delete fails. stdout is the MCP
-        // channel, so it gets none of the CLI's output. It runs in a process
-        // group of its own: Codex stops an MCP server by signalling the
-        // server's whole group, which would cut the delete short.
+        // Not waited for, so switchboard can exit at once; a failed delete
+        // says so on switchboard's stderr. stdout is the MCP channel, so it
+        // gets nothing. It runs in a process group of its own: Codex stops an
+        // MCP server by signalling the server's whole group, which would cut
+        // the delete short.
         if let Some(subscription) = &self.subscription {
-            let deleting = Command::new(&self.program)
-                .args(["webhooks", "delete", subscription])
+            let deleting = Command::new("sh")
+                .args(["-c", DELETE, "sh", &self.program, subscription])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .process_group(0)
                 .spawn();
-            if let Err(error) = deleting {
-                eprintln!("switchboard: couldn't delete Linq webhook {subscription}: {error}");
+            if deleting.is_err() {
+                eprintln!("switchboard: couldn't delete the Linq listener's webhook");
             }
         }
     }
@@ -250,29 +260,31 @@ pub(crate) mod tests {
 
     #[test]
     fn only_reconnect_messages_are_shown() {
+        // Only a fixed notice, whatever follows the message's start.
         let shown_lines = [
-            "Disconnected. Reconnecting in 2s...",
-            "Reconnected to relay",
-            "Reconnect failed: WebSocket connection timed out",
-            "Warning: Failed to update webhook target: 404 not found",
+            (
+                "Disconnected. Reconnecting in 2s...",
+                "disconnected; reconnecting",
+            ),
+            ("Reconnected to relay", "reconnected"),
+            ("Reconnect failed: whsec_ZmFrZQ== hi", "reconnect failed"),
+            (
+                "Warning: Failed to update webhook target: 404 not found",
+                "failed to update webhook target",
+            ),
         ];
         let hidden_lines = [
+            "Signing secret: whsec_ZmFrZQ== (this session only)",
+            "Signing secret: \u{1b}[2mwhsec_ZmFrZQ==\u{1b}[22m",
             "Webhook created: sub-123",
             "Warning: ignored relay event without a valid webhook signature",
             "18:02:11  message.received  → http://127.0.0.1:5000  [200 OK]  (3ms)",
             "{\"event_type\": \"message.received\", \"data\": {\"text\": \"Warning: hi\"}}",
         ];
-        assert!(shown_lines.iter().all(|line| shown(line)));
-        assert!(!hidden_lines.iter().any(|line| shown(line)));
-    }
-
-    #[test]
-    fn the_signing_secret_is_never_shown() {
-        // As `linq webhooks listen` prints it, plain and coloured.
-        let secret = "Signing secret: whsec_ZmFrZQ== (this session only)";
-        let coloured = "Signing secret: \u{1b}[2mwhsec_ZmFrZQ==\u{1b}[22m";
-        assert!(!shown(secret));
-        assert!(!shown(coloured));
+        for (line, shown) in shown_lines {
+            assert_eq!(notice(line), Some(shown), "{line}");
+        }
+        assert!(hidden_lines.iter().all(|line| notice(line).is_none()));
     }
 
     #[tokio::test]
@@ -313,10 +325,19 @@ pub(crate) mod tests {
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
         assert_eq!(read_when_written(folder.join("deleted")).await, "sub-123\n");
-        // Its own group: the delete's process id is its group id.
+        // Not in switchboard's process group.
         let group = read_when_written(folder.join("delete-group")).await;
-        let ids: Vec<&str> = group.split_whitespace().collect();
-        assert_eq!(ids[0], ids[1], "the delete has a process group of its own");
+        let delete_group = group.split_whitespace().nth(1).unwrap();
+        let ours = Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let ours = String::from_utf8(ours.stdout).unwrap();
+        assert_ne!(
+            delete_group,
+            ours.trim(),
+            "the delete has a process group of its own"
+        );
     }
 
     #[tokio::test]
