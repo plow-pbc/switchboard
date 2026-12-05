@@ -53,7 +53,7 @@ async fn the_latest_release_is_installed() {
     assert_eq!(mode & 0o777, 0o755);
     let said = String::from_utf8(output.stdout).unwrap();
     assert!(
-        said.starts_with("switchboard v0.2.0 installed to "),
+        said.starts_with("switchboard v0.1.0-2 installed to "),
         "{said}"
     );
 }

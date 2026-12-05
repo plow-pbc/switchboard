@@ -23,7 +23,7 @@ esac
 # The latest release's page is where releases/latest redirects to.
 page=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$releases/latest")
 tag=${page##*/}
-if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
 	echo "switchboard: could not find the latest release's tag at $releases/latest" >&2
 	exit 1
 fi

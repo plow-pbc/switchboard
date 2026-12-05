@@ -1,5 +1,9 @@
 //! `switchboard update`: replace this binary with the latest GitHub release.
 //!
+//! A release is tagged `v<version>-<build>`, its build number counting up
+//! across all releases, so a release can repeat a version. A tag without a
+//! build, from before releases had one, counts as build 0.
+//!
 //! Each release has a `SHA256SUMS` listing its files' hashes, signed with
 //! minisign under the trusted comment `switchboard <tag>`. The update checks
 //! that signature against the key compiled in here, then the binary's hash,
@@ -26,12 +30,26 @@ pub const SWITCHBOARD_RELEASE_PUBKEY: &str =
 /// local build has none.
 pub const RELEASE_TAG: Option<&str> = option_env!("SWITCHBOARD_RELEASE_TAG");
 
+/// What `--version` shows for a binary built as release `tag`: `0.1.0 (2)`,
+/// or `0.1.0 (local)` for a local build.
+pub fn version(tag: Option<&str>) -> String {
+    let build = tag.map_or_else(|| "local".to_owned(), |tag| build(tag).to_string());
+    format!("{} ({build})", env!("CARGO_PKG_VERSION"))
+}
+
+/// The build number of release `tag`.
+fn build(tag: &str) -> u64 {
+    let (_, number) = tag.rsplit_once('-').unwrap_or_default();
+    number.parse().unwrap_or(0)
+}
+
 const INSTALL: &str =
     "curl -fsSL https://github.com/plow-pbc/switchboard/releases/latest/download/install.sh | sh";
 
 /// Replace the binary at `exe`, built as release `running` (`None` for a
-/// local build), with the latest release under `releases`, whose
-/// `SHA256SUMS` must be signed with `key`. Returns what to tell the user.
+/// local build), with the latest release under `releases` if its build is
+/// newer. Its `SHA256SUMS` must be signed with `key`. Returns what to tell
+/// the user.
 pub async fn update(
     releases: &str,
     key: &str,
@@ -51,7 +69,7 @@ pub async fn update(
         .expect("the HTTP client settings are valid");
 
     let latest = latest_tag(&http, releases).await?;
-    if latest == running {
+    if build(&latest) <= build(running) {
         return Ok(format!("switchboard {running} is already up to date"));
     }
 
