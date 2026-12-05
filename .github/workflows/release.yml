@@ -67,6 +67,8 @@ jobs:
           version=$("./$ASSET" --version)
           echo "$version"
           [[ "$version" == "switchboard ${SWITCHBOARD_RELEASE_TAG#v}" ]]
+          # --version doesn't show the tag, so look for it in the binary.
+          grep -qaF "$SWITCHBOARD_RELEASE_TAG" "$ASSET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.asset }}
