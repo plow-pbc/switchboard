@@ -197,33 +197,23 @@ fn a_folder_without_a_config_serves_the_tools_and_stays_idle() {
         let error = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(error.contains("not_supported"), "{agent:?}: {error}");
 
+        // Only bare mode speaks 2026-07-28, and it offers no events here.
+        let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}});
+        let events = json!({"jsonrpc": "2.0", "id": 2, "method": "events/list",
+            "params": {"_meta": meta}});
+        let reply = request(&mut child, &mut stdout, events);
+        match agent {
+            None => assert_eq!(reply["result"]["events"], json!([])),
+            Some(_) => assert_eq!(reply["error"]["code"], -32601, "{agent:?}"),
+        }
+
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success(), "{agent:?}");
         assert!(
             !home.join(".switchboard").exists(),
             "{agent:?}: no socket, no listener"
         );
-    }
-}
-
-#[test]
-fn only_bare_mcp_speaks_2026_07_28() {
-    for agent in [Some("claude"), Some("codex"), None] {
-        let home = new_home(&format!("discover-{}", agent.unwrap_or("bare")));
-        let (mut child, mut stdout) = start_switchboard(&home, agent, "/usr/bin:/bin");
-
-        let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {}});
-        let discover = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover",
-            "params": {"_meta": meta}});
-        let reply = request(&mut child, &mut stdout, discover);
-        match agent {
-            None => assert_eq!(reply["result"]["supportedVersions"], json!(["2026-07-28"])),
-            Some(_) => assert_eq!(reply["error"]["code"], -32601, "{agent:?}"),
-        }
-
-        drop(child.stdin.take());
-        assert!(child.wait().unwrap().success(), "{agent:?}");
     }
 }
 

@@ -5,9 +5,8 @@
 //! chat service never holds up the requests after it. Replies go out in the
 //! order they finish.
 //!
-//! Every mode speaks the protocol versions that open with an `initialize`
-//! handshake. Bare mode also speaks 2026-07-28, where each request carries
-//! its version in `_meta`, and offers MCP Events there.
+//! Bare mode also speaks 2026-07-28, which has no `initialize` handshake,
+//! and offers MCP Events there.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -36,10 +35,7 @@ pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat chann
 /// The versions with an `initialize` handshake, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// The version without a handshake, which bare mode also speaks.
 const MODERN_VERSION: &str = "2026-07-28";
-
-/// The `_meta` keys of a 2026-07-28 request and result.
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
@@ -53,34 +49,18 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 /// Which switchboard command the server runs in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// `mcp claude` and `mcp codex`, which push messages into the session.
-    /// They refuse 2026-07-28: Codex would share one server between threads.
+    /// `mcp claude` and `mcp codex`. They refuse 2026-07-28, under which
+    /// Codex would share one server between threads.
     Agent,
-    /// Bare `mcp`, for any client: it polls, or listens to MCP Events.
+    /// Bare `mcp`, for any client.
     Bare,
 }
 
-/// A JSON-RPC error.
-pub struct RpcError {
-    code: i64,
-    message: String,
-    data: Option<Value>,
-}
+/// A JSON-RPC error object: `{code, message, data?}`.
+pub type RpcError = Value;
 
-impl RpcError {
-    pub fn new(code: i64, message: impl Into<String>) -> RpcError {
-        let message = message.into();
-        RpcError {
-            code,
-            message,
-            data: None,
-        }
-    }
-
-    pub fn with_data(mut self, data: Value) -> RpcError {
-        self.data = Some(data);
-        self
-    }
+pub fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
+    json!({"code": code, "message": message.into()})
 }
 
 /// What every request's task shares.
@@ -90,13 +70,6 @@ struct Server<S> {
     saw_call: Box<dyn Fn(&Value)>,
     /// Whether an events stream is open.
     streaming: Cell<bool>,
-}
-
-/// A request still being answered, by its JSON-RPC id.
-struct Running {
-    abort: AbortHandle,
-    /// An events stream, which runs until cancelled.
-    stream: bool,
 }
 
 /// Answer requests from `input` on `output` until `input` ends and every
@@ -123,44 +96,44 @@ pub async fn serve<S: ChatService + 'static>(
             // Each request's task holds a sender until it replies, so `write`
             // ends only once every request read has been answered.
             let read = async move {
-                let running = Rc::new(RefCell::new(HashMap::<String, Running>::new()));
+                // Abort handles by request id, for a client's cancel.
+                let running = Rc::new(RefCell::new(HashMap::<String, AbortHandle>::new()));
+                let mut streams = Vec::new();
                 let mut lines = BufReader::new(input).lines();
                 while let Some(line) = lines.next_line().await? {
                     if line.trim().is_empty() {
                         continue;
                     }
                     let Ok(request) = serde_json::from_str::<Value>(&line) else {
-                        let error = RpcError::new(PARSE_ERROR, "Not JSON.");
+                        let error = rpc_error(PARSE_ERROR, "Not JSON.");
                         replies.send(error_reply(Value::Null, error)).ok();
                         continue;
                     };
                     if mode == Mode::Bare && request["method"] == "notifications/cancelled" {
                         let id = request["params"]["requestId"].to_string();
-                        if let Some(cancelled) = running.borrow_mut().remove(&id) {
-                            cancelled.abort.abort();
+                        if let Some(task) = running.borrow_mut().remove(&id) {
+                            task.abort();
                         }
                         continue;
                     }
                     let id = request["id"].to_string();
-                    let has_id = request.get("id").is_some();
                     let stream = request["method"] == "events/stream";
-                    let (server, replies) = (server.clone(), replies.clone());
-                    let (done, finished) = (running.clone(), id.clone());
+                    let (server, replies, done) =
+                        (server.clone(), replies.clone(), running.clone());
+                    let finished = id.clone();
                     let task = spawn_local(async move {
                         if let Some(reply) = server.answer(&request, &replies).await {
                             replies.send(reply).ok();
                         }
                         done.borrow_mut().remove(&finished);
                     });
-                    if has_id {
-                        let abort = task.abort_handle();
-                        running.borrow_mut().insert(id, Running { abort, stream });
+                    running.borrow_mut().insert(id, task.abort_handle());
+                    if stream {
+                        streams.push(task.abort_handle());
                     }
                 }
                 // A stream never ends on its own.
-                for task in running.borrow().values().filter(|task| task.stream) {
-                    task.abort.abort();
-                }
+                streams.iter().for_each(AbortHandle::abort);
                 Ok(())
             };
             let write = async move {
@@ -183,14 +156,12 @@ impl<S: ChatService> Server<S> {
         let method = match request["method"].as_str() {
             Some(method) if request["jsonrpc"] == "2.0" => method,
             _ => {
-                let error = RpcError::new(INVALID_REQUEST, "Not a JSON-RPC 2.0 request.");
+                let error = rpc_error(INVALID_REQUEST, "Not a JSON-RPC 2.0 request.");
                 return Some(error_reply(id.unwrap_or(Value::Null), error));
             }
         };
         let id = id?;
         let params = &request["params"];
-        // A 2026-07-28 request names its version; `server/discover` exists
-        // only in that version.
         let modern = method == "server/discover" || params["_meta"].get(VERSION_KEY).is_some();
         let answered = if self.mode == Mode::Bare && modern {
             self.handle_modern(&id, method, params, replies).await
@@ -214,8 +185,7 @@ impl<S: ChatService> Server<S> {
         }
     }
 
-    /// A 2026-07-28 request: checked against its `_meta`, and every result
-    /// marked complete and signed with the server's name.
+    /// A 2026-07-28 request, checked against its `_meta`.
     async fn handle_modern(
         &self,
         id: &Value,
@@ -227,12 +197,12 @@ impl<S: ChatService> Server<S> {
         let (Some(version), Some(_)) = (meta[VERSION_KEY].as_str(), meta.get(CAPABILITIES_KEY))
         else {
             let message = format!("Missing {VERSION_KEY} or {CAPABILITIES_KEY} in _meta.");
-            return Err(RpcError::new(INVALID_PARAMS, message));
+            return Err(rpc_error(INVALID_PARAMS, message));
         };
         if version != MODERN_VERSION {
-            let error = RpcError::new(UNSUPPORTED_VERSION, "Unsupported protocol version.");
-            let data = json!({"supported": [MODERN_VERSION], "requested": version});
-            return Err(error.with_data(data));
+            let mut error = rpc_error(UNSUPPORTED_VERSION, "Unsupported protocol version.");
+            error["data"] = json!({"supported": [MODERN_VERSION], "requested": version});
+            return Err(error);
         }
         let mut result = match method {
             "server/discover" => cacheable(json!({
@@ -243,8 +213,7 @@ impl<S: ChatService> Server<S> {
             "tools/list" => cacheable(json!({"tools": self.tools.definitions()})),
             "tools/call" => self.call_tool(params).await?,
             "events/list" => events::list(&self.tools),
-            // A stream is ended by cancelling it, so it returns only when
-            // it is refused.
+            // A stream returns only when refused.
             "events/stream" => {
                 return Err(
                     events::stream(&self.tools, &self.streaming, id, params, replies).await,
@@ -280,10 +249,7 @@ impl<S: ChatService> Server<S> {
     async fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
         (self.saw_call)(params);
         let Some(name) = params["name"].as_str() else {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                "tools/call needs a tool name.",
-            ));
+            return Err(rpc_error(INVALID_PARAMS, "tools/call needs a tool name."));
         };
         let no_arguments = json!({});
         let arguments = match &params["arguments"] {
@@ -291,10 +257,7 @@ impl<S: ChatService> Server<S> {
             arguments => arguments,
         };
         let Some(result) = self.tools.call(name, arguments).await else {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                format!("Unknown tool {name}."),
-            ));
+            return Err(rpc_error(INVALID_PARAMS, format!("Unknown tool {name}.")));
         };
         let (body, is_error) = match result {
             Ok(body) => (body, false),
@@ -311,8 +274,7 @@ fn server_info() -> Value {
     json!({"name": "switchboard", "version": env!("CARGO_PKG_VERSION")})
 }
 
-/// A 2026-07-28 list or discovery result, with the caching hints it must
-/// carry. Nothing is cached: over stdio, asking again is cheap.
+/// The caching hints 2026-07-28 requires; over stdio, asking again is cheap.
 fn cacheable(mut result: Value) -> Value {
     result["ttlMs"] = json!(0);
     result["cacheScope"] = json!("private");
@@ -320,13 +282,9 @@ fn cacheable(mut result: Value) -> Value {
 }
 
 fn unknown_method(method: &str) -> RpcError {
-    RpcError::new(METHOD_NOT_FOUND, format!("Unknown method {method}."))
+    rpc_error(METHOD_NOT_FOUND, format!("Unknown method {method}."))
 }
 
 fn error_reply(id: Value, error: RpcError) -> Value {
-    let mut body = json!({"code": error.code, "message": error.message});
-    if let Some(data) = error.data {
-        body["data"] = data;
-    }
-    json!({"jsonrpc": "2.0", "id": id, "error": body})
+    json!({"jsonrpc": "2.0", "id": id, "error": error})
 }
