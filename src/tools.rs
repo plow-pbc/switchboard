@@ -167,7 +167,7 @@ impl<S: ChatService> Tools<S> {
                     // agent tools refuse a schema with a top-level anyOf.
                     "text": {"type": "string", "description": "Required unless files are given."},
                     "files": {"type": "array", "items": string, "description": "Absolute paths of local files. Required unless text is given."},
-                    "effect": {"type": "string", "enum": EFFECTS, "description": "iMessage only; dropped on SMS."},
+                    "effect": {"type": "string", "enum": EFFECTS, "description": "iMessage only; use sparingly."},
                 }),
                 &["provider", "chat_id"],
                 &remote,
