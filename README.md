@@ -7,6 +7,10 @@ Claude Code or Codex session you already have open. Incoming messages arrive
 as a new turn in that session, and six tools let the agent reply, react, send
 files, and read recent history without leaving the conversation.
 
+> **Early work in progress:** this repo currently has only the CLI skeleton.
+> The MCP server, Linq integration, config, the six tools, and the limits below
+> describe the planned first release and are landing over the next few changes.
+
 ## How it works
 
 1. Someone texts a chat your session has joined (say, from `+1 555 0100`).
@@ -33,8 +37,9 @@ planned later.
 
 ## Install
 
-Pre-built binaries and the `install` subcommand are **coming soon**. Once
-ready, you will register switchboard with your coding agent tool:
+The switchboard runtime and `install` subcommand are **coming soon** — the
+planned first release is still being built. Once ready, you will register
+switchboard with your coding agent tool:
 
 ```sh
 switchboard install claude   # current folder (coming soon)
