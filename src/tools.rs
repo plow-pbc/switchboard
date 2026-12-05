@@ -1,7 +1,6 @@
 //! The six tools the agent calls, the same for every chat service.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -9,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::chat::{Attachment, ChatService, Message, Page};
+use crate::config::Config;
 use crate::error::{Code, ToolError};
 
 /// The most items one page of a list may ask for.
@@ -21,7 +21,8 @@ pub struct Tools<S> {
     /// The service's name as the agent sees it, such as `"linq"`.
     provider: String,
     service: S,
-    joined: RefCell<BTreeSet<String>>,
+    /// The configured providers and joined chats, saved to `switchboard.toml`.
+    config: RefCell<Config>,
 }
 
 #[derive(Deserialize)]
@@ -70,11 +71,11 @@ struct HistoryArgs {
 }
 
 impl<S: ChatService> Tools<S> {
-    pub fn new(provider: impl Into<String>, service: S) -> Tools<S> {
+    pub fn new(provider: impl Into<String>, service: S, config: Config) -> Tools<S> {
         Tools {
             provider: provider.into(),
             service,
-            joined: RefCell::default(),
+            config: RefCell::new(config),
         }
     }
 
@@ -84,7 +85,7 @@ impl<S: ChatService> Tools<S> {
 
     /// The tool definitions `tools/list` returns.
     pub fn definitions(&self) -> Vec<Value> {
-        let provider = json!({"type": "string", "enum": [self.provider]});
+        let provider = json!({"type": "string", "enum": self.config.borrow().providers()});
         let string = json!({"type": "string"});
         let chat = json!({"provider": provider, "chat_id": string});
         let limit = |default: usize| json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": default});
@@ -174,7 +175,7 @@ impl<S: ChatService> Tools<S> {
             .service
             .list_chats(page(args.limit, LIST_CHATS_LIMIT, args.cursor)?)
             .await?;
-        let joined = self.joined.borrow();
+        let config = self.config.borrow();
         let chats: Vec<Value> = listing
             .items
             .iter()
@@ -184,7 +185,7 @@ impl<S: ChatService> Tools<S> {
                     "chat_id": chat.id,
                     "title": chat.title,
                     "group": chat.group,
-                    "joined": joined.contains(&chat.id),
+                    "joined": config.is_joined(&self.provider, &chat.id),
                     // Messages are counted as unread once switchboard receives them.
                     "unread": 0,
                 })
@@ -196,11 +197,11 @@ impl<S: ChatService> Tools<S> {
     fn set_joined(&self, args: &Value, joined: bool) -> Result<Value, ToolError> {
         let args: ChatArgs = parse(args)?;
         self.check_provider(&args.provider)?;
-        let mut chats = self.joined.borrow_mut();
+        let mut config = self.config.borrow_mut();
         if joined {
-            chats.insert(args.chat_id.clone());
+            config.join(&args.provider, &args.chat_id)?;
         } else {
-            chats.remove(&args.chat_id);
+            config.leave(&args.provider, &args.chat_id)?;
         }
         Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": joined}))
     }

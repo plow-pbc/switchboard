@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use switchboard::chat::{Attachment, Message};
+use switchboard::config::Config;
 use switchboard::error::{Code, ToolError};
 use switchboard::tools::Tools;
 
 use crate::fake::FakeService;
+use crate::{config_file, linq_tools};
 
 /// Call a tool; return its JSON body (the error's, when it fails) and
 /// whether it failed.
@@ -49,7 +51,7 @@ fn one_chat() -> FakeService {
 
 #[tokio::test]
 async fn definitions_are_exactly_the_six_tools() {
-    let tools = Tools::new("linq", FakeService::new()).definitions();
+    let tools = linq_tools(FakeService::new()).definitions();
     let shape: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = tools
         .iter()
         .map(|tool| {
@@ -165,7 +167,7 @@ async fn list_chats_pages_and_shows_joined_chats() {
     service.add_chat("chat-1", Some("Slides"), false);
     service.add_chat("chat-2", None, true);
     service.add_chat("chat-3", None, false);
-    let tools = Tools::new("linq", service);
+    let tools = linq_tools(service);
     ok(
         &tools,
         "join",
@@ -192,7 +194,7 @@ async fn list_chats_pages_and_shows_joined_chats() {
 
 #[tokio::test]
 async fn join_and_leave_are_idempotent() {
-    let tools = Tools::new("linq", one_chat());
+    let tools = linq_tools(one_chat());
     let chat = json!({"provider": "linq", "chat_id": "chat-123"});
     for _ in 0..2 {
         let joined = ok(&tools, "join", chat.clone()).await;
@@ -211,8 +213,34 @@ async fn join_and_leave_are_idempotent() {
 }
 
 #[tokio::test]
+async fn joins_are_saved_and_survive_a_restart() {
+    let path = config_file();
+    let tools = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    ok(&tools, "join", chat).await;
+    drop(tools);
+
+    let restarted = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
+    let listed = ok(&restarted, "list_chats", json!({})).await;
+    assert_eq!(listed["chats"][0]["joined"], true);
+}
+
+#[test]
+fn the_provider_enum_comes_from_the_config() {
+    let path = config_file();
+    std::fs::write(&path, "").unwrap();
+    let tools = Tools::new("linq", FakeService::new(), Config::load(&path).unwrap());
+    let join = &tools.definitions()[1];
+    assert_eq!(join["name"], "join");
+    assert_eq!(
+        join["inputSchema"]["properties"]["provider"]["enum"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn send_returns_the_message_id_and_history_shows_it() {
-    let tools = Tools::new("linq", one_chat());
+    let tools = linq_tools(one_chat());
     let sent = ok(&tools,
             "send",
             json!({"provider": "linq", "chat_id": "chat-123", "text": "Here they are", "reply_to": "msg-1", "files": ["/tmp/slides.pdf"]}),
@@ -254,7 +282,7 @@ async fn history_pages_back_and_marks_missing_files() {
         ),
     );
     service.push("chat-123", message("msg-3", "newest", vec![]));
-    let tools = Tools::new("linq", service);
+    let tools = linq_tools(service);
     let chat = json!({"provider": "linq", "chat_id": "chat-123", "limit": 2});
     let newest = ok(&tools, "history", chat.clone()).await;
     let ids: Vec<_> = newest["messages"]
@@ -285,7 +313,7 @@ async fn history_pages_back_and_marks_missing_files() {
 async fn react_adds_and_removes() {
     let service = one_chat();
     service.push("chat-123", message("msg-1", "hi", vec![]));
-    let tools = Tools::new("linq", service);
+    let tools = linq_tools(service);
     let reaction =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
     let added = ok(&tools, "react", reaction.clone()).await;
@@ -300,7 +328,7 @@ async fn react_adds_and_removes() {
 
 #[tokio::test]
 async fn a_missing_chat_points_to_list_chats() {
-    let tools = Tools::new("linq", one_chat());
+    let tools = linq_tools(one_chat());
     let missing = call(
         &tools,
         "history",
@@ -317,7 +345,7 @@ async fn a_missing_chat_points_to_list_chats() {
 
 #[tokio::test]
 async fn bad_arguments_are_invalid_argument() {
-    let tools = Tools::new("linq", one_chat());
+    let tools = linq_tools(one_chat());
     for (tool, arguments) in [
         ("join", json!({"provider": "linq"})),
         ("join", json!(["linq", "chat-123"])),
@@ -357,7 +385,7 @@ async fn bad_arguments_are_invalid_argument() {
 
 #[tokio::test]
 async fn a_service_failure_keeps_its_code() {
-    let tools = Tools::new("linq", one_chat());
+    let tools = linq_tools(one_chat());
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let retry = "Check history to see whether it arrived before sending again.";
     for (tool, arguments, code, next) in [
@@ -381,6 +409,6 @@ async fn a_service_failure_keeps_its_code() {
 
 #[tokio::test]
 async fn an_unknown_tool_is_none() {
-    let tools = Tools::new("linq", FakeService::new());
+    let tools = linq_tools(FakeService::new());
     assert!(tools.call("delete_chat", &json!({})).await.is_none());
 }
