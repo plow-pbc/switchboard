@@ -13,4 +13,5 @@ mod linq;
 pub mod mcp;
 pub mod session;
 pub mod tools;
+pub mod update;
 mod wake;

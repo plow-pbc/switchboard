@@ -8,6 +8,7 @@ mod install;
 mod mcp;
 mod session;
 mod tools;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,9 +18,8 @@ use switchboard::tools::Tools;
 
 use crate::fake::FakeService;
 
-/// A new `switchboard.toml` in a folder of its own, with Linq configured and
-/// no chats joined.
-fn config_file() -> PathBuf {
+/// A new, empty folder of its own.
+fn temp_dir() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let folder = format!(
         "switchboard-it-{}-{}",
@@ -28,7 +28,13 @@ fn config_file() -> PathBuf {
     );
     let dir = std::env::temp_dir().join(folder);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(config::FILE_NAME);
+    dir
+}
+
+/// A new `switchboard.toml` in a folder of its own, with Linq configured and
+/// no chats joined.
+fn config_file() -> PathBuf {
+    let path = temp_dir().join(config::FILE_NAME);
     std::fs::write(&path, "[linq]\n").unwrap();
     path
 }
