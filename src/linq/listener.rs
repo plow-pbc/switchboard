@@ -85,7 +85,7 @@ impl Drop for Listener {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -99,7 +99,7 @@ mod tests {
     }
 
     /// The fake CLI, running `rest` after its setup.
-    fn fake_linq_running(folder: &Path, rest: &str) -> PathBuf {
+    pub(crate) fn fake_linq_running(folder: &Path, rest: &str) -> PathBuf {
         std::fs::create_dir_all(folder).unwrap();
         let script = folder.join("linq");
         let body = format!(
@@ -117,7 +117,7 @@ mod tests {
         script
     }
 
-    fn test_folder(name: &str) -> PathBuf {
+    pub(crate) fn test_folder(name: &str) -> PathBuf {
         let folder =
             std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);

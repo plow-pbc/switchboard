@@ -56,7 +56,7 @@ impl Client {
         Ok(Client::new(BASE_URL, api_key, TIMEOUT))
     }
 
-    fn new(base_url: &str, api_key: String, timeout: Duration) -> Client {
+    pub(super) fn new(base_url: &str, api_key: String, timeout: Duration) -> Client {
         // One attempt per call: no protocol-level retries and no redirects,
         // either of which could repeat a send. Tests use a plain-HTTP local
         // server; against Linq, every request (uploads too) must be HTTPS.
@@ -200,6 +200,21 @@ impl Client {
             _ => Vec::new(),
         };
         Ok((rows, page["next_cursor"].as_str().map(String::from)))
+    }
+
+    /// Save an attachment to `path`. Its link is public, so no API key goes
+    /// with it.
+    pub async fn download(&self, url: &str, path: &Path) -> Result<(), Error> {
+        let failed = |error: reqwest::Error| Error::Failed(error.without_url().to_string());
+        let response = self.http.get(url).send().await.map_err(failed)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            return Err(Error::Failed(format!(
+                "the download was refused with {status}"
+            )));
+        }
+        let bytes = response.bytes().await.map_err(failed)?;
+        std::fs::write(path, bytes).map_err(|error| Error::Failed(error.to_string()))
     }
 
     /// Upload one file to Linq's storage and return its attachment id.
@@ -395,7 +410,7 @@ fn content_type(path: &Path) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
@@ -405,11 +420,12 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::linq::RemoteFile;
 
     /// One request the fake Linq server received.
-    struct Seen {
-        method: Method,
-        path: String,
+    pub(crate) struct Seen {
+        pub(crate) method: Method,
+        pub(crate) path: String,
         headers: HeaderMap,
         body: Bytes,
     }
@@ -425,16 +441,16 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct FakeLinq {
-        url: String,
+    pub(crate) struct FakeLinq {
+        pub(crate) url: String,
         /// How the fake answers a message send.
         send_status: StatusCode,
-        seen: Arc<Mutex<Vec<Seen>>>,
+        pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
     }
 
     /// Start a fake Linq API on a local port that answers like Linq does,
     /// except that message sends get `send_status`.
-    async fn fake_linq(send_status: StatusCode) -> FakeLinq {
+    pub(crate) async fn fake_linq(send_status: StatusCode) -> FakeLinq {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let fake = FakeLinq {
             url: format!("http://{}", listener.local_addr().unwrap()),
@@ -530,7 +546,7 @@ mod tests {
                     "chat_id": "chat-123",
                     "is_from_me": false,
                     "from_handle": {"handle": "+15555550100", "is_me": false},
-                    "parts": null,
+                    "parts": [{"type": "media", "url": "https://cdn.example.com/photo.jpg", "filename": "photo.jpg"}],
                     "sent_at": null,
                     "created_at": "2026-12-04T18:02:11Z",
                 },
@@ -540,7 +556,7 @@ mod tests {
         })
     }
 
-    fn client(url: &str) -> Client {
+    pub(crate) fn client(url: &str) -> Client {
         Client::new(url, "test-key".into(), Duration::from_secs(5))
     }
 
@@ -805,7 +821,10 @@ mod tests {
                     sent: "2026-12-04T18:02:11Z".into(),
                     text: String::new(),
                     reply_to: None,
-                    files: vec![],
+                    files: vec![RemoteFile {
+                        url: "https://cdn.example.com/photo.jpg".into(),
+                        filename: "photo.jpg".into(),
+                    }],
                 },
             ]
         );
