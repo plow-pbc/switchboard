@@ -198,9 +198,13 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
     join(&config, JOINED);
     let delivery = start(&service, &config, &record);
 
-    // Arrived while switchboard was down, some late.
+    // Arrived while switchboard was down, some late. msg-j1 and msg-j2 are
+    // in the second of the join: as text, "…00.5Z" would sort before
+    // "…00Z" and so before the join.
     let missed = [
         from_them("msg-before-join", "2026-12-04T17:59:00Z"),
+        from_them("msg-j2", "2026-12-04T18:00:00.5Z"),
+        from_them("msg-j1", "2026-12-04T18:00:00Z"),
         from_them("msg-c", "2026-12-04T18:03:00Z"),
         from_them("msg-b", "2026-12-04T18:02:00Z"),
         from_them("msg-a2", "2026-12-04T18:01:00Z"),
@@ -211,7 +215,7 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
         service.push("chat-123", message.clone());
     }
     delivery.catch_up().await;
-    let in_order = ["msg-a1", "msg-a2", "msg-b", "msg-c"];
+    let in_order = ["msg-j1", "msg-j2", "msg-a1", "msg-a2", "msg-b", "msg-c"];
     assert_eq!(delivery.agent().delivered(), in_order);
 
     // Running catches up again, then takes the same messages live: none is
@@ -280,5 +284,27 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
         history_read.notify_one();
     };
     tokio::join!(delivery.catch_up(), leave);
+    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+}
+
+#[tokio::test]
+async fn a_chat_joined_by_hand_counts_from_when_catch_up_starts() {
+    let service = FakeService::new();
+    service.add_chat("chat-123", None, false);
+    let path = crate::config_file();
+    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let config = RefCell::new(Config::load(&path).unwrap());
+    let delivery = start(&service, &config, &path.with_file_name("delivered.json"));
+
+    // A message sent once catch-up has started arrives a second later,
+    // while catch-up still waits for history.
+    let history_read = service.hold_next_call();
+    let late_arrival = async {
+        let sent = switchboard::config::now();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        arrive(&delivery, &service, "chat-123", from_them("msg-1", &sent)).await;
+        history_read.notify_one();
+    };
+    tokio::join!(delivery.catch_up(), late_arrival);
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }

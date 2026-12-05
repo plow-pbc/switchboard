@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
 use crate::error::ToolError;
 
 /// Which page of a list to read: at most `limit` items, starting where an
@@ -49,6 +52,12 @@ pub enum Attachment {
     Downloaded(PathBuf),
     /// Not downloaded, or the download failed.
     Unavailable,
+}
+
+/// The instant an RFC 3339 timestamp names, so `…:12.5Z` and `…:12Z` compare
+/// by time rather than as text. One that can't be read counts as the earliest.
+pub fn instant(timestamp: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(timestamp, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 /// Something that arrived from the service on its own.
