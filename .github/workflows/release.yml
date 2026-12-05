@@ -124,11 +124,17 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           sudo apt-get update && sudo apt-get install -y minisign
+          # The key `switchboard update` checks with; a dry run checks it is there.
+          public_key=$(tr '\n' ' ' < src/update.rs |
+            grep -o 'SWITCHBOARD_RELEASE_PUBKEY: &str = *"[^"]*"' | cut -d '"' -f 2)
+          if [[ -z "$public_key" ]]; then
+            echo 'SWITCHBOARD_RELEASE_PUBKEY in src/update.rs is empty' >&2
+            exit 1
+          fi
           keys=$(mktemp -d)
           trap 'rm -rf "$keys"' EXIT
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             (umask 077 && printf '%s\n' "${MINISIGN_SECRET_KEY:?}" > "$keys/secret.key")
-            public_key=$(sed -n 's/^pub const SWITCHBOARD_RELEASE_PUBKEY: &str = "\(.*\)";$/\1/p' src/update.rs)
           else
             minisign -G -W -p "$keys/public.key" -s "$keys/secret.key"
             public_key=$(tail -n 1 "$keys/public.key")

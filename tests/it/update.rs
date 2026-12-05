@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use minisign::KeyPair;
 use sha2::{Digest, Sha256};
 
-use switchboard::update::{asset, update};
+use switchboard::update::{SWITCHBOARD_RELEASE_PUBKEY, asset, update};
 
 pub(crate) const OLD: &[u8] = b"the old switchboard";
 pub(crate) const NEW: &[u8] = b"the new switchboard";
@@ -233,4 +233,9 @@ async fn a_local_build_refuses_without_a_network_call() {
     );
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     assert_untouched(&exe);
+}
+
+#[test]
+fn the_release_key_is_a_minisign_public_key() {
+    assert!(minisign_verify::PublicKey::from_base64(SWITCHBOARD_RELEASE_PUBKEY).is_ok());
 }

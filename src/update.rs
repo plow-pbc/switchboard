@@ -17,9 +17,10 @@ use sha2::{Digest, Sha256};
 /// Where switchboard's releases are published.
 pub const RELEASES: &str = "https://github.com/plow-pbc/switchboard/releases";
 
-/// The minisign public key that releases' `SHA256SUMS` is signed with: the
-/// base64 line of its public key file.
-pub const SWITCHBOARD_RELEASE_PUBKEY: &str = "";
+/// The minisign public key (id B22DB645F4432E80) that releases' `SHA256SUMS`
+/// is signed with: the base64 line of its public key file.
+pub const SWITCHBOARD_RELEASE_PUBKEY: &str =
+    "RWSALkP0RbYtsrtJ/bb0ANiUzLIFhnB+N1z/vw7OcyMuqW+8CTnOImOi";
 
 /// The release tag this binary was built as, set by the release workflow. A
 /// local build has none.
