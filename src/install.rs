@@ -1,10 +1,12 @@
 //! `switchboard install` and `uninstall`: register switchboard with an agent
 //! tool through that tool's own CLI, which edits its own config.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
+
+use crate::config;
 
 /// switchboard's Claude Code plugin, a marketplace of one plugin, as files
 /// relative to the folder it is written to.
@@ -36,8 +38,9 @@ const PLUGIN_UNINSTALL: &str = "plugin uninstall --scope local switchboard@switc
 /// current folder. `claude` is the Claude Code CLI to run, `switchboard` this
 /// binary, and `plugin` the folder to write the plugin to.
 pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::Result<()> {
-    // Removed first so a reinstall points at this binary.
-    remove(&mut cli(claude, MCP_REMOVE))?;
+    // Removed first so a reinstall points at this binary. On a first
+    // install there is nothing to remove, so the CLI's complaint is hidden.
+    remove(cli(claude, MCP_REMOVE).stderr(Stdio::null()))?;
     let add = &mut cli(claude, "mcp add --scope local switchboard --");
     run(add.arg(switchboard).args(["mcp", "claude"]))?;
 
@@ -48,7 +51,7 @@ pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::R
     }
     // Claude Code installs its own copy of a plugin, so the old copy goes
     // first.
-    remove(&mut cli(claude, PLUGIN_UNINSTALL))?;
+    remove(cli(claude, PLUGIN_UNINSTALL).stderr(Stdio::null()))?;
     run(cli(claude, "plugin marketplace add --scope local").arg(plugin))?;
     run(&mut cli(
         claude,
@@ -80,6 +83,21 @@ pub fn install_codex(codex: &Path, switchboard: &Path) -> io::Result<()> {
 /// there is nothing to remove.
 pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
     run(&mut cli(codex, "mcp remove switchboard"))
+}
+
+/// Write `switchboard.toml` in `folder` with Linq set up, unless the folder
+/// already has one, so the first session there can chat at once.
+pub fn create_config(folder: &Path) -> io::Result<()> {
+    let path = folder.join(config::FILE_NAME);
+    match File::create_new(&path) {
+        Ok(mut file) => {
+            file.write_all(b"[linq]\n")?;
+            println!("Created {} for Linq (iMessage).", path.display());
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// A command running `program` with `words`, separated by spaces. A path,

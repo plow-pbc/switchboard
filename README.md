@@ -51,8 +51,9 @@ iMessage, you also need the `linq` CLI (Node 22+) signed in to your account.
 
 ## Configuration
 
-Place a `switchboard.toml` in the folder where your agent runs. It lists the
-chat services to use and the chats this session listens to:
+`switchboard install` creates a `switchboard.toml` with `[linq]` in the folder
+where your agent runs, unless one is already there. It lists the chat services
+to use and the chats this session listens to:
 
 ```toml
 [linq]

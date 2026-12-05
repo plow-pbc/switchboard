@@ -130,3 +130,31 @@ fn uninstall_fails_when_the_agent_cli_cannot_run() {
         );
     }
 }
+
+#[test]
+fn install_creates_switchboard_toml_once() {
+    let (_, folder) = fake_claude("config");
+    let work = folder.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let install = || {
+        let path = format!("{}:/usr/bin:/bin", folder.display());
+        let output = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+            .args(["install", "claude"])
+            .current_dir(&work)
+            .env("PATH", path)
+            .env("HOME", &folder)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let config = work.join("switchboard.toml");
+
+    assert!(install().contains("Created"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "[linq]\n");
+
+    fs::write(&config, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    assert!(!install().contains("Created"));
+    let kept = fs::read_to_string(&config).unwrap();
+    assert_eq!(kept, "[linq]\njoined = [\"chat-123\"]\n");
+}

@@ -36,16 +36,17 @@ fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Command::Install {
             agent: Agent::Claude,
-        } => std::env::current_exe().and_then(|switchboard| {
-            install::install_claude(claude, &switchboard, &claude_plugin())
-        }),
+        } => std::env::current_exe()
+            .and_then(|switchboard| install::install_claude(claude, &switchboard, &claude_plugin()))
+            .and_then(|()| install::create_config(&std::env::current_dir()?)),
         Command::Uninstall {
             agent: Agent::Claude,
         } => install::uninstall_claude(claude),
         Command::Install {
             agent: Agent::Codex,
         } => std::env::current_exe()
-            .and_then(|switchboard| install::install_codex(codex, &switchboard)),
+            .and_then(|switchboard| install::install_codex(codex, &switchboard))
+            .and_then(|()| install::create_config(&std::env::current_dir()?)),
         Command::Uninstall {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
