@@ -49,11 +49,7 @@ pub fn list<S: ChatService>(tools: &Tools<S>) -> Value {
 }
 
 fn has_service<S: ChatService>(tools: &Tools<S>) -> bool {
-    tools
-        .config()
-        .borrow()
-        .providers()
-        .contains(&tools.provider())
+    tools.config().providers().contains(&tools.provider())
 }
 
 /// Run the push stream that the `events/stream` request `id` opened,
@@ -103,11 +99,12 @@ pub async fn stream<S: ChatService>(
         ticks.tick().await;
         for (chat_id, message) in new_messages(tools, &mut newest).await {
             // Delivery's rule, checked now since the chat may have been left
-            // while history was read. A hand-added chat has no join time.
-            let config = tools.config().borrow();
-            let since_join = config.joined_at(provider, &chat_id);
-            let since_join = since_join.is_none_or(|at| instant(&message.sent) >= instant(at));
-            if !config.is_joined(provider, &chat_id) || message.from == "me" || !since_join {
+            // while history was read.
+            let joined = tools.joined().borrow();
+            let since_join = joined
+                .get(&chat_id)
+                .is_some_and(|at| instant(&message.sent) >= instant(at));
+            if message.from == "me" || !since_join {
                 continue;
             }
             // A message id is unique only within its chat.
@@ -144,11 +141,7 @@ async fn new_messages<S: ChatService>(
     tools: &Tools<S>,
     newest: &mut HashMap<String, String>,
 ) -> Vec<(String, Message)> {
-    let joined = tools
-        .config()
-        .borrow()
-        .joined_chats(tools.provider())
-        .to_owned();
+    let joined: Vec<String> = tools.joined().borrow().keys().cloned().collect();
     newest.retain(|chat_id, _| joined.contains(chat_id));
     let mut found = Vec::new();
     for chat_id in joined {

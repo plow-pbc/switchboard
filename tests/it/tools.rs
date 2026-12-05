@@ -121,8 +121,8 @@ async fn list_chats_pages_and_shows_joined_chats() {
     assert_eq!(
         first["chats"],
         json!([
-            {"provider": "linq", "chat_id": "chat-1", "title": "Slides", "group": false, "joined": false, "unread": 0},
-            {"provider": "linq", "chat_id": "chat-2", "title": null, "group": true, "joined": true, "unread": 0},
+            {"provider": "linq", "chat_id": "chat-1", "title": "Slides", "group": false, "joined": false},
+            {"provider": "linq", "chat_id": "chat-2", "title": null, "group": true, "joined": true},
         ])
     );
     let rest = ok(
@@ -156,16 +156,28 @@ async fn join_and_leave_are_idempotent() {
 }
 
 #[tokio::test]
-async fn joins_are_saved_and_survive_a_restart() {
+async fn joins_belong_to_the_session_and_old_saved_chats_are_ignored() {
     let path = config_file();
+    let old = "[linq]\njoined = [\"chat-123\"]\n\n[linq.joined_at]\nchat-123 = \"2026-12-04T18:00:00Z\"\n";
+    std::fs::write(&path, old).unwrap();
     let tools = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
-    ok(&tools, "join", chat).await;
-    drop(tools);
+    let listed = ok(&tools, "list_chats", json!({})).await;
+    assert_eq!(listed["chats"][0]["joined"], false);
 
-    let restarted = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let listed = ok(&restarted, "list_chats", json!({})).await;
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    ok(&tools, "join", chat.clone()).await;
+    let listed = ok(&tools, "list_chats", json!({})).await;
     assert_eq!(listed["chats"][0]["joined"], true);
+    ok(&tools, "leave", chat).await;
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        old,
+        "not rewritten"
+    );
+    let other = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
+    let listed = ok(&other, "list_chats", json!({})).await;
+    assert_eq!(listed["chats"][0]["joined"], false);
 }
 
 #[test]
@@ -184,12 +196,6 @@ fn the_provider_enum_comes_from_the_config() {
 #[tokio::test]
 async fn send_returns_the_message_id_and_history_shows_it() {
     let tools = linq_tools(one_chat());
-    ok(
-        &tools,
-        "join",
-        json!({"provider": "linq", "chat_id": "chat-123"}),
-    )
-    .await;
     let sent = ok(&tools,
             "send",
             json!({"provider": "linq", "chat_id": "chat-123", "text": "Here they are", "reply_to": "msg-1", "files": ["/tmp/slides.pdf"]}),
@@ -316,12 +322,6 @@ async fn react_adds_and_removes() {
     let service = one_chat();
     service.push("chat-123", message("msg-1", "hi"));
     let tools = linq_tools(service);
-    ok(
-        &tools,
-        "join",
-        json!({"provider": "linq", "chat_id": "chat-123"}),
-    )
-    .await;
     let reaction =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
     let added = ok(&tools, "react", reaction.clone()).await;
@@ -335,27 +335,14 @@ async fn react_adds_and_removes() {
 }
 
 #[tokio::test]
-async fn send_and_react_in_a_chat_not_joined_are_refused_before_the_service() {
+async fn send_and_react_need_no_join() {
     let tools = linq_tools(one_chat());
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let react =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
-    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
-    ok(&tools, "join", chat.clone()).await;
-    ok(&tools, "leave", chat).await;
-    for (tool, arguments) in [("send", send), ("react", react)] {
-        let (body, failed) = call(&tools, tool, arguments).await;
-        assert!(failed, "{tool} succeeded: {body}");
-        assert_eq!(
-            body,
-            json!({"error": {
-                "code": "invalid_argument",
-                "message": "Chat not joined. Call join to receive replies, then retry.",
-            }}),
-            "{tool}"
-        );
-    }
-    assert_eq!(tools.service().calls(), 0, "the service was never called");
+    ok(&tools, "send", send).await;
+    ok(&tools, "react", react).await;
+    assert!(tools.joined().borrow().is_empty());
 }
 
 #[tokio::test]
@@ -422,12 +409,6 @@ async fn bad_arguments_are_invalid_argument() {
 #[tokio::test]
 async fn a_service_failure_keeps_its_code() {
     let tools = linq_tools(one_chat());
-    ok(
-        &tools,
-        "join",
-        json!({"provider": "linq", "chat_id": "chat-123"}),
-    )
-    .await;
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let react =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});

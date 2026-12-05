@@ -69,8 +69,6 @@ async fn an_acp_agent_gets_the_tools_and_one_prompt_per_text() {
     let path = crate::config_file();
     let tools = Rc::new(Tools::new("linq", service, Config::load(&path).unwrap()));
     let folder = path.parent().unwrap();
-    std::fs::create_dir_all(folder.join(".switchboard")).unwrap();
-    let delivered = || std::fs::read_to_string(folder.join(".switchboard/delivered.json")).unwrap();
     let (to_switchboard, from_agent) = duplex(1 << 16);
     let (to_agent, from_switchboard) = duplex(1 << 16);
     let mut agent = Peer {
@@ -170,7 +168,6 @@ async fn an_acp_agent_gets_the_tools_and_one_prompt_per_text() {
         // The agent goes away mid-turn.
         let (_, text) = agent.prompt().await;
         assert!(text.contains(" message_id=\"msg-2\" "), "{text}");
-        assert!(delivered().contains("msg-1"));
         drop(agent);
         child
     };
@@ -178,7 +175,6 @@ async fn an_acp_agent_gets_the_tools_and_one_prompt_per_text() {
 
     let closed = "can't reach the agent: it closed its connection";
     assert_eq!(ended, Err(closed.to_owned()));
-    assert!(!delivered().contains("msg-2"), "replayed on restart");
     let exited = tokio::time::timeout(Duration::from_secs(5), relay.wait()).await;
     assert!(
         exited

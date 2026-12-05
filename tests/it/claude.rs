@@ -1,6 +1,5 @@
 //! The Claude Code agent tool's socket, driven by a fake plugin.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -10,8 +9,8 @@ use serde_json::Value;
 use switchboard::agent::AgentTool;
 use switchboard::chat::Message;
 use switchboard::claude::{ClaudeCode, socket_path};
-use switchboard::config::Config;
-use switchboard::delivery::{Delivery, Unread};
+use switchboard::delivery::Delivery;
+use switchboard::tools::Joined;
 
 use crate::fake::{FakeService, message};
 
@@ -145,18 +144,12 @@ async fn a_stale_socket_file_is_replaced() {
 async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let service = FakeService::new();
     service.add_chat("chat-123", None, false);
-    let path = crate::config_file();
-    let record = path.with_file_name("delivered.json");
-    let config = RefCell::new(Config::load(&path).unwrap());
-    config
-        .borrow_mut()
-        .join("linq", "chat-123", "2026-12-04T18:00:00Z")
-        .unwrap();
-    let unread = Unread::default();
+    let joined = Joined::default();
+    let at = "2026-12-04T18:00:00Z".to_owned();
+    joined.borrow_mut().insert("chat-123".to_owned(), at);
     let socket = new_socket();
     let claude = ClaudeCode::listen(socket.clone()).unwrap();
-    let mut delivery =
-        Delivery::load("linq", &service, &config, &unread, &claude, &record).unwrap();
+    let mut delivery = Delivery::new("linq", &service, &joined, &claude);
     let from_them = |id: &str| Message {
         sent: "2026-12-04T18:02:11Z".to_owned(),
         ..message(id, "hi")
@@ -183,6 +176,15 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let second = from_them("msg-2");
     tokio::join!(delivery.arrived("chat-123", &second), session);
 
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
-    assert_eq!(saved["chat-123"]["delivered"], serde_json::json!(["msg-2"]));
+    // msg-2 was taken, so only msg-1 is offered again.
+    let session = async {
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains("msg-1"), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+    let again = async {
+        delivery.arrived("chat-123", &second).await;
+        delivery.arrived("chat-123", &first).await;
+    };
+    tokio::join!(again, session);
 }

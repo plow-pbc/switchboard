@@ -1,11 +1,11 @@
-//! The `linq` chat service: the REST client for actions and reads, and, when
-//! started with it, the CLI's webhook listener for new messages.
+//! The `linq` chat service: the REST client for actions and reads, and, from
+//! the session's first join, the CLI's webhook listener for new messages.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, OnceCell};
 use tokio::time::Instant;
 
 use super::client::Client;
@@ -14,7 +14,7 @@ use super::message::{Received, RemoteFile};
 use crate::chat::{
     Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant, newer_than,
 };
-use crate::error::ToolError;
+use crate::error::{Code, ToolError};
 
 /// How long to wait before starting the listener again after it exits, so a
 /// CLI that fails at once doesn't spin.
@@ -36,9 +36,12 @@ const CATCH_UP_EVERY: Duration = if cfg!(test) {
 pub struct LinqService {
     client: Client,
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
-    program: String,
     /// None when only the REST API is used: then nothing is received.
-    listener: Option<Mutex<Listener>>,
+    program: Option<String>,
+    /// Set once `listen` has started it.
+    listener: OnceCell<Mutex<Listener>>,
+    /// Notified when the listener starts.
+    started: Notify,
     /// Where incoming attachments are saved.
     downloads: PathBuf,
     /// When `receive` next says to catch up, if no message comes first.
@@ -46,42 +49,34 @@ pub struct LinqService {
 }
 
 impl LinqService {
-    /// Connect with the Linq CLI's API key and start its webhook listener.
-    pub async fn start(downloads: PathBuf) -> Result<LinqService, String> {
+    /// Connect with the Linq CLI's API key; `listen` starts its webhook
+    /// listener.
+    pub fn receiving(downloads: PathBuf) -> Result<LinqService, String> {
         let client = Client::from_cli_config().map_err(|error| error.message)?;
-        LinqService::with(client, "linq", downloads).await
+        LinqService::with(client, Some("linq"), downloads)
     }
 
-    /// Connect with the Linq CLI's API key, without a listener: actions and
+    /// Connect with the Linq CLI's API key, never listening: actions and
     /// reads work, and `receive` never returns.
     pub fn connect(downloads: PathBuf) -> Result<LinqService, String> {
         let client = Client::from_cli_config().map_err(|error| error.message)?;
-        LinqService::rest_only(client, downloads)
+        LinqService::with(client, None, downloads)
     }
 
-    fn rest_only(client: Client, downloads: PathBuf) -> Result<LinqService, String> {
+    fn with(
+        client: Client,
+        program: Option<&str>,
+        downloads: PathBuf,
+    ) -> Result<LinqService, String> {
         std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
         Ok(LinqService {
             client,
-            program: "linq".to_string(),
-            listener: None,
+            program: program.map(str::to_owned),
+            listener: OnceCell::new(),
+            started: Notify::new(),
             downloads,
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
         })
-    }
-
-    async fn with(
-        client: Client,
-        program: &str,
-        downloads: PathBuf,
-    ) -> Result<LinqService, String> {
-        let mut service = LinqService::rest_only(client, downloads)?;
-        let listener = Listener::start(program)
-            .await
-            .map_err(|error| format!("couldn't start `{program} webhooks listen`: {error}"))?;
-        service.program = program.to_string();
-        service.listener = Some(Mutex::new(listener));
-        Ok(service)
     }
 
     /// Where an attachment of a message is saved: one folder per chat, since
@@ -227,24 +222,53 @@ impl ChatService for LinqService {
         self.client.start_typing(chat_id).await
     }
 
-    /// When the listener's CLI exits, it is started again and the caller is
-    /// told to catch up, since messages may have been missed meanwhile; the
-    /// caller is also told to every `CATCH_UP_EVERY`. Without a listener,
-    /// nothing ever arrives.
+    /// Returns once the CLI says its subscription is live. Two calls at once
+    /// start one listener; a failed start is tried again by the next call.
+    async fn listen(&self) -> Result<(), ToolError> {
+        let Some(program) = &self.program else {
+            return Ok(());
+        };
+        if self.listener.initialized() {
+            return Ok(());
+        }
+        let start = async || match Listener::start(program).await {
+            Ok(listener) => Ok(Mutex::new(listener)),
+            Err(error) => {
+                let message = format!("Couldn't start `{program} webhooks listen`: {error}.");
+                let error = ToolError::new(Code::OperationFailed, message);
+                Err(error.with_next("Check that the Linq CLI is installed and logged in."))
+            }
+        };
+        self.listener.get_or_try_init(start).await?;
+        // The first `receive` after this catches up at once.
+        self.catch_up_at.set(Instant::now());
+        self.started.notify_one();
+        Ok(())
+    }
+
+    /// Waits until `listen` has started the listener. Once it has, the
+    /// caller is told to catch up at once, and again every `CATCH_UP_EVERY`
+    /// and whenever the CLI exits and is started again, since messages may
+    /// have been missed meanwhile.
     async fn receive(&self) -> Inbound {
-        let Some(listener) = &self.listener else {
-            return std::future::pending().await;
+        let listener = loop {
+            match self.listener.get() {
+                Some(listener) => break listener,
+                None => self.started.notified().await,
+            }
         };
         let mut listener = listener.lock().await;
         loop {
             // `next` only waits on a channel and the CLI, so the timer can
-            // cut it short without losing a message.
+            // cut it short without losing a message. The timer goes first, so
+            // the catch-up due once the listener starts comes first.
             let received = tokio::select! {
-                received = listener.next() => received,
+                biased;
                 () = tokio::time::sleep_until(self.catch_up_at.get()) => {
                     self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
                     return Inbound::CatchUp;
                 }
+                received = listener.next() => received,
             };
             if let Some(Received {
                 chat_id,
@@ -256,7 +280,8 @@ impl ChatService for LinqService {
                 return Inbound::Message { chat_id, message };
             }
             tokio::time::sleep(RESTART_DELAY).await;
-            match Listener::start(&self.program).await {
+            let program = self.program.as_deref().expect("a listener has a program");
+            match Listener::start(program).await {
                 Ok(restarted) => {
                     *listener = restarted;
                     return Inbound::CatchUp;
@@ -276,21 +301,74 @@ mod tests {
 
     use super::*;
     use crate::agent::AgentTool;
-    use crate::config::Config;
-    use crate::delivery::{Delivery, Unread};
+    use crate::config::{self, Config};
+    use crate::delivery::Delivery;
     use crate::linq::client::tests::{client, fake_linq as fake_api};
     use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder};
+    use crate::tools::{Joined, Tools};
 
     /// A service on the fake API whose fake CLI runs `rest` (`$4` is the
-    /// address it forwards to).
-    async fn service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+    /// address it forwards to), its listener not started.
+    fn idle_service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
         let folder = test_folder(name);
         let program = fake_linq_running(&folder, rest);
         let downloads = folder.join("downloads");
-        let service = LinqService::with(client(api_url), program.to_str().unwrap(), downloads)
-            .await
-            .unwrap();
+        let program = Some(program.to_str().unwrap());
+        let service = LinqService::with(client(api_url), program, downloads).unwrap();
         (service, folder)
+    }
+
+    /// The same, listening, with the catch-up due once it starts taken.
+    async fn service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+        let (service, folder) = idle_service(name, api_url, rest);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        (service, folder)
+    }
+
+    /// The tools of a session in `folder` over `service`.
+    fn tools(service: LinqService, folder: &std::path::Path) -> Tools<LinqService> {
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[linq]\n").unwrap();
+        Tools::new("linq", service, Config::load(&path).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_listener_starts_on_the_first_join_only() {
+        let api = fake_api(StatusCode::OK).await;
+        let rest = format!("echo started >> runs\n{LISTENING}\nsleep 5");
+        let (service, folder) = idle_service("first-join", &api.url, &rest);
+        let tools = tools(service, &folder);
+        let runs = || std::fs::read_to_string(folder.join("runs")).unwrap_or_default();
+
+        let listed = tools.call("list_chats", &json!({})).await.unwrap();
+        assert!(listed.is_ok(), "{listed:?}");
+        let sent = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+        let sent = tools.call("send", &sent).await.unwrap();
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(runs(), "", "no join, no listener");
+
+        for chat_id in ["chat-123", "chat-456"] {
+            let chat = json!({"provider": "linq", "chat_id": chat_id});
+            assert!(tools.call("join", &chat).await.unwrap().is_ok());
+        }
+        assert_eq!(runs().lines().count(), 1, "started once");
+        // What was sent while it started is caught up at once.
+        let received = tokio::time::timeout(CATCH_UP_EVERY / 5, tools.service().receive());
+        assert_eq!(received.await, Ok(Inbound::CatchUp));
+    }
+
+    #[tokio::test]
+    async fn a_join_whose_listener_cant_start_fails_and_joins_nothing() {
+        let api = fake_api(StatusCode::OK).await;
+        let (service, folder) = idle_service("cant-listen", &api.url, "exit 1");
+        let tools = tools(service, &folder);
+
+        let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+        let error = tools.call("join", &chat).await.unwrap().unwrap_err();
+
+        assert_eq!(error.code, Code::OperationFailed);
+        assert!(tools.joined().borrow().is_empty());
     }
 
     #[tokio::test]
@@ -395,23 +473,16 @@ mod tests {
     async fn a_message_the_listener_never_forwards_is_caught_up_once() {
         let api = fake_api(StatusCode::OK).await;
         let listen = format!("{LISTENING}\nsleep 5");
-        let (service, folder) = service("periodic-catch-up", &api.url, &listen).await;
-        let path = folder.join("switchboard.toml");
-        std::fs::write(&path, "[linq]\n").unwrap();
-        let config = RefCell::new(Config::load(&path).unwrap());
-        let unread = Unread::default();
+        let (service, _) = service("periodic-catch-up", &api.url, &listen).await;
+        let joined = Joined::default();
         let agent = Agent::default();
-        let record = folder.join("delivered.json");
-        let mut delivery =
-            Delivery::load("linq", &service, &config, &unread, &agent, &record).unwrap();
-        // Joined after delivery's startup catch-up: msg-456, already in the
+        let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+        // Joined after delivery's startup catch-ups: msg-456, already in the
         // chat's history, stands for a message the listener never forwards.
         let join = async {
             tokio::time::sleep(CATCH_UP_EVERY / 5).await;
-            let joined = config
-                .borrow_mut()
-                .join("linq", "chat-123", "2026-12-04T18:00:00Z");
-            joined.unwrap();
+            let at = "2026-12-04T18:00:00Z".to_owned();
+            joined.borrow_mut().insert("chat-123".to_owned(), at);
         };
 
         let three_catch_ups = CATCH_UP_EVERY * 3 + CATCH_UP_EVERY / 2;
