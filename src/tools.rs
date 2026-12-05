@@ -91,6 +91,7 @@ struct HistoryArgs {
     chat_id: String,
     limit: Option<usize>,
     cursor: Option<String>,
+    after: Option<String>,
 }
 
 impl<S: ChatService> Tools<S> {
@@ -138,7 +139,7 @@ impl<S: ChatService> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number; if unsure which is theirs, ask them to text and see whose unread rises.",
+                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
@@ -185,7 +186,11 @@ impl<S: ChatService> Tools<S> {
             tool(
                 "history",
                 "Read recent messages oldest first, with local file paths (or unavailable: true). In results, from is the sender, or \"me\" for this account.",
-                json!({"provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT), "cursor": cursor("next_cursor from a previous history call for older messages.")}),
+                json!({
+                    "provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT),
+                    "cursor": cursor("next_cursor from a previous history call for older messages."),
+                    "after": {"type": "string", "description": "Read the oldest messages newer than this message_id to poll for replies. Not with cursor."},
+                }),
                 &["provider", "chat_id"],
                 &read_only,
             ),
@@ -304,11 +309,19 @@ impl<S: ChatService> Tools<S> {
         let args: HistoryArgs = parse(args)?;
         self.check_provider(&args.provider)?;
         let page = page(args.limit, HISTORY_LIMIT, args.cursor)?;
-        let listing = self.service.history(&args.chat_id, page).await?;
-        let messages: Vec<Value> = listing.items.iter().map(message_json).collect();
-        let result =
-            json!({"provider": self.provider, "chat_id": args.chat_id, "messages": messages});
-        Ok(with_cursor(result, listing.next_cursor))
+        let result = |messages: Vec<Message>| {
+            let messages: Vec<Value> = messages.iter().map(message_json).collect();
+            json!({"provider": self.provider, "chat_id": args.chat_id, "messages": messages})
+        };
+        let Some(after) = &args.after else {
+            let listing = self.service.history(&args.chat_id, page).await?;
+            return Ok(with_cursor(result(listing.items), listing.next_cursor));
+        };
+        if page.cursor.is_some() {
+            return Err(invalid("Pass after or cursor, not both."));
+        }
+        let newer = self.service.history_after(&args.chat_id, after, page.limit);
+        Ok(result(newer.await?))
     }
 
     /// Send and react act only in chats this folder has joined, so replies

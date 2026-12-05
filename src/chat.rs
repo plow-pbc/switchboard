@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::ToolError;
+use crate::error::{Code, ToolError};
 
 /// Which page of a list to read: at most `limit` items, starting where an
 /// earlier page's `next_cursor` left off (or at the start).
@@ -60,6 +60,39 @@ pub fn instant(timestamp: &str) -> OffsetDateTime {
     OffsetDateTime::parse(timestamp, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// The oldest `limit` items newer than the one whose id is `after`, oldest
+/// first, reading pages with `read` (newest page first, each page oldest
+/// first) back until `after` is found.
+pub async fn newer_than<T>(
+    after: &str,
+    limit: usize,
+    mut read: impl AsyncFnMut(Option<String>) -> Result<Listing<T>, ToolError>,
+    id: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, ToolError> {
+    // Everything read so far that is newer than `after`, oldest first.
+    let mut newer = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut page = read(cursor).await?;
+        if let Some(index) = page.items.iter().position(|item| id(item) == after) {
+            let mut found = page.items.split_off(index + 1);
+            found.append(&mut newer);
+            found.truncate(limit);
+            return Ok(found);
+        }
+        page.items.append(&mut newer);
+        newer = page.items;
+        cursor = match page.next_cursor {
+            Some(next) => Some(next),
+            None => {
+                let message = format!("No message {after} in this chat.");
+                let error = ToolError::new(Code::NotFound, message);
+                return Err(error.with_next("Use a message_id from history."));
+            }
+        };
+    }
+}
+
 /// Something that arrived from the service on its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inbound {
@@ -105,6 +138,18 @@ pub trait ChatService {
     /// message first. Attachments are downloaded if they weren't already;
     /// one that can't be is `Unavailable`.
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError>;
+
+    /// The oldest `limit` messages newer than the message `after`, oldest
+    /// first. Fails with `not_found` if `after` isn't in the chat.
+    async fn history_after(
+        &self,
+        chat_id: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, ToolError> {
+        let read = async |cursor| self.history(chat_id, Page { limit, cursor }).await;
+        newer_than(after, limit, read, |message| &message.id).await
+    }
 
     /// Show a typing indicator once; the service clears it on its own.
     async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError>;

@@ -16,8 +16,12 @@ use tokio::task::{LocalSet, spawn_local};
 use crate::chat::ChatService;
 use crate::tools::Tools;
 
-/// What the agent is told about switchboard when it connects.
-const INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). A <switchboard> tag is a real person's message in a joined chat; copy its provider and chat_id when acting. Answer in that chat with send; senders never see terminal output (in groups, answer only when addressed). Keep messages brief, like texts. <file path> is a saved attachment to read; <file error> couldn't download. When asked to text someone (e.g. \"text me if stuck\"), find the chat with list_chats, join it, then send. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
+/// What the agent is told about switchboard when it connects, when messages
+/// are pushed to it.
+pub const INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). A <switchboard> tag is a real person's message in a joined chat; copy its provider and chat_id when acting. Answer in that chat with send; senders never see terminal output (in groups, answer only when addressed). Keep messages brief, like texts. <file path> is a saved attachment to read; <file error> couldn't download. When asked to text someone (e.g. \"text me if stuck\"), find the chat with list_chats, join it, then send. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
+
+/// What the agent is told when nothing is pushed and it polls instead.
+pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Messages aren't pushed here: find a chat with list_chats, join it, send, and poll replies with history using after (your last message_id). Keep messages brief, like texts. Never repeat an outcome_unknown error without checking history first.";
 
 /// The MCP versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -32,11 +36,13 @@ type RpcError = (i64, String);
 
 /// Answer requests from `input` on `output` until `input` ends and every
 /// reply is written, passing each `tools/call`'s params to `saw_call` first.
+/// `initialize` answers with `instructions`.
 /// Fails if `output` can't be written, which also stops reading requests.
 pub async fn serve<S: ChatService + 'static>(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     tools: Rc<Tools<S>>,
+    instructions: &'static str,
     saw_call: impl Fn(&Value) + 'static,
 ) -> io::Result<()> {
     let saw_call = Rc::new(saw_call);
@@ -55,7 +61,8 @@ pub async fn serve<S: ChatService + 'static>(
                     let (tools, replies) = (tools.clone(), replies.clone());
                     let saw_call = saw_call.clone();
                     spawn_local(async move {
-                        if let Some(reply) = answer(&tools, &*saw_call, &line).await {
+                        let answered = answer(&tools, instructions, &*saw_call, &line);
+                        if let Some(reply) = answered.await {
                             replies.send(reply).ok();
                         }
                     });
@@ -77,6 +84,7 @@ pub async fn serve<S: ChatService + 'static>(
 /// The reply to one line, or `None` for a notification, which gets none.
 async fn answer<S: ChatService>(
     tools: &Tools<S>,
+    instructions: &str,
     saw_call: &dyn Fn(&Value),
     line: &str,
 ) -> Option<Value> {
@@ -93,7 +101,7 @@ async fn answer<S: ChatService>(
     };
     let id = id?;
     Some(
-        match handle(tools, saw_call, method, &request["params"]).await {
+        match handle(tools, instructions, saw_call, method, &request["params"]).await {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => error_reply(id, error),
         },
@@ -102,12 +110,13 @@ async fn answer<S: ChatService>(
 
 async fn handle<S: ChatService>(
     tools: &Tools<S>,
+    instructions: &str,
     saw_call: &dyn Fn(&Value),
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
     match method {
-        "initialize" => Ok(initialize(params)),
+        "initialize" => Ok(initialize(params, instructions)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools.definitions()})),
         "tools/call" => {
@@ -118,7 +127,7 @@ async fn handle<S: ChatService>(
     }
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, instructions: &str) -> Value {
     let asked = params["protocolVersion"].as_str();
     let version = PROTOCOL_VERSIONS
         .into_iter()
@@ -128,7 +137,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "switchboard", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions,
     })
 }
 
