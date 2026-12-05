@@ -15,6 +15,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::message::{Handle, LinqMessage, Message};
+
 const BASE_URL: &str = "https://api.linqapp.com/api/partner";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -140,6 +142,53 @@ impl Client {
         Ok(())
     }
 
+    /// One page of the chats this account can see, most recent activity
+    /// first, and the cursor for the next page when there is one.
+    pub async fn list_chats(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Chat>, Option<String>), Error> {
+        let request = self.http.get(self.url("/v3/chats"));
+
+        #[derive(Deserialize)]
+        struct Page {
+            chats: Option<Vec<LinqChat>>,
+            next_cursor: Option<String>,
+        }
+        let page: Page = read_json(self.call(paged(request, limit, cursor)).await?).await?;
+        let chats = page.chats.into_iter().flatten();
+        Ok((
+            chats.filter_map(LinqChat::into_chat).collect(),
+            page.next_cursor,
+        ))
+    }
+
+    /// One page of a chat's messages, in the order Linq returns them, and
+    /// the cursor for the next page when there is one.
+    pub async fn list_messages(
+        &self,
+        chat_id: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Message>, Option<String>), Error> {
+        let request = self
+            .http
+            .get(self.url(&format!("/v3/chats/{chat_id}/messages")));
+
+        #[derive(Deserialize)]
+        struct Page {
+            messages: Option<Vec<LinqMessage>>,
+            next_cursor: Option<String>,
+        }
+        let page: Page = read_json(self.call(paged(request, limit, cursor)).await?).await?;
+        let messages = page.messages.into_iter().flatten();
+        Ok((
+            messages.filter_map(LinqMessage::into_message).collect(),
+            page.next_cursor,
+        ))
+    }
+
     /// Upload one file to Linq's storage and return its attachment id.
     async fn upload(&self, path: &Path) -> Result<String, Error> {
         let bytes = std::fs::read(path).map_err(|error| Error::Failed(error.to_string()))?;
@@ -226,6 +275,50 @@ impl Client {
             return Err(Error::Failed(format!("Linq answered {status}: {body}")));
         }
         Ok(response)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chat {
+    pub id: String,
+    /// The group's name, or else the other participants' handles.
+    pub title: Option<String>,
+    pub group: bool,
+}
+
+#[derive(Deserialize)]
+struct LinqChat {
+    id: Option<String>,
+    display_name: Option<String>,
+    is_group: Option<bool>,
+    handles: Option<Vec<Handle>>,
+}
+
+impl LinqChat {
+    fn into_chat(self) -> Option<Chat> {
+        let others: Vec<String> = self
+            .handles
+            .into_iter()
+            .flatten()
+            .filter(|handle| handle.is_me != Some(true))
+            .filter_map(|handle| handle.handle)
+            .collect();
+        let title = self
+            .display_name
+            .or_else(|| (!others.is_empty()).then(|| others.join(", ")));
+        Some(Chat {
+            id: self.id?,
+            title,
+            group: self.is_group.unwrap_or(false),
+        })
+    }
+}
+
+fn paged(request: RequestBuilder, limit: usize, cursor: Option<&str>) -> RequestBuilder {
+    let request = request.query(&[("limit", limit)]);
+    match cursor {
+        Some(cursor) => request.query(&[("cursor", cursor)]),
+        None => request,
     }
 }
 
@@ -377,6 +470,8 @@ mod tests {
                 let sent = json!({"chat_id": "chat-123", "message": {"id": "msg-456"}});
                 (fake.send_status, sent)
             }
+            ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
+            ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page()),
             _ => (StatusCode::OK, json!({})),
         };
         seen.push(Seen {
@@ -388,6 +483,51 @@ mod tests {
         // A redirect to the same place, which a following client would act on.
         let location = [(header::LOCATION, uri.to_string())];
         (reply.0, location, Json(reply.1))
+    }
+
+    fn chats_page() -> Value {
+        json!({
+            "chats": [
+                {
+                    "id": "chat-123",
+                    "display_name": null,
+                    "is_group": false,
+                    "handles": [
+                        {"handle": "+15555550199", "is_me": true},
+                        {"handle": "+15555550100", "is_me": false},
+                    ],
+                },
+                {"id": "chat-124", "display_name": "Book club", "is_group": true, "handles": null},
+                {"display_name": "no id, skipped"},
+            ],
+            "next_cursor": "20",
+        })
+    }
+
+    fn messages_page() -> Value {
+        json!({
+            "messages": [
+                {
+                    "id": "msg-457",
+                    "chat_id": "chat-123",
+                    "is_from_me": true,
+                    "from_handle": {"handle": "+15555550199", "is_me": true},
+                    "parts": [{"type": "text", "value": "On it", "reactions": null}],
+                    "sent_at": "2026-12-04T18:03:00Z",
+                    "created_at": "2026-12-04T18:03:00Z",
+                },
+                {
+                    "id": "msg-456",
+                    "chat_id": "chat-123",
+                    "is_from_me": false,
+                    "from_handle": {"handle": "+15555550100", "is_me": false},
+                    "parts": null,
+                    "sent_at": null,
+                    "created_at": "2026-12-04T18:02:11Z",
+                },
+            ],
+            "next_cursor": null,
+        })
     }
 
     fn client(url: &str) -> Client {
@@ -594,6 +734,71 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].method, Method::POST);
         assert_eq!(seen[0].path, "/v3/chats/chat-123/typing");
+    }
+
+    #[tokio::test]
+    async fn chats_are_listed_a_page_at_a_time() {
+        let linq = fake_linq(StatusCode::OK).await;
+
+        let (chats, next_cursor) = client(&linq.url).list_chats(2, Some("10")).await.unwrap();
+
+        assert_eq!(
+            chats,
+            [
+                Chat {
+                    id: "chat-123".into(),
+                    title: Some("+15555550100".into()),
+                    group: false,
+                },
+                Chat {
+                    id: "chat-124".into(),
+                    title: Some("Book club".into()),
+                    group: true,
+                },
+            ]
+        );
+        assert_eq!(next_cursor, Some("20".into()));
+        assert_eq!(
+            linq.seen.lock().unwrap()[0].path,
+            "/v3/chats?limit=2&cursor=10"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_reads_messages_from_me_and_from_others() {
+        let linq = fake_linq(StatusCode::OK).await;
+
+        let (messages, next_cursor) = client(&linq.url)
+            .list_messages("chat-123", 20, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            messages,
+            [
+                Message {
+                    id: "msg-457".into(),
+                    from: "me".into(),
+                    sent: "2026-12-04T18:03:00Z".into(),
+                    text: "On it".into(),
+                    reply_to: None,
+                    files: vec![],
+                },
+                Message {
+                    id: "msg-456".into(),
+                    from: "+15555550100".into(),
+                    sent: "2026-12-04T18:02:11Z".into(),
+                    text: String::new(),
+                    reply_to: None,
+                    files: vec![],
+                },
+            ]
+        );
+        assert_eq!(next_cursor, None);
+        assert_eq!(
+            linq.seen.lock().unwrap()[0].path,
+            "/v3/chats/chat-123/messages?limit=20"
+        );
     }
 
     #[test]
