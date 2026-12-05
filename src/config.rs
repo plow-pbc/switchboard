@@ -64,6 +64,11 @@ impl Config {
         self.providers.keys().map(String::as_str).collect()
     }
 
+    /// The chats joined on `provider`; none if it isn't configured.
+    pub fn joined_chats(&self, provider: &str) -> &[String] {
+        self.providers.get(provider).map_or(&[], |p| &p.joined)
+    }
+
     pub fn is_joined(&self, provider: &str, chat_id: &str) -> bool {
         self.providers
             .get(provider)

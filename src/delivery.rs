@@ -1,9 +1,11 @@
 //! Delivery: waking the agent with each incoming message once, in order.
 //!
-//! A message wakes the agent when it is from someone else, in a joined
-//! chat, sent at or after the chat was joined, and not delivered before. It
-//! is recorded as delivered only once the agent tool has taken it, and the
-//! record is saved to a file, so a restart catches up without repeats and a
+//! The chats joined are the ones `switchboard.toml` lists. For each, delivery
+//! keeps when it was first seen joined and the ids of the messages already
+//! delivered, saved to a file. A message wakes the agent when it is from
+//! someone else, in a joined chat, sent no earlier than the chat was first
+//! seen joined, and not delivered before. It is recorded as delivered only once
+//! the agent tool has taken it, so a restart catches up without repeats and a
 //! crash before the agent takes a message repeats it rather than losing it.
 
 use std::cell::RefCell;
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentTool;
 use crate::chat::{ChatService, Inbound, Message, Page};
-use crate::error::{Code, ToolError};
+use crate::config::Config;
 use crate::wake;
 
 /// How many of a chat's latest messages a catch-up reads.
@@ -30,8 +32,9 @@ const CHATS_PAGE: usize = 100;
 
 /// What is saved about a joined chat.
 #[derive(Serialize, Deserialize)]
-struct JoinedChat {
-    /// When it was joined, as an RFC 3339 timestamp: older messages never wake.
+struct Record {
+    /// When the chat was first seen joined, as an RFC 3339 timestamp:
+    /// older messages never wake.
     joined: String,
     /// The latest message ids delivered, oldest first.
     delivered: VecDeque<String>,
@@ -42,11 +45,13 @@ pub struct Delivery<'a, S, A> {
     /// The service's name as the agent sees it, such as `"linq"`.
     provider: String,
     service: &'a S,
+    /// Which chats are joined.
+    config: &'a RefCell<Config>,
     agent: A,
-    /// Where `joined` is saved.
+    /// Where `records` is saved.
     path: PathBuf,
     /// Keyed by chat id.
-    joined: RefCell<BTreeMap<String, JoinedChat>>,
+    records: RefCell<BTreeMap<String, Record>>,
     /// Messages that arrived in each chat not joined since switchboard
     /// started.
     unread: RefCell<BTreeMap<String, usize>>,
@@ -55,14 +60,15 @@ pub struct Delivery<'a, S, A> {
 }
 
 impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
-    /// Start with the joined chats saved at `path`; no file means none.
+    /// Start with the records saved at `path`; no file means none.
     pub fn load(
         provider: impl Into<String>,
         service: &'a S,
+        config: &'a RefCell<Config>,
         agent: A,
         path: &Path,
     ) -> Result<Delivery<'a, S, A>, String> {
-        let joined = match fs::read_to_string(path) {
+        let records = match fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| format!("can't parse {}: {e}", path.display()))?,
             Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
@@ -71,9 +77,10 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         Ok(Delivery {
             provider: provider.into(),
             service,
+            config,
             agent,
             path: path.to_owned(),
-            joined: RefCell::new(joined),
+            records: RefCell::new(records),
             unread: RefCell::default(),
             groups: RefCell::default(),
         })
@@ -83,33 +90,12 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Wake the agent with a chat's messages sent from `at` (an RFC 3339
-    /// timestamp, usually [`now`]) on, and clear its unread count. Joining a
-    /// joined chat changes nothing.
-    pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
-        self.unread.borrow_mut().remove(chat_id);
-        if self.joined.borrow().contains_key(chat_id) {
-            return Ok(());
-        }
-        let chat = JoinedChat {
-            joined: at.to_owned(),
-            delivered: VecDeque::new(),
-        };
-        self.joined.borrow_mut().insert(chat_id.to_owned(), chat);
-        self.save()
-            .map_err(|message| ToolError::new(Code::OperationFailed, message))
-    }
-
-    /// Stop waking the agent with a chat's messages.
-    pub fn leave(&self, chat_id: &str) -> Result<(), ToolError> {
-        if self.joined.borrow_mut().remove(chat_id).is_none() {
-            return Ok(());
-        }
-        self.save()
-            .map_err(|message| ToolError::new(Code::OperationFailed, message))
-    }
-
+    /// Messages that arrived in a chat while it wasn't joined; none once
+    /// it is.
     pub fn unread(&self, chat_id: &str) -> usize {
+        if self.is_joined(chat_id) {
+            return 0;
+        }
         self.unread.borrow().get(chat_id).copied().unwrap_or(0)
     }
 
@@ -126,12 +112,16 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    /// Read each joined chat's latest messages and deliver the ones that
-    /// wake the agent and weren't delivered, oldest first. This finds
+    /// Read each joined chat's latest messages and deliver the ones sent
+    /// since it was joined that weren't delivered, oldest first. This finds
     /// messages that arrived while switchboard was down or arrived late.
     pub async fn catch_up(&self) {
-        let chat_ids: Vec<String> = self.joined.borrow().keys().cloned().collect();
+        let chat_ids = self.config.borrow().joined_chats(&self.provider).to_vec();
+        self.records
+            .borrow_mut()
+            .retain(|chat_id, _| chat_ids.contains(chat_id));
         for chat_id in chat_ids {
+            let joined = self.seen_joined(&chat_id, now());
             let page = Page {
                 limit: CATCH_UP_PAGE,
                 cursor: None,
@@ -143,6 +133,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
                     continue;
                 }
             };
+            messages.retain(|message| message.sent >= joined);
             messages.sort_by(|a, b| (&a.sent, &a.id).cmp(&(&b.sent, &b.id)));
             for message in &messages {
                 self.deliver_if_new(&chat_id, message).await;
@@ -153,19 +144,53 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     /// Deliver a message that just arrived, or count it unread when its
     /// chat isn't joined.
     pub async fn arrived(&self, chat_id: &str, message: &Message) {
-        let joined = self.joined.borrow().contains_key(chat_id);
-        if !joined && message.from != "me" {
-            *self
-                .unread
-                .borrow_mut()
-                .entry(chat_id.to_owned())
-                .or_default() += 1;
+        if !self.is_joined(chat_id) {
+            if message.from != "me" {
+                *self
+                    .unread
+                    .borrow_mut()
+                    .entry(chat_id.to_owned())
+                    .or_default() += 1;
+            }
+            // Left: joining again starts afresh.
+            self.records.borrow_mut().remove(chat_id);
+            return;
         }
-        self.deliver_if_new(chat_id, message).await;
+        // A chat first seen joined through this message counts as joined
+        // from when it was sent, so a catch-up after a crash still finds it.
+        let joined = self.seen_joined(chat_id, now().min(message.sent.clone()));
+        if message.sent >= joined {
+            self.deliver_if_new(chat_id, message).await;
+        }
+    }
+
+    fn is_joined(&self, chat_id: &str) -> bool {
+        self.config.borrow().is_joined(&self.provider, chat_id)
+    }
+
+    /// When a joined chat was first seen joined: `at`, if this is the first
+    /// time. A chat joined by hand in `switchboard.toml` wakes from then on.
+    fn seen_joined(&self, chat_id: &str, at: String) -> String {
+        self.unread.borrow_mut().remove(chat_id);
+        if let Some(record) = self.records.borrow().get(chat_id) {
+            return record.joined.clone();
+        }
+        let record = Record {
+            joined: at.clone(),
+            delivered: VecDeque::new(),
+        };
+        self.records.borrow_mut().insert(chat_id.to_owned(), record);
+        self.save_or_warn();
+        at
     }
 
     async fn deliver_if_new(&self, chat_id: &str, message: &Message) {
-        if !self.wakes(chat_id, message) {
+        let delivered = self
+            .records
+            .borrow()
+            .get(chat_id)
+            .is_some_and(|record| record.delivered.contains(&message.id));
+        if message.from == "me" || delivered {
             return;
         }
         let group = self.is_group(chat_id).await;
@@ -177,27 +202,16 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         self.service.start_typing(chat_id).await.ok();
     }
 
-    fn wakes(&self, chat_id: &str, message: &Message) -> bool {
-        let joined = self.joined.borrow();
-        joined.get(chat_id).is_some_and(|chat| {
-            message.from != "me"
-                && message.sent >= chat.joined
-                && !chat.delivered.contains(&message.id)
-        })
-    }
-
     fn mark_delivered(&self, chat_id: &str, message_id: &str) {
-        if let Some(chat) = self.joined.borrow_mut().get_mut(chat_id) {
-            chat.delivered.push_back(message_id.to_owned());
-            if chat.delivered.len() > REMEMBERED {
-                chat.delivered.pop_front();
+        if let Some(record) = self.records.borrow_mut().get_mut(chat_id) {
+            record.delivered.push_back(message_id.to_owned());
+            if record.delivered.len() > REMEMBERED {
+                record.delivered.pop_front();
             }
         }
         // The message is with the agent: if the record isn't saved, a
         // restart shows it again.
-        if let Err(message) = self.save() {
-            eprintln!("switchboard: {message}");
-        }
+        self.save_or_warn();
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the
@@ -226,14 +240,16 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    /// Save the joined chats through a temporary file, so a failed save
-    /// leaves the old record whole.
-    fn save(&self) -> Result<(), String> {
-        let text = serde_json::to_string(&*self.joined.borrow())
+    /// Save the records through a temporary file, so a failed save leaves
+    /// the old file whole. Delivery goes on either way.
+    fn save_or_warn(&self) {
+        let text = serde_json::to_string(&*self.records.borrow())
             .expect("a map of strings and string lists is valid JSON");
         let temp = self.path.with_extension("tmp");
         let written = fs::write(&temp, text).and_then(|()| fs::rename(&temp, &self.path));
-        written.map_err(|e| format!("Couldn't save {}: {e}.", self.path.display()))
+        if let Err(e) = written {
+            eprintln!("switchboard: couldn't save {}: {e}", self.path.display());
+        }
     }
 }
 
