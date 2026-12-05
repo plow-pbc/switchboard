@@ -12,4 +12,4 @@ pub mod install;
 pub mod linq;
 pub mod mcp;
 pub mod tools;
-pub mod wake;
+mod wake;

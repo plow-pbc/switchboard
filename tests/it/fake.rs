@@ -211,12 +211,13 @@ impl ChatService for FakeService {
         let found = self.with_chat(chat_id, |chat| {
             chat.messages.iter().any(|m| m.id == message_id)
         })?;
-        match found {
-            true => Ok(()),
-            false => Err(ToolError::new(
+        if found {
+            Ok(())
+        } else {
+            Err(ToolError::new(
                 Code::NotFound,
                 format!("No message with id {message_id} in chat {chat_id}."),
-            )),
+            ))
         }
     }
 
