@@ -2,7 +2,15 @@
 # Apache-2.0 are allowed; add another such licence here when a new dependency
 # needs it.
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+]
 
 [advisories]
 yanked = "deny"
