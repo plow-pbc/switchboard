@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::routing::post;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -26,19 +27,34 @@ pub struct Listener {
 
 impl Listener {
     /// Start receiving on a free local port and start `program` (the Linq
-    /// CLI, `linq`) forwarding to it.
+    /// CLI, `linq`) forwarding to it. Returns once the CLI says its webhook
+    /// subscription is live, so nothing sent after that is missed.
     pub async fn start(program: &str) -> io::Result<Listener> {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let forward_to = format!("http://{}", socket.local_addr()?);
 
         // The CLI prints the webhook signing secret and can print message
-        // bodies, so none of its output may reach switchboard's own.
-        let child = tokio::process::Command::new(program)
+        // bodies, so its output is only matched against, never kept or shown.
+        let mut child = tokio::process::Command::new(program)
             .args(["webhooks", "listen", "--forward-to", &forward_to])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        loop {
+            match lines.next_line().await? {
+                Some(line) if line.contains("Listening for events") => break,
+                Some(_) => {}
+                None => {
+                    return Err(io::Error::other(
+                        "the Linq CLI exited before it was listening",
+                    ));
+                }
+            }
+        }
+        // Keep reading so the CLI never blocks on a full pipe.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
         let (sender, messages) = mpsc::unbounded_channel();
         let app = Router::new().route("/", post(receive)).with_state(sender);
@@ -85,7 +101,7 @@ impl Drop for Listener {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -95,11 +111,17 @@ mod tests {
     /// A stand-in for the Linq CLI: it writes its arguments to `args`, prints
     /// to stdout and stderr, and writes `interrupted` when it gets SIGINT.
     fn fake_linq(folder: &Path) -> PathBuf {
-        fake_linq_running(folder, "while true; do sleep 0.05; done")
+        fake_linq_running(
+            folder,
+            &format!("{LISTENING}\nwhile true; do sleep 0.05; done"),
+        )
     }
 
+    /// The line the CLI prints once its webhook subscription is live.
+    pub(crate) const LISTENING: &str = "echo 'Listening for events... (Ctrl+C to stop)'";
+
     /// The fake CLI, running `rest` after its setup.
-    fn fake_linq_running(folder: &Path, rest: &str) -> PathBuf {
+    pub(crate) fn fake_linq_running(folder: &Path, rest: &str) -> PathBuf {
         std::fs::create_dir_all(folder).unwrap();
         let script = folder.join("linq");
         let body = format!(
@@ -117,7 +139,7 @@ mod tests {
         script
     }
 
-    fn test_folder(name: &str) -> PathBuf {
+    pub(crate) fn test_folder(name: &str) -> PathBuf {
         let folder =
             std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -204,7 +226,7 @@ mod tests {
         let folder = test_folder("exit");
         // Forward one event, then exit as the CLI would on a failed login.
         let rest = format!(
-            "curl -s -o /dev/null --data-binary '{}' \"$4\"\nexit 1",
+            "{LISTENING}\ncurl -s -o /dev/null --data-binary '{}' \"$4\"\nexit 1",
             received_event("msg-1")
         );
         let mut listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap())
@@ -213,5 +235,26 @@ mod tests {
 
         assert_eq!(listener.next().await.unwrap().message.id, "msg-1");
         assert_eq!(listener.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn start_returns_once_the_subscription_is_live() {
+        let folder = test_folder("subscribe");
+        let rest = format!("sleep 0.2\ntouch subscribed\n{LISTENING}\nsleep 5");
+
+        let _listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap())
+            .await
+            .unwrap();
+
+        assert!(folder.join("subscribed").exists());
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_exits_before_listening_is_an_error() {
+        let folder = test_folder("no-subscription");
+
+        let started = Listener::start(fake_linq_running(&folder, "exit 1").to_str().unwrap()).await;
+
+        assert!(started.is_err());
     }
 }
