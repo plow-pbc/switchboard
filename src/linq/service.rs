@@ -1,10 +1,12 @@
 //! The `linq` chat service: the REST client for actions and reads, and, when
 //! started with it, the CLI's webhook listener for new messages.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::client::Client;
 use super::listener::Listener;
@@ -22,6 +24,15 @@ const RESTART_DELAY: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
+/// How often to catch up while the listener runs. Linq's relay can stop
+/// forwarding events while the CLI stays connected, and then only reading
+/// history finds new messages, so a missed one arrives within this long.
+const CATCH_UP_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(120)
+};
+
 pub struct LinqService {
     client: Client,
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
@@ -30,6 +41,8 @@ pub struct LinqService {
     listener: Option<Mutex<Listener>>,
     /// Where incoming attachments are saved.
     downloads: PathBuf,
+    /// When `receive` next says to catch up, if no message comes first.
+    catch_up_at: Cell<Instant>,
 }
 
 impl LinqService {
@@ -53,6 +66,7 @@ impl LinqService {
             program: "linq".to_string(),
             listener: None,
             downloads,
+            catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
         })
     }
 
@@ -214,19 +228,29 @@ impl ChatService for LinqService {
     }
 
     /// When the listener's CLI exits, it is started again and the caller is
-    /// told to catch up, since messages may have been missed meanwhile.
-    /// Without a listener, nothing ever arrives.
+    /// told to catch up, since messages may have been missed meanwhile; the
+    /// caller is also told to every `CATCH_UP_EVERY`. Without a listener,
+    /// nothing ever arrives.
     async fn receive(&self) -> Inbound {
         let Some(listener) = &self.listener else {
             return std::future::pending().await;
         };
         let mut listener = listener.lock().await;
         loop {
+            // `next` only waits on a channel and the CLI, so the timer can
+            // cut it short without losing a message.
+            let received = tokio::select! {
+                received = listener.next() => received,
+                () = tokio::time::sleep_until(self.catch_up_at.get()) => {
+                    self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
+                    return Inbound::CatchUp;
+                }
+            };
             if let Some(Received {
                 chat_id,
                 mut message,
                 files,
-            }) = listener.next().await
+            }) = received
             {
                 message.files = self.attachments(&chat_id, &message.id, &files).await;
                 return Inbound::Message { chat_id, message };
@@ -235,7 +259,7 @@ impl ChatService for LinqService {
             match Listener::start(&self.program).await {
                 Ok(restarted) => {
                     *listener = restarted;
-                    return Inbound::Reconnected;
+                    return Inbound::CatchUp;
                 }
                 Err(error) => eprintln!("switchboard: couldn't restart the Linq listener: {error}"),
             }
@@ -248,7 +272,12 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
 
+    use std::cell::RefCell;
+
     use super::*;
+    use crate::agent::AgentTool;
+    use crate::config::Config;
+    use crate::delivery::{Delivery, Unread};
     use crate::linq::client::tests::{client, fake_linq as fake_api};
     use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder};
 
@@ -344,11 +373,60 @@ mod tests {
         let rest = format!("sleep 0.1\necho subscribed >> runs\n{LISTENING}\nexit 1");
         let (service, folder) = service("restart", &api.url, &rest).await;
 
-        assert_eq!(service.receive().await, Inbound::Reconnected);
+        assert_eq!(service.receive().await, Inbound::CatchUp);
 
-        // Reconnected comes only after the restarted CLI is listening.
+        // CatchUp comes only after the restarted CLI is listening.
         let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
         assert_eq!(runs.lines().count(), 2, "started once, then restarted once");
+    }
+
+    /// An agent tool that takes every wake and keeps it.
+    #[derive(Default)]
+    struct Agent(RefCell<Vec<String>>);
+
+    impl AgentTool for Agent {
+        async fn deliver(&self, wake: &str) -> bool {
+            self.0.borrow_mut().push(wake.to_owned());
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_the_listener_never_forwards_is_caught_up_once() {
+        let api = fake_api(StatusCode::OK).await;
+        let listen = format!("{LISTENING}\nsleep 5");
+        let (service, folder) = service("periodic-catch-up", &api.url, &listen).await;
+        let path = folder.join("switchboard.toml");
+        std::fs::write(&path, "[linq]\n").unwrap();
+        let config = RefCell::new(Config::load(&path).unwrap());
+        let unread = Unread::default();
+        let agent = Agent::default();
+        let record = folder.join("delivered.json");
+        let mut delivery =
+            Delivery::load("linq", &service, &config, &unread, &agent, &record).unwrap();
+        // Joined after delivery's startup catch-up: msg-456, already in the
+        // chat's history, stands for a message the listener never forwards.
+        let join = async {
+            tokio::time::sleep(CATCH_UP_EVERY / 5).await;
+            let joined = config
+                .borrow_mut()
+                .join("linq", "chat-123", "2026-12-04T18:00:00Z");
+            joined.unwrap();
+        };
+
+        let three_catch_ups = CATCH_UP_EVERY * 3 + CATCH_UP_EVERY / 2;
+        let ran = tokio::time::timeout(three_catch_ups, async {
+            tokio::join!(delivery.run(), join);
+        });
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        let wakes = agent.0.borrow();
+        assert_eq!(wakes.len(), 1, "delivered once: {wakes:?}");
+        assert!(wakes[0].contains("message_id=\"msg-456\""), "{}", wakes[0]);
+        // Only the new message needed the chat list, to tell if it's a group.
+        let seen = api.seen.lock().unwrap();
+        let chat_lists = seen.iter().filter(|r| r.path.starts_with("/v3/chats?"));
+        assert_eq!(chat_lists.count(), 1);
     }
 
     #[tokio::test]

@@ -39,7 +39,8 @@ impl Listener {
         let forward_to = format!("http://{}", socket.local_addr()?);
 
         // The CLI prints the webhook signing secret and can print message
-        // bodies, so its output is only matched against, never kept or shown.
+        // bodies, so its output is matched against and only the lines
+        // `shown` lets through are passed on.
         let mut child = tokio::process::Command::new(program)
             .args(["webhooks", "listen", "--forward-to", &forward_to])
             .stdin(Stdio::null())
@@ -78,7 +79,13 @@ impl Listener {
             }
         }
         // Keep reading so the CLI never blocks on a full pipe.
-        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if shown(&line) {
+                    eprintln!("switchboard: Linq listener: {line}");
+                }
+            }
+        });
         Ok(listener)
     }
 
@@ -91,6 +98,20 @@ impl Listener {
             _ = self.child.wait() => None,
         }
     }
+}
+
+/// Whether a line the CLI prints once listening is passed on to stderr: its
+/// reconnects and warnings are, so a listener that stopped receiving shows.
+/// Events and anything else it may print are not.
+fn shown(line: &str) -> bool {
+    [
+        "Disconnected.",
+        "Reconnected to relay",
+        "Reconnect failed:",
+        "Warning:",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
 }
 
 /// Every event that reaches here gets a 200, even one we skip.
@@ -225,6 +246,24 @@ pub(crate) mod tests {
             },
         })
         .to_string()
+    }
+
+    #[test]
+    fn only_reconnects_and_warnings_are_shown() {
+        let shown_lines = [
+            "Disconnected. Reconnecting in 2s...",
+            "Reconnected to relay",
+            "Reconnect failed: WebSocket connection timed out",
+            "Warning: Failed to update webhook target: 404 not found",
+        ];
+        let hidden_lines = [
+            "Signing secret: whsec_ZmFrZQ== (this session only)",
+            "Webhook created: sub-123",
+            "18:02:11  message.received  → http://127.0.0.1:5000  [200 OK]  (3ms)",
+            "{\"event_type\": \"message.received\", \"data\": {\"text\": \"Warning: hi\"}}",
+        ];
+        assert!(shown_lines.iter().all(|line| shown(line)));
+        assert!(!hidden_lines.iter().any(|line| shown(line)));
     }
 
     #[tokio::test]
