@@ -149,7 +149,9 @@ impl Client {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<(Vec<Chat>, Option<String>), Error> {
-        let (rows, next_cursor) = self.get_page("/v3/chats", "chats", limit, cursor).await?;
+        let (rows, next_cursor) = self
+            .get_page(&["v3", "chats"], "chats", limit, cursor)
+            .await?;
         let chats = rows
             .into_iter()
             .filter_map(|row| serde_json::from_value::<LinqChat>(row).ok()?.into_chat());
@@ -164,7 +166,7 @@ impl Client {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<(Vec<Message>, Option<String>), Error> {
-        let path = format!("/v3/chats/{chat_id}/messages");
+        let path = ["v3", "chats", chat_id, "messages"];
         let (rows, next_cursor) = self.get_page(&path, "messages", limit, cursor).await?;
         let messages = rows.into_iter().filter_map(|row| {
             serde_json::from_value::<LinqMessage>(row)
@@ -179,12 +181,12 @@ impl Client {
     /// changes nothing, so it fails rather than leaving the outcome unknown.
     async fn get_page(
         &self,
-        path: &str,
+        path: &[&str],
         rows: &str,
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>), Error> {
-        let mut request = self.http.get(self.url(path)).query(&[("limit", limit)]);
+        let mut request = self.http.get(self.url(path)?).query(&[("limit", limit)]);
         if let Some(cursor) = cursor {
             request = request.query(&[("cursor", cursor)]);
         }
