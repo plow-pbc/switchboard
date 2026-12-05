@@ -3,5 +3,4 @@
 
 pub mod chat;
 pub mod error;
-pub mod fake;
 pub mod linq;
