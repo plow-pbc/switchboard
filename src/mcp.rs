@@ -31,13 +31,15 @@ const INVALID_PARAMS: i64 = -32602;
 type RpcError = (i64, String);
 
 /// Answer requests from `input` on `output` until `input` ends and every
-/// reply is written. Fails if `output` can't be written, which also stops
-/// reading requests.
+/// reply is written, passing each `tools/call`'s params to `saw_call` first.
+/// Fails if `output` can't be written, which also stops reading requests.
 pub async fn serve<S: ChatService + 'static>(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     tools: Rc<Tools<S>>,
+    saw_call: impl Fn(&Value) + 'static,
 ) -> io::Result<()> {
+    let saw_call = Rc::new(saw_call);
     // The tools are not thread-safe, so every task runs on this thread.
     LocalSet::new()
         .run_until(async move {
@@ -51,8 +53,9 @@ pub async fn serve<S: ChatService + 'static>(
                         continue;
                     }
                     let (tools, replies) = (tools.clone(), replies.clone());
+                    let saw_call = saw_call.clone();
                     spawn_local(async move {
-                        if let Some(reply) = answer(&tools, &line).await {
+                        if let Some(reply) = answer(&tools, &*saw_call, &line).await {
                             replies.send(reply).ok();
                         }
                     });
@@ -72,7 +75,11 @@ pub async fn serve<S: ChatService + 'static>(
 }
 
 /// The reply to one line, or `None` for a notification, which gets none.
-async fn answer<S: ChatService>(tools: &Tools<S>, line: &str) -> Option<Value> {
+async fn answer<S: ChatService>(
+    tools: &Tools<S>,
+    saw_call: &dyn Fn(&Value),
+    line: &str,
+) -> Option<Value> {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Some(error_reply(Value::Null, (PARSE_ERROR, "Not JSON.".into())));
     };
@@ -85,14 +92,17 @@ async fn answer<S: ChatService>(tools: &Tools<S>, line: &str) -> Option<Value> {
         }
     };
     let id = id?;
-    Some(match handle(tools, method, &request["params"]).await {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(error) => error_reply(id, error),
-    })
+    Some(
+        match handle(tools, saw_call, method, &request["params"]).await {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => error_reply(id, error),
+        },
+    )
 }
 
 async fn handle<S: ChatService>(
     tools: &Tools<S>,
+    saw_call: &dyn Fn(&Value),
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
@@ -100,7 +110,10 @@ async fn handle<S: ChatService>(
         "initialize" => Ok(initialize(params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools.definitions()})),
-        "tools/call" => call_tool(tools, params).await,
+        "tools/call" => {
+            saw_call(params);
+            call_tool(tools, params).await
+        }
         _ => Err((METHOD_NOT_FOUND, format!("Unknown method {method}."))),
     }
 }

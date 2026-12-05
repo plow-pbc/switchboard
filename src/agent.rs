@@ -1,6 +1,8 @@
 //! The agent-tool plug point: how switchboard puts a message in front of a
 //! live agent session, such as Claude Code or Codex.
 
+use serde_json::Value;
+
 /// An agent tool whose live session switchboard wakes.
 #[allow(
     async_fn_in_trait,
@@ -13,4 +15,18 @@ pub trait AgentTool {
     /// after this returns, so a crash before then repeats the message rather
     /// than losing it.
     async fn deliver(&self, wake: &str);
+
+    /// Learn from the params of a `tools/call` the session made, such as
+    /// which session it is. Most agent tools need nothing from them.
+    fn saw_call(&self, _params: &Value) {}
+}
+
+impl<A: AgentTool> AgentTool for &A {
+    async fn deliver(&self, wake: &str) {
+        (**self).deliver(wake).await;
+    }
+
+    fn saw_call(&self, params: &Value) {
+        (**self).saw_call(params);
+    }
 }

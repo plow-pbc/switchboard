@@ -54,8 +54,9 @@ fn main() -> ExitCode {
         Command::Mcp {
             agent: Agent::Claude,
         } => mcp_claude(),
-        // `mcp codex` runs a session the same way, with the Codex agent tool.
-        _ => Err(std::io::Error::other("not implemented yet")),
+        Command::Mcp {
+            agent: Agent::Codex,
+        } => mcp_codex(),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -67,20 +68,30 @@ fn main() -> ExitCode {
 }
 
 /// Serve the Claude Code session that started switchboard, in its folder.
-fn mcp_claude() -> std::io::Result<()> {
+fn mcp_claude() -> io::Result<()> {
     let folder = std::env::current_dir()?;
     let home = std::env::home_dir().expect("a home folder");
     // Claude Code starts switchboard itself. Its CLAUDE_PID would be wrong
     // here: a session started from inside another inherits the outer one's.
     let claude_pid = std::os::unix::process::parent_id();
+    run_session(session::claude(&folder, &home, claude_pid))
+}
+
+/// Serve the Codex thread that started switchboard, in its folder.
+fn mcp_codex() -> io::Result<()> {
+    let folder = std::env::current_dir()?;
+    run_session(session::codex(&folder))
+}
+
+fn run_session(session: impl Future<Output = Result<(), String>>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let ran = runtime.block_on(session::claude(&folder, &home, claude_pid));
+    let ran = runtime.block_on(session);
     // A signal can end the session while a read of stdin is still waiting,
     // and that read can't be cancelled: don't wait for it.
     runtime.shutdown_background();
-    ran.map_err(std::io::Error::other)
+    ran.map_err(io::Error::other)
 }
 
 /// `switchboard update`, on the running binary's real path.

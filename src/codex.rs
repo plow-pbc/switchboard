@@ -57,15 +57,6 @@ impl Codex {
         Codex::new(socket, cwd)
     }
 
-    /// Learn the session's thread from a `tools/call`'s params, which Codex
-    /// tags with `_meta.threadId`. This beats the folder match, which can
-    /// pick another session's thread in the same folder.
-    pub fn saw_call(&self, params: &Value) {
-        if let Some(thread) = params["_meta"]["threadId"].as_str() {
-            self.thread.replace(Some(thread.to_owned()));
-        }
-    }
-
     /// Start one turn with `wake` on the session's thread.
     async fn start_turn(&self, wake: &str) -> Result<(), String> {
         let mut daemon = Daemon::connect(&self.socket).await?;
@@ -120,6 +111,15 @@ impl AgentTool for Codex {
         while let Err(reason) = self.start_turn(wake).await {
             eprintln!("switchboard: can't wake Codex yet: {reason}");
             tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// Learn the session's thread from a `tools/call`'s params, which Codex
+    /// tags with `_meta.threadId`. This beats the folder match, which can
+    /// pick another session's thread in the same folder.
+    fn saw_call(&self, params: &Value) {
+        if let Some(thread) = params["_meta"]["threadId"].as_str() {
+            self.thread.replace(Some(thread.to_owned()));
         }
     }
 }
