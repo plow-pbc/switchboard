@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::message::{Handle, LinqMessage, Message};
+pub use crate::chat::Chat;
 
 const BASE_URL: &str = "https://api.linqapp.com/api/partner";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -214,7 +215,15 @@ impl Client {
             )));
         }
         let bytes = response.bytes().await.map_err(failed)?;
-        std::fs::write(path, bytes).map_err(|error| Error::Failed(error.to_string()))
+        // Write beside the file and rename, so a failed write never leaves a
+        // partial file at `path` that looks downloaded.
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(".part");
+        let saved = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        saved.map_err(|error| Error::Failed(error.to_string()))
     }
 
     /// Upload one file to Linq's storage and return its attachment id.
@@ -304,14 +313,6 @@ impl Client {
         }
         Ok(response)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chat {
-    pub id: String,
-    /// The group's name, or else the other participants' handles.
-    pub title: Option<String>,
-    pub group: bool,
 }
 
 #[derive(Deserialize)]

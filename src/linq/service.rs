@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{Client, Error, Listener, Message, RemoteFile};
+use super::{Chat, Client, Error, Listener, Message, RemoteFile};
 use crate::chat::{self, Attachment, ChatService, Inbound, Listing, Page};
 use crate::error::{Code, ToolError};
 
@@ -71,20 +71,12 @@ impl LinqService {
 }
 
 impl ChatService for LinqService {
-    async fn list_chats(&self, page: Page) -> Result<Listing<chat::Chat>, ToolError> {
-        let (chats, next_cursor) = self
+    async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
+        let (items, next_cursor) = self
             .client
             .list_chats(page.limit, page.cursor.as_deref())
             .await
             .map_err(tool_error)?;
-        let items = chats
-            .into_iter()
-            .map(|chat| chat::Chat {
-                id: chat.id,
-                title: chat.title,
-                group: chat.group,
-            })
-            .collect();
         Ok(Listing { items, next_cursor })
     }
 
@@ -204,7 +196,7 @@ mod tests {
 
     use super::*;
     use crate::linq::client::tests::{client, fake_linq as fake_api};
-    use crate::linq::listener::tests::{fake_linq_running, test_folder};
+    use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder};
 
     /// A service on the fake API whose fake CLI runs `rest` (`$4` is the
     /// address it forwards to).
@@ -235,7 +227,7 @@ mod tests {
                 "sent_at": "2026-12-04T18:02:11Z",
             },
         });
-        let forward = format!("curl -s --data-binary '{event}' \"$4\"\nsleep 5");
+        let forward = format!("{LISTENING}\ncurl -s --data-binary '{event}' \"$4\"\nsleep 5");
         let (service, folder) = service("receive", &api.url, &forward).await;
 
         let Inbound::Message { chat_id, message } = service.receive().await else {
@@ -256,31 +248,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exited_listener_is_restarted_and_reported() {
+    async fn an_exited_listener_is_restarted_once_it_is_listening() {
         let api = fake_api(StatusCode::OK).await;
-        let (service, folder) = service("restart", &api.url, "echo run >> runs\nexit 1").await;
+        // Each run subscribes, says so, then exits.
+        let rest = format!("sleep 0.1\necho subscribed >> runs\n{LISTENING}\nexit 1");
+        let (service, folder) = service("restart", &api.url, &rest).await;
 
         assert_eq!(service.receive().await, Inbound::Reconnected);
 
-        // The restarted CLI writes its run mark shortly after it starts.
-        let mut runs = 0;
-        for _ in 0..100 {
-            runs = std::fs::read_to_string(folder.join("runs"))
-                .unwrap()
-                .lines()
-                .count();
-            if runs >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(runs, 2, "started once, then restarted once");
+        // Reconnected comes only after the restarted CLI is listening.
+        let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 2, "started once, then restarted once");
     }
 
     #[tokio::test]
     async fn history_is_oldest_first_with_saved_attachments() {
         let api = fake_api(StatusCode::OK).await;
-        let (service, folder) = service("history", &api.url, "sleep 5").await;
+        let (service, folder) =
+            service("history", &api.url, &format!("{LISTENING}\nsleep 5")).await;
         let photo = folder.join("downloads/msg-456-0-photo.jpg");
         std::fs::write(&photo, b"saved earlier").unwrap();
 
@@ -298,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_with_an_unknown_outcome_says_to_check_history() {
         let api = fake_api(StatusCode::BAD_GATEWAY).await;
-        let (service, _) = service("send", &api.url, "sleep 5").await;
+        let (service, _) = service("send", &api.url, &format!("{LISTENING}\nsleep 5")).await;
 
         let error = service
             .send("chat-123", Some("hi"), None, &[])
