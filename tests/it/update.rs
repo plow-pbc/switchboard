@@ -149,31 +149,19 @@ async fn a_newer_build_is_renamed_over_the_binary() {
 }
 
 #[tokio::test]
-async fn the_latest_release_already_running_is_up_to_date() {
-    let key = key();
-    let (url, _) = serve(good(&key)).await;
-    let exe = installed();
+async fn the_same_or_a_newer_build_running_is_up_to_date() {
+    for running in ["v0.1.0-2", "v0.1.0-3"] {
+        let key = key();
+        let (url, _) = serve(good(&key)).await;
+        let exe = installed();
 
-    let said = update(&url, &key.pk.to_base64(), Some("v0.1.0-2"), &exe)
-        .await
-        .unwrap();
+        let said = update(&url, &key.pk.to_base64(), Some(running), &exe)
+            .await
+            .unwrap();
 
-    assert_eq!(said, "switchboard v0.1.0-2 is already up to date");
-    assert_untouched(&exe);
-}
-
-#[tokio::test]
-async fn an_older_build_is_never_installed() {
-    let key = key();
-    let (url, _) = serve(good(&key)).await;
-    let exe = installed();
-
-    let said = update(&url, &key.pk.to_base64(), Some("v0.1.0-3"), &exe)
-        .await
-        .unwrap();
-
-    assert_eq!(said, "switchboard v0.1.0-3 is already up to date");
-    assert_untouched(&exe);
+        assert_eq!(said, format!("switchboard {running} is already up to date"));
+        assert_untouched(&exe);
+    }
 }
 
 #[tokio::test]
