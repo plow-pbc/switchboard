@@ -38,7 +38,7 @@ fn calls(folder: &Path) -> String {
 }
 
 #[test]
-fn install_registers_the_server_and_the_plugin() {
+fn install_enables_the_plugin_carrying_the_server() {
     let (claude, folder) = fake_claude("install");
     let plugin = folder.join("claude-plugin");
     install_claude(&claude, Path::new("/bin/switchboard"), &plugin).unwrap();
@@ -47,7 +47,6 @@ fn install_registers_the_server_and_the_plugin() {
         calls(&folder),
         format!(
             "mcp remove --scope local switchboard\n\
-             mcp add --scope local switchboard -- /bin/switchboard mcp claude\n\
              plugin uninstall --scope local switchboard@switchboard\n\
              plugin marketplace add --scope local {}\n\
              plugin install --scope local switchboard@switchboard\n",
@@ -62,6 +61,12 @@ fn install_registers_the_server_and_the_plugin() {
     ] {
         assert!(plugin.join(file).is_file(), "{file} not written");
     }
+    let manifest = fs::read_to_string(plugin.join("switchboard/.claude-plugin/plugin.json"));
+    let manifest: serde_json::Value = serde_json::from_str(&manifest.unwrap()).unwrap();
+    assert_eq!(
+        manifest["mcpServers"]["switchboard"],
+        serde_json::json!({"command": "/bin/switchboard", "args": ["mcp", "claude"]})
+    );
 }
 
 #[test]
@@ -70,7 +75,7 @@ fn a_failed_step_stops_the_install() {
     write_script(&claude, "#!/bin/sh\nexit 1\n");
     let error = install_claude(&claude, Path::new("/bin/switchboard"), &folder.join("p"));
     let error = error.unwrap_err().to_string();
-    assert!(error.contains(r#""mcp" "add""#), "{error}");
+    assert!(error.contains(r#""marketplace" "add""#), "{error}");
 }
 
 #[test]
