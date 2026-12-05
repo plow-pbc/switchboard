@@ -262,12 +262,13 @@ impl<S: ChatService> Tools<S> {
     }
 
     fn check_provider(&self, provider: &str) -> Result<(), ToolError> {
-        match provider == self.provider {
-            true => Ok(()),
-            false => Err(invalid(format!(
+        if provider == self.provider {
+            Ok(())
+        } else {
+            Err(invalid(format!(
                 "Unknown provider {provider}; this session has {}.",
                 self.provider
-            ))),
+            )))
         }
     }
 }
@@ -297,7 +298,7 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
     if !args.is_object() {
         return Err(invalid("The arguments must be a JSON object."));
     }
-    serde_json::from_value(args.clone()).map_err(|error| invalid(format!("{error}.")))
+    T::deserialize(args).map_err(|error| invalid(format!("{error}.")))
 }
 
 fn invalid(message: impl Into<String>) -> ToolError {

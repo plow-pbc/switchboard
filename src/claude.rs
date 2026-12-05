@@ -13,7 +13,6 @@ use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -33,7 +32,7 @@ const POLL: Duration = Duration::from_secs(20);
 
 /// The wake on offer to the plugin, if any. Each change wakes the waiting
 /// `GET /next` requests and `deliver`.
-type Offer = Arc<watch::Sender<Option<Wake>>>;
+type Offer = watch::Sender<Option<Wake>>;
 
 #[derive(Clone, Serialize)]
 struct Wake {
@@ -68,7 +67,7 @@ impl ClaudeCode {
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
 
-        let offer: Offer = Arc::new(watch::channel(None).0);
+        let offer: Offer = watch::channel(None).0;
         let app = Router::new()
             .route("/next", get(next))
             .route("/ack", post(ack))

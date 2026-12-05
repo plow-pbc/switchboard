@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{Chat, Client, Error, Listener, Message, RemoteFile};
+use super::client::{Chat, Client, Error};
+use super::listener::Listener;
+use super::message::{Message, RemoteFile};
 use crate::chat::{self, Attachment, ChatService, Inbound, Listing, Page, instant};
 use crate::error::{Code, ToolError};
 

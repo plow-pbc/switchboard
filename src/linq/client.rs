@@ -429,7 +429,7 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::linq::RemoteFile;
+    use crate::linq::message::RemoteFile;
 
     /// One request the fake Linq server received.
     pub(crate) struct Seen {

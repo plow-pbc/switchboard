@@ -17,7 +17,7 @@ use crate::chat::ChatService;
 use crate::tools::Tools;
 
 /// What the agent is told about switchboard when it connects.
-pub const INSTRUCTIONS: &str = "Copy provider and chat_id from list_chats when acting in a chat. Copy message_id into react, or into send's reply_to to answer a specific message. Read attachments using the paths history gives. Use send to put your response in the person's chat, including a final response after long work. In groups, answer messages meant for you. Use join to subscribe this session to a chat.";
+const INSTRUCTIONS: &str = "Copy provider and chat_id from list_chats when acting in a chat. Copy message_id into react, or into send's reply_to to answer a specific message. Read attachments using the paths history gives. Use send to put your response in the person's chat, including a final response after long work. In groups, answer messages meant for you. Use join to subscribe this session to a chat.";
 
 /// The MCP versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -77,12 +77,12 @@ async fn answer<S: ChatService>(tools: &Tools<S>, line: &str) -> Option<Value> {
         return Some(error_reply(Value::Null, (PARSE_ERROR, "Not JSON.".into())));
     };
     let id = request.get("id").cloned();
-    let method = request.get("method").and_then(Value::as_str);
-    let Some(method) = method.filter(|_| request["jsonrpc"] == "2.0") else {
-        return Some(error_reply(
-            id.unwrap_or(Value::Null),
-            (INVALID_REQUEST, "Not a JSON-RPC 2.0 request.".into()),
-        ));
+    let method = match request["method"].as_str() {
+        Some(method) if request["jsonrpc"] == "2.0" => method,
+        _ => {
+            let error = (INVALID_REQUEST, "Not a JSON-RPC 2.0 request.".into());
+            return Some(error_reply(id.unwrap_or(Value::Null), error));
+        }
     };
     let id = id?;
     Some(match handle(tools, method, &request["params"]).await {
@@ -125,11 +125,12 @@ async fn call_tool<S: ChatService>(tools: &Tools<S>, params: &Value) -> Result<V
     let Some(name) = params["name"].as_str() else {
         return Err((INVALID_PARAMS, "tools/call needs a tool name.".into()));
     };
+    let no_arguments = json!({});
     let arguments = match &params["arguments"] {
-        Value::Null => json!({}),
-        arguments => arguments.clone(),
+        Value::Null => &no_arguments,
+        arguments => arguments,
     };
-    let Some(result) = tools.call(name, &arguments).await else {
+    let Some(result) = tools.call(name, arguments).await else {
         return Err((INVALID_PARAMS, format!("Unknown tool {name}.")));
     };
     let (body, is_error) = match result {
