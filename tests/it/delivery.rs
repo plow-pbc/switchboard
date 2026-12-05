@@ -284,6 +284,19 @@ async fn two_sessions_joined_to_one_chat_are_both_woken() {
 }
 
 #[tokio::test]
+async fn a_session_that_sends_without_joining_is_woken_by_the_reply() {
+    let path = crate::config_file();
+    let sender = session(&path);
+    let mut sessions = [(&sender, delivery(&sender))];
+
+    let text = json!({"provider": "linq", "chat_id": "chat-123", "text": "Stuck: which branch?"});
+    sender.call("send", &text).await.unwrap().unwrap();
+    text_all(&mut sessions, "msg-reply").await;
+
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-reply"]);
+}
+
+#[tokio::test]
 async fn a_restarted_session_receives_nothing_until_it_joins_again() {
     let path = crate::config_file();
     {

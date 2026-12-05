@@ -341,17 +341,18 @@ mod tests {
         let tools = tools(service, &folder);
         let runs = || std::fs::read_to_string(folder.join("runs")).unwrap_or_default();
 
-        let listed = tools.call("list_chats", &json!({})).await.unwrap();
-        assert!(listed.is_ok(), "{listed:?}");
-        let sent = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
-        let sent = tools.call("send", &sent).await.unwrap();
-        assert!(sent.is_ok(), "{sent:?}");
+        let history = json!({"provider": "linq", "chat_id": "chat-123"});
+        for (tool, arguments) in [("list_chats", json!({})), ("history", history)] {
+            let result = tools.call(tool, &arguments).await.unwrap();
+            assert!(result.is_ok(), "{tool}: {result:?}");
+        }
         assert_eq!(runs(), "", "no join, no listener");
 
-        for chat_id in ["chat-123", "chat-456"] {
-            let chat = json!({"provider": "linq", "chat_id": chat_id});
-            assert!(tools.call("join", &chat).await.unwrap().is_ok());
-        }
+        // Sending joins, as does joining another chat.
+        let sent = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+        assert!(tools.call("send", &sent).await.unwrap().is_ok());
+        let chat = json!({"provider": "linq", "chat_id": "chat-456"});
+        assert!(tools.call("join", &chat).await.unwrap().is_ok());
         assert_eq!(runs().lines().count(), 1, "started once");
         // What was sent while it started is caught up at once.
         let received = tokio::time::timeout(CATCH_UP_EVERY / 5, tools.service().receive());

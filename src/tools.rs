@@ -163,7 +163,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send Markdown text or local files to a chat; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a chat, joining it for this session if needed; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -178,7 +178,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message, or remove it when remove is true.",
+                "Add one emoji reaction to a message, or remove it when remove is true. Joins the chat for this session if needed.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
@@ -237,21 +237,25 @@ impl<S: ChatService> Tools<S> {
         Ok(with_cursor(json!({"chats": chats}), listing.next_cursor))
     }
 
-    /// Join a chat, starting the service's listener first if this is the
-    /// session's first join. The join counts from before the listener
-    /// started, so a catch-up finds what was sent while it started.
     async fn join(&self, args: &Value) -> Result<Value, ToolError> {
         let args: ChatArgs = parse(args)?;
         self.check_configured(&args.provider)?;
-        if !self.joined.borrow().contains_key(&args.chat_id) {
+        self.join_chat(&args.chat_id).await?;
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true}))
+    }
+
+    /// Join a chat if this session hasn't, starting the service's listener
+    /// first if this is the session's first join. The join counts from
+    /// before the listener started, so a catch-up finds what was sent while
+    /// it started. `send` and `react` join too, so the session sees replies.
+    async fn join_chat(&self, chat_id: &str) -> Result<(), ToolError> {
+        if !self.joined.borrow().contains_key(chat_id) {
             let at = config::now();
             self.service.listen().await?;
-            self.joined
-                .borrow_mut()
-                .entry(args.chat_id.clone())
-                .or_insert(at);
+            let mut joined = self.joined.borrow_mut();
+            joined.entry(chat_id.to_owned()).or_insert(at);
         }
-        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true}))
+        Ok(())
     }
 
     fn leave(&self, args: &Value) -> Result<Value, ToolError> {
@@ -278,6 +282,7 @@ impl<S: ChatService> Tools<S> {
         if let Some(effect) = effect.filter(|effect| !EFFECTS.contains(effect)) {
             return Err(invalid(format!("{effect} is not an effect.")));
         }
+        self.join_chat(&args.chat_id).await?;
         let (reply_to, files) = (args.reply_to.as_deref(), &args.files);
         let sent = self
             .service
@@ -297,6 +302,7 @@ impl<S: ChatService> Tools<S> {
         if args.emoji.is_empty() {
             return Err(invalid("emoji is empty."));
         }
+        self.join_chat(&args.chat_id).await?;
         let reacted = self
             .service
             .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);

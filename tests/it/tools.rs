@@ -335,14 +335,16 @@ async fn react_adds_and_removes() {
 }
 
 #[tokio::test]
-async fn send_and_react_need_no_join() {
-    let tools = linq_tools(one_chat());
+async fn send_and_react_join_the_chat_for_this_session() {
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let react =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
-    ok(&tools, "send", send).await;
-    ok(&tools, "react", react).await;
-    assert!(tools.joined().borrow().is_empty());
+    for (tool, arguments) in [("send", send), ("react", react)] {
+        let tools = linq_tools(one_chat());
+        ok(&tools, tool, arguments).await;
+        let joined = tools.joined().borrow();
+        assert_eq!(joined.keys().collect::<Vec<_>>(), ["chat-123"], "{tool}");
+    }
 }
 
 #[tokio::test]
