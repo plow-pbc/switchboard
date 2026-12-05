@@ -64,33 +64,24 @@ async fn a_wake_is_delivered_once_the_plugin_acknowledges_it() {
 
 #[tokio::test]
 async fn an_unacknowledged_wake_is_offered_again() {
-    let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
-    let plugin = Plugin::new(&socket);
+    // The plugin reloads before acknowledging, or acknowledges a wake that
+    // is no longer on offer: either way it gets the same wake again.
+    for stray_ack in [None, Some("an-earlier-wake")] {
+        let socket = new_socket();
+        let claude = ClaudeCode::listen(socket.clone()).unwrap();
+        let plugin = Plugin::new(&socket);
 
-    let session = async {
-        let first = plugin.next().await;
-        // The plugin reloads before acknowledging, and asks again.
-        let again = plugin.next().await;
-        assert_eq!(again, first);
-        plugin.ack(again["id"].as_str().unwrap()).await;
-    };
-    tokio::join!(claude.deliver("wake"), session);
-}
-
-#[tokio::test]
-async fn an_ack_for_another_id_changes_nothing() {
-    let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
-    let plugin = Plugin::new(&socket);
-
-    let session = async {
-        let wake = plugin.next().await;
-        plugin.ack("an-earlier-wake").await;
-        assert_eq!(plugin.next().await, wake);
-        plugin.ack(wake["id"].as_str().unwrap()).await;
-    };
-    tokio::join!(claude.deliver("wake"), session);
+        let session = async {
+            let first = plugin.next().await;
+            if let Some(id) = stray_ack {
+                plugin.ack(id).await;
+            }
+            let again = plugin.next().await;
+            assert_eq!(again, first);
+            plugin.ack(again["id"].as_str().unwrap()).await;
+        };
+        tokio::join!(claude.deliver("wake"), session);
+    }
 }
 
 #[tokio::test]
