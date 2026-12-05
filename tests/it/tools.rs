@@ -73,6 +73,8 @@ async fn definitions_are_exactly_the_six_tools() {
         schema("send")["properties"]["files"]["items"],
         json!({"type": "string"})
     );
+    let effects = &schema("send")["properties"]["effect"]["enum"];
+    assert_eq!(effects.as_array().unwrap().len(), 15);
 
     let hints =
         |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["annotations"].clone();
@@ -307,6 +309,10 @@ async fn bad_arguments_are_invalid_argument() {
             json!({"provider": "linq", "chat_id": "chat-123", "files": ["slides.pdf"]}),
         ),
         ("send", json!(["linq", "chat-123", "hi"])),
+        (
+            "send",
+            json!({"provider": "linq", "chat_id": "chat-123", "text": "hi", "effect": "glitter"}),
+        ),
         (
             "history",
             json!({"provider": "linq", "chat_id": "chat-123", "limit": 101}),

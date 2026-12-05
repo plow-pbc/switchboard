@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::markdown;
 use super::message::{Handle, LinqMessage, RemoteFile};
 use crate::chat::{Chat, Listing, Message, Page};
 use crate::error::{Code, ToolError};
@@ -67,20 +68,27 @@ impl Client {
         }
     }
 
-    /// Send text and/or files as one message, optionally as a reply, and
-    /// return the new message's id. Each file is uploaded first; the message
-    /// itself is one POST with an idempotency key.
+    /// Send Markdown text and/or files as one message, optionally as a reply
+    /// and with an iMessage effect, and return the new message's id. Each
+    /// file is uploaded first; the message itself is one POST with an
+    /// idempotency key.
     pub async fn send(
         &self,
         chat_id: &str,
         text: Option<&str>,
         reply_to: Option<&str>,
         files: &[PathBuf],
+        effect: Option<&str>,
     ) -> Result<String, ToolError> {
         let url = self.url(&["v3", "chats", chat_id, "messages"])?;
         let mut parts = Vec::new();
         if let Some(text) = text.filter(|text| !text.is_empty()) {
-            parts.push(json!({"type": "text", "value": text}));
+            let (text, decorations) = markdown::format(text);
+            let mut part = json!({"type": "text", "value": text});
+            if !decorations.is_empty() {
+                part["text_decorations"] = json!(decorations);
+            }
+            parts.push(part);
         }
         for path in files {
             let attachment_id = self.upload(path).await.map_err(|error| {
@@ -97,6 +105,11 @@ impl Client {
         let mut message = json!({"parts": parts, "idempotency_key": idempotency_key});
         if let Some(reply_to) = reply_to {
             message["reply_to"] = json!({"message_id": reply_to});
+        }
+        if let Some(name) = effect {
+            let bubble = ["slam", "loud", "gentle", "invisible"].contains(&name);
+            let kind = if bubble { "bubble" } else { "screen" };
+            message["effect"] = json!({"type": kind, "name": name});
         }
         let request = self.http.post(url).json(&json!({"message": message}));
 
@@ -583,7 +596,13 @@ pub(crate) mod tests {
         let files = [temp_file("a.png", b"first"), temp_file("b.png", b"second")];
 
         let id = client(&linq.url)
-            .send("chat-123", Some("Here you go"), Some("msg-100"), &files)
+            .send(
+                "chat-123",
+                Some("Here you go"),
+                Some("msg-100"),
+                &files,
+                None,
+            )
             .await;
 
         assert_eq!(id, Ok("msg-456".to_string()));
@@ -628,11 +647,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn markdown_and_an_effect_become_linq_formatting() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let client = client(&linq.url);
+        for effect in ["slam", "confetti"] {
+            let sent = client.send("chat-123", Some("**Done**"), None, &[], Some(effect));
+            assert_eq!(sent.await, Ok("msg-456".to_string()));
+        }
+        let seen = linq.seen.lock().unwrap();
+        let sends: Vec<Value> = seen.iter().map(|s| s.json()["message"].clone()).collect();
+        let text = json!([{"type": "text", "value": "Done", "text_decorations": [{"range": [0, 4], "style": "bold"}]}]);
+        assert_eq!(sends[0]["parts"], text);
+        assert_eq!(
+            sends[0]["effect"],
+            json!({"type": "bubble", "name": "slam"})
+        );
+        assert_eq!(
+            sends[1]["effect"],
+            json!({"type": "screen", "name": "confetti"})
+        );
+    }
+
+    #[tokio::test]
     async fn a_file_alone_is_one_message_without_a_text_part() {
         let linq = fake_linq(StatusCode::OK).await;
         let files = [temp_file("alone.png", b"bytes")];
 
-        let id = client(&linq.url).send("chat-123", None, None, &files).await;
+        let id = client(&linq.url)
+            .send("chat-123", None, None, &files, None)
+            .await;
 
         assert_eq!(id, Ok("msg-456".to_string()));
         let seen = linq.seen.lock().unwrap();
@@ -658,7 +701,7 @@ pub(crate) mod tests {
         });
         let client = Client::new(&url, "test-key".into(), Duration::from_millis(200));
 
-        let result = client.send("chat-123", Some("hi"), None, &[]).await;
+        let result = client.send("chat-123", Some("hi"), None, &[], None).await;
 
         assert!(
             matches!(&result, Err(error) if error.code == Code::OutcomeUnknown),
@@ -673,7 +716,9 @@ pub(crate) mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
 
-        let result = client(&url).send("chat-123", Some("hi"), None, &[]).await;
+        let result = client(&url)
+            .send("chat-123", Some("hi"), None, &[], None)
+            .await;
 
         assert!(
             matches!(&result, Err(error) if error.code == Code::OperationFailed),
@@ -691,7 +736,7 @@ pub(crate) mod tests {
             let linq = fake_linq(status).await;
 
             let error = client(&linq.url)
-                .send("chat-123", Some("hi"), None, &[])
+                .send("chat-123", Some("hi"), None, &[], None)
                 .await
                 .unwrap_err();
 
@@ -712,7 +757,7 @@ pub(crate) mod tests {
         let files = [temp_file("unreachable.png", b"bytes")];
 
         let error = client(&linq.url)
-            .send("chat-123", None, None, &files)
+            .send("chat-123", None, None, &files, None)
             .await
             .unwrap_err();
 
@@ -893,7 +938,7 @@ pub(crate) mod tests {
         let started = std::time::Instant::now();
 
         tokio::select! {
-            _ = client.send("chat-123", None, None, &files) => panic!("sent before the file was written"),
+            _ = client.send("chat-123", None, None, &files, None) => panic!("sent before the file was written"),
             () = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
 

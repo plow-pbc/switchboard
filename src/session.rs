@@ -107,6 +107,7 @@ impl ChatService for NoService {
         _: Option<&str>,
         _: Option<&str>,
         _: &[PathBuf],
+        _: Option<&str>,
     ) -> Result<String, ToolError> {
         Err(no_service())
     }

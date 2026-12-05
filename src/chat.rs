@@ -80,14 +80,16 @@ pub trait ChatService {
     /// The chats this account can see, in the service's own order.
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError>;
 
-    /// Send text and/or files as one message, optionally as a reply, and
-    /// return the id of the chat message (never a file id).
+    /// Send text and/or files as one message, optionally as a reply and
+    /// with an iMessage effect, and return the id of the chat message (never
+    /// a file id). `text` is Markdown.
     async fn send(
         &self,
         chat_id: &str,
         text: Option<&str>,
         reply_to: Option<&str>,
         files: &[PathBuf],
+        effect: Option<&str>,
     ) -> Result<String, ToolError>;
 
     /// Add an emoji reaction to a message, or remove our matching one.

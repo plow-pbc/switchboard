@@ -129,8 +129,11 @@ impl ChatService for LinqService {
         text: Option<&str>,
         reply_to: Option<&str>,
         files: &[PathBuf],
+        effect: Option<&str>,
     ) -> Result<String, ToolError> {
-        self.client.send(chat_id, text, reply_to, files).await
+        self.client
+            .send(chat_id, text, reply_to, files, effect)
+            .await
     }
 
     /// Linq reacts by message id alone, so `chat_id` is not used.

@@ -3,6 +3,7 @@
 
 mod client;
 mod listener;
+mod markdown;
 mod message;
 mod service;
 
