@@ -17,7 +17,7 @@ use switchboard::session::run;
 use switchboard::tools::Tools;
 
 use crate::claude::{Plugin, new_socket};
-use crate::fake::FakeService;
+use crate::fake::{FakeService, message};
 use crate::mcp::{Agent, connect};
 
 /// Call a tool over MCP and return its JSON result.
@@ -30,14 +30,12 @@ async fn call(agent: &mut Agent, name: &str, arguments: Value) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+/// A message sent now, after the test joined its chat.
 fn from_them(id: &str) -> Message {
+    let sent = config::now();
     Message {
-        id: id.to_owned(),
-        from: "+1 555 0100".to_owned(),
-        sent: config::now(),
-        text: "hi".to_owned(),
-        reply_to: None,
-        files: Vec::new(),
+        sent,
+        ..message(id, "hi")
     }
 }
 
@@ -124,7 +122,7 @@ fn request(child: &mut Child, stdout: &mut BufReader<ChildStdout>, request: Valu
 }
 
 /// Wait up to five seconds for `done`.
-fn eventually(done: impl Fn() -> bool) -> bool {
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while !done() && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(20));
@@ -190,9 +188,16 @@ fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
     assert_eq!(request(&mut child, &mut stdout, ping)["result"], json!({}));
 
+    // Claude Code may still hold switchboard's stdin open when it signals it.
+    let stdin = child.stdin.take();
     let pid = child.id().to_string();
     Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(
+        eventually(|| child.try_wait().unwrap().is_some()),
+        "it exits"
+    );
     assert!(child.wait().unwrap().success());
+    drop(stdin);
     assert!(eventually(|| home.join("interrupted").exists()));
     assert!(!socket.exists());
 }

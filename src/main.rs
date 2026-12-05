@@ -75,6 +75,9 @@ fn mcp_claude() -> std::io::Result<()> {
         .enable_all()
         .build()?;
     let ran = runtime.block_on(session::claude(&folder, &home, claude_pid));
+    // A signal can end the session while a read of stdin is still waiting,
+    // and that read can't be cancelled: don't wait for it.
+    runtime.shutdown_background();
     ran.map_err(std::io::Error::other)
 }
 
