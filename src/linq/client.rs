@@ -217,9 +217,10 @@ impl Client {
         }
         let bytes = response.bytes().await.map_err(failed)?;
         // Write beside the file and rename, so a failed write never leaves a
-        // partial file at `path` that looks downloaded.
+        // partial file at `path` that looks downloaded. The temporary name is
+        // unique, so two downloads to the same path never share one.
         let mut partial = path.as_os_str().to_owned();
-        partial.push(".part");
+        partial.push(format!(".{}.part", Uuid::new_v4()));
         let save = async {
             tokio::fs::write(&partial, bytes).await?;
             tokio::fs::rename(&partial, path).await
@@ -848,18 +849,15 @@ pub(crate) mod tests {
     async fn a_failed_read_is_a_failure_not_an_unknown_outcome() {
         let linq = fake_linq(StatusCode::OK).await;
 
-        let result = client(&linq.url).list_messages("chat-down", 20, None).await;
+        // A 502, then a 200 whose answer isn't a page.
+        for chat in ["chat-down", "chat-odd"] {
+            let result = client(&linq.url).list_messages(chat, 20, None).await;
 
-        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
-    }
-
-    #[tokio::test]
-    async fn a_page_that_is_not_an_object_is_a_failure() {
-        let linq = fake_linq(StatusCode::OK).await;
-
-        let result = client(&linq.url).list_messages("chat-odd", 20, None).await;
-
-        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(Error::Failed(_))),
+                "{chat}: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
