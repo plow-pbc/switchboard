@@ -1,7 +1,7 @@
 //! Markdown in a sent message, as iMessage formatting: the text without the
-//! markers of bold, italic, strikethrough and headings, and Linq
-//! `text_decorations` that style what they marked. Everything else (lists,
-//! links, code, quotes, tables) is sent as written.
+//! markers of bold, italic, strikethrough, headings and animations such as
+//! `:shake[text]`, and Linq `text_decorations` for what they marked.
+//! Everything else (lists, links, code, quotes, tables) is sent as written.
 
 use std::ops::Range;
 
@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 
 /// The most decorations Linq takes on one message.
 const MAX_DECORATIONS: usize = 100;
+
+/// iMessage's text animations, written `:name[text]`.
+const ANIMATIONS: [&str; 8] = [
+    "big", "small", "shake", "nod", "explode", "ripple", "bloom", "jitter",
+];
 
 /// A styled element whose end hasn't been read yet.
 struct Open {
@@ -24,9 +29,12 @@ struct Open {
 /// `markdown` as plain text and its decorations, whose ranges count UTF-16
 /// code units, as Linq's do.
 pub fn format(markdown: &str) -> (String, Vec<Value>) {
-    // Byte ranges of `markdown`: the markers to drop and the styled spans.
+    // Byte ranges of `markdown`: the markers to drop, the styled and
+    // animated spans, and code, where nothing is animated.
     let mut dropped: Vec<Range<usize>> = Vec::new();
     let mut styled: Vec<(Range<usize>, &str)> = Vec::new();
+    let mut animated: Vec<(Range<usize>, &str)> = Vec::new();
+    let mut code: Vec<Range<usize>> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
 
     let parser = Parser::new_ext(markdown, Options::ENABLE_STRIKETHROUGH);
@@ -38,6 +46,7 @@ pub fn format(markdown: &str) -> (String, Vec<Value>) {
             }
         }
         match event {
+            Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => code.push(range),
             Event::Start(tag) => {
                 let style = match tag {
                     Tag::Strong | Tag::Heading { .. } => "bold",
@@ -81,6 +90,32 @@ pub fn format(markdown: &str) -> (String, Vec<Value>) {
         }
     }
 
+    // `:name[text]` on one line, outside code. pulldown-cmark splits it
+    // across text events at the brackets, so it is found in the source.
+    for (at, _) in markdown.match_indices(':') {
+        let after = &markdown[at + 1..];
+        let Some(name) = ANIMATIONS
+            .into_iter()
+            .find(|name| after.starts_with(&format!("{name}[")))
+        else {
+            continue;
+        };
+        let start = at + name.len() + 2;
+        let Some(end) = markdown[start..].find([']', '\n']).map(|end| start + end) else {
+            continue;
+        };
+        if &markdown[end..=end] == "]" && !code.iter().any(|code| code.contains(&at)) {
+            dropped.extend([at..start, end..end + 1]);
+            animated.push((start..end, name));
+        }
+    }
+    // A style overlapping an animation is dropped: animated text is only animated.
+    styled.retain(|(range, _)| {
+        !animated
+            .iter()
+            .any(|(a, _)| range.start < a.end && a.start < range.end)
+    });
+
     // `units[i]`: where byte `i` of `markdown` lands in `text`, in UTF-16.
     let mut text = String::new();
     let mut units = vec![0; markdown.len() + 1];
@@ -94,11 +129,14 @@ pub fn format(markdown: &str) -> (String, Vec<Value>) {
     }
     units[markdown.len()] = count;
 
-    let decorations = styled
+    let range = |range: Range<usize>| [units[range.start], units[range.end]];
+    let styled = styled
         .into_iter()
-        .map(|(range, style)| json!({"range": [units[range.start], units[range.end]], "style": style}))
-        .take(MAX_DECORATIONS)
-        .collect();
+        .map(|(r, style)| json!({"range": range(r), "style": style}));
+    let animated = animated
+        .into_iter()
+        .map(|(r, name)| json!({"range": range(r), "animation": name}));
+    let decorations = styled.chain(animated).take(MAX_DECORATIONS).collect();
     (text, decorations)
 }
 
@@ -142,6 +180,16 @@ mod tests {
             ),
             (r"2 \* 3 = 6", "2 * 3 = 6", json!([])),
             (
+                ":shake[whoa!] and :nod[**ok**]",
+                "whoa! and ok",
+                json!([[0, 5, "shake"], [10, 12, "nod"]]),
+            ),
+            (
+                "`:shake[raw]` :wave[x]",
+                "`:shake[raw]` :wave[x]",
+                json!([]),
+            ),
+            (
                 "Title\n===\n__b__ _i_",
                 "Title\n===\nb i",
                 json!([[0, 5, "bold"], [10, 11, "bold"], [12, 13, "italic"]]),
@@ -151,7 +199,13 @@ mod tests {
             let (formatted, got) = format(markdown);
             let got: Vec<Value> = got
                 .iter()
-                .map(|d| json!([d["range"][0], d["range"][1], d["style"]]))
+                .map(|d| {
+                    json!([
+                        d["range"][0],
+                        d["range"][1],
+                        d.get("style").unwrap_or(&d["animation"])
+                    ])
+                })
                 .collect();
             assert_eq!(
                 (formatted.as_str(), json!(got)),

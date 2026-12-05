@@ -159,7 +159,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send text or local files to a chat; returns message_id. Write text in Markdown: bold, italic, strikethrough and headings show as formatting where the chat supports it. Add effect for an iMessage screen or bubble effect.",
+                "Send text or local files to a chat; returns message_id. Write text in Markdown: bold, italic, strikethrough, headings and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) show as formatting where the chat supports it. Add effect for an iMessage screen or bubble effect.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
