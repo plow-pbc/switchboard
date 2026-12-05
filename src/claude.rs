@@ -9,9 +9,9 @@
 //! A wake stays on offer until it is acknowledged, so a plugin that reloads
 //! before acknowledging gets the same wake again rather than losing it.
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,14 +58,13 @@ pub fn socket_path(home: &Path, claude_pid: u32) -> PathBuf {
 }
 
 impl ClaudeCode {
-    /// Serve on `socket`, in a folder only this user can open. A file left
-    /// there by an earlier switchboard is replaced.
+    /// Serve on `socket`, in a folder only this user can open (an existing
+    /// folder is made so). A file left there by an earlier switchboard is
+    /// replaced.
     pub fn listen(socket: PathBuf) -> io::Result<ClaudeCode> {
         let folder = socket.parent().expect("a socket path has a folder");
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
+        fs::create_dir_all(folder)?;
+        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
 

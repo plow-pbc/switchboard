@@ -109,8 +109,12 @@ async fn the_socket_is_private_and_removed_on_drop() {
     use std::os::unix::fs::PermissionsExt;
 
     let socket = new_socket();
+    // A folder anyone can open, left by something else, is tightened.
+    let folder = socket.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     let claude = ClaudeCode::listen(socket.clone()).unwrap();
-    let folder = std::fs::metadata(socket.parent().unwrap()).unwrap();
+    let folder = std::fs::metadata(folder).unwrap();
     assert_eq!(folder.permissions().mode() & 0o777, 0o700);
     drop(claude);
     assert!(!socket.exists());
