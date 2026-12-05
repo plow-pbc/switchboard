@@ -9,6 +9,7 @@ use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
 use crate::fake::FakeService;
+use crate::linq_tools;
 
 /// The agent tool's ends of the server's stdin and stdout.
 struct Agent {
@@ -55,7 +56,7 @@ impl Agent {
 /// Run `test` as an agent talking to a server over `service`.
 async fn with_server(service: FakeService, test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>)) {
     let (agent, input, output) = connect();
-    let tools = Rc::new(Tools::new("linq", service));
+    let tools = Rc::new(linq_tools(service));
     tokio::select! {
         served = serve(input, output, tools.clone()) => panic!("server stopped: {served:?}"),
         () = test(agent, tools) => {}
@@ -182,7 +183,7 @@ async fn a_held_call_does_not_block_later_requests() {
 #[tokio::test]
 async fn a_call_still_running_at_end_of_input_is_answered() {
     let (mut agent, input, output) = connect();
-    let tools = Rc::new(Tools::new("linq", one_chat()));
+    let tools = Rc::new(linq_tools(one_chat()));
     let release = tools.service().hold_next_call();
     agent.write(&history_call("last")).await;
     agent.to_server.shutdown().await.unwrap();
@@ -209,6 +210,6 @@ async fn a_closed_output_stops_the_server() {
     to_server.write_all(line.as_bytes()).await.unwrap();
 
     // `to_server` stays open: the server stops because it can't reply.
-    let tools = Rc::new(Tools::new("linq", one_chat()));
+    let tools = Rc::new(linq_tools(one_chat()));
     assert!(serve(input, output, tools).await.is_err());
 }
