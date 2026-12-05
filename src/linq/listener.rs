@@ -100,15 +100,15 @@ impl Listener {
     }
 }
 
-/// Whether a line the CLI prints once listening is passed on to stderr: its
-/// reconnects and warnings are, so a listener that stopped receiving shows.
-/// Events and anything else it may print are not.
+/// Whether a line the CLI prints once listening is passed on to stderr: only
+/// its reconnect messages are, so a listener that stopped receiving shows.
+/// Everything else it prints, such as the signing secret and events, is not.
 fn shown(line: &str) -> bool {
     [
-        "Disconnected.",
+        "Disconnected. Reconnecting",
         "Reconnected to relay",
         "Reconnect failed:",
-        "Warning:",
+        "Warning: Failed to update webhook target",
     ]
     .iter()
     .any(|start| line.starts_with(start))
@@ -249,7 +249,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_reconnects_and_warnings_are_shown() {
+    fn only_reconnect_messages_are_shown() {
         let shown_lines = [
             "Disconnected. Reconnecting in 2s...",
             "Reconnected to relay",
@@ -257,13 +257,22 @@ pub(crate) mod tests {
             "Warning: Failed to update webhook target: 404 not found",
         ];
         let hidden_lines = [
-            "Signing secret: whsec_ZmFrZQ== (this session only)",
             "Webhook created: sub-123",
+            "Warning: ignored relay event without a valid webhook signature",
             "18:02:11  message.received  → http://127.0.0.1:5000  [200 OK]  (3ms)",
             "{\"event_type\": \"message.received\", \"data\": {\"text\": \"Warning: hi\"}}",
         ];
         assert!(shown_lines.iter().all(|line| shown(line)));
         assert!(!hidden_lines.iter().any(|line| shown(line)));
+    }
+
+    #[test]
+    fn the_signing_secret_is_never_shown() {
+        // As `linq webhooks listen` prints it, plain and coloured.
+        let secret = "Signing secret: whsec_ZmFrZQ== (this session only)";
+        let coloured = "Signing secret: \u{1b}[2mwhsec_ZmFrZQ==\u{1b}[22m";
+        assert!(!shown(secret));
+        assert!(!shown(coloured));
     }
 
     #[tokio::test]
