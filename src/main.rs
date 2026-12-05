@@ -38,10 +38,7 @@ fn main() -> ExitCode {
         }),
         Command::Uninstall {
             agent: Agent::Claude,
-        } => {
-            install::uninstall_claude(claude);
-            Ok(())
-        }
+        } => install::uninstall_claude(claude),
         Command::Install {
             agent: Agent::Codex,
         } => std::env::current_exe()
