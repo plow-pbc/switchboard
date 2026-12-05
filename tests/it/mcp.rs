@@ -85,7 +85,7 @@ async fn initialize_gives_the_server_instructions() {
         assert_eq!(result["capabilities"], json!({"tools": {}}));
         assert_eq!(
             result["instructions"],
-            "Joined chats send messages in tags. Copy provider and chat_id from the tag when acting in that chat. Copy message_id into react, or into send's reply_to to answer a specific message. Read attachments using the paths in the file elements. Use send to put your response in the person's chat, including a final response after long work. In groups, answer messages meant for you. switchboard shows typing automatically. To get messages from another chat, find it with list_chats and call join."
+            "Copy provider and chat_id from list_chats when acting in a chat. Copy message_id into react, or into send's reply_to to answer a specific message. Read attachments using the paths history gives. Use send to put your response in the person's chat, including a final response after long work. In groups, answer messages meant for you. To get messages from another chat, find it with list_chats and call join."
         );
     })
     .await;
