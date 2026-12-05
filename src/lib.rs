@@ -2,5 +2,6 @@
 //! routes their replies back to the chat.
 
 pub mod chat;
+pub mod config;
 pub mod error;
 pub mod linq;
