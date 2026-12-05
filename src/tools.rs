@@ -199,7 +199,7 @@ impl<S: ChatService> Tools<S> {
         self.check_provider(&args.provider)?;
         let mut config = self.config.borrow_mut();
         if joined {
-            config.join(&args.provider, &args.chat_id)?;
+            config.join(&args.provider, &args.chat_id, &crate::config::now())?;
         } else {
             config.leave(&args.provider, &args.chat_id)?;
         }
