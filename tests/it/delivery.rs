@@ -297,6 +297,41 @@ async fn a_session_that_sends_without_joining_is_woken_by_the_reply() {
 }
 
 #[tokio::test]
+async fn a_text_sent_just_before_the_join_does_not_wake() {
+    let path = crate::config_file();
+    let tools = session(&path);
+    let mut sessions = [(&tools, delivery(&tools))];
+    // Sent a moment before the join, most likely in the same second.
+    let before = from_them("msg-before", &config::now());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    join_chat(&tools).await;
+
+    let (_, delivery) = &mut sessions[0];
+    arrive(delivery, tools.service(), "chat-123", before).await;
+    delivery.catch_up().await;
+    text_all(&mut sessions, "msg-after").await;
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-after"]);
+}
+
+#[tokio::test]
+async fn an_old_message_seen_again_does_not_wake_again() {
+    let path = crate::config_file();
+    let tools = session(&path);
+    join_chat(&tools).await;
+    let mut sessions = [(&tools, delivery(&tools))];
+    // More messages than a fixed-size memory of delivered ids would keep.
+    let ids: Vec<String> = (0..250).map(|n| format!("msg-{n}")).collect();
+    for id in &ids {
+        text_all(&mut sessions, id).await;
+    }
+    let first = from_them("msg-0", &config::now());
+
+    let (_, delivery) = &mut sessions[0];
+    delivery.arrived("chat-123", &first).await;
+    assert_eq!(delivery.agent().delivered(), ids);
+}
+
+#[tokio::test]
 async fn a_restarted_session_receives_nothing_until_it_joins_again() {
     let path = crate::config_file();
     {
@@ -320,8 +355,8 @@ async fn a_restarted_session_receives_nothing_until_it_joins_again() {
     text_all(&mut sessions, "msg-3").await;
     assert!(sessions[0].1.agent().delivered().is_empty());
 
-    // A later second, so the join comes after msg-3.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // So the join comes after msg-3.
+    tokio::time::sleep(Duration::from_millis(10)).await;
     join_chat(&restarted).await;
     sessions[0].1.catch_up().await;
     text_all(&mut sessions, "msg-4").await;

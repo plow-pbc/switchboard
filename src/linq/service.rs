@@ -1,7 +1,7 @@
 //! The `linq` chat service: the REST client for actions and reads, and, from
 //! the session's first join, the CLI's webhook listener for new messages.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell as Lazy};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -34,7 +34,9 @@ const CATCH_UP_EVERY: Duration = if cfg!(test) {
 };
 
 pub struct LinqService {
-    client: Client,
+    /// Made at first use, so a session starts even when the Linq CLI isn't
+    /// logged in, and each Linq action then says so.
+    client: Lazy<Client>,
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
     /// None when only the REST API is used: then nothing is received.
     program: Option<String>,
@@ -49,22 +51,20 @@ pub struct LinqService {
 }
 
 impl LinqService {
-    /// Connect with the Linq CLI's API key; `listen` starts its webhook
+    /// Linq through the Linq CLI's API key; `listen` starts its webhook
     /// listener.
     pub fn receiving(downloads: PathBuf) -> Result<LinqService, String> {
-        let client = Client::from_cli_config().map_err(|error| error.message)?;
-        LinqService::with(client, Some("linq"), downloads)
+        LinqService::with(Lazy::new(), Some("linq"), downloads)
     }
 
-    /// Connect with the Linq CLI's API key, never listening: actions and
+    /// Linq through the Linq CLI's API key, never listening: actions and
     /// reads work, and `receive` never returns.
     pub fn connect(downloads: PathBuf) -> Result<LinqService, String> {
-        let client = Client::from_cli_config().map_err(|error| error.message)?;
-        LinqService::with(client, None, downloads)
+        LinqService::with(Lazy::new(), None, downloads)
     }
 
     fn with(
-        client: Client,
+        client: Lazy<Client>,
         program: Option<&str>,
         downloads: PathBuf,
     ) -> Result<LinqService, String> {
@@ -77,6 +77,16 @@ impl LinqService {
             downloads,
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
         })
+    }
+
+    /// The REST client, made with the Linq CLI's API key the first time
+    /// it's needed. Fails with `operation_failed` until the CLI is logged in.
+    fn client(&self) -> Result<&Client, ToolError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = Client::from_cli_config()?;
+        Ok(self.client.get_or_init(|| client))
     }
 
     /// Where an attachment of a message is saved: one folder per chat, since
@@ -124,7 +134,7 @@ impl LinqService {
         chat_id: &str,
         page: Page,
     ) -> Result<Listing<(Message, Vec<RemoteFile>)>, ToolError> {
-        let mut listing = self.client.list_messages(chat_id, page).await?;
+        let mut listing = self.client()?.list_messages(chat_id, page).await?;
         listing
             .items
             .sort_by_key(|(message, _)| (instant(&message.sent), message.id.clone()));
@@ -141,11 +151,11 @@ impl LinqService {
         let path = self.download_path(chat_id, message_id, index, file);
         let folder = path.parent().expect("a download path has a folder");
         let downloaded = match std::fs::create_dir_all(folder) {
-            Ok(()) => self
-                .client
-                .download(&file.url, &path)
-                .await
-                .map_err(|error| error.message),
+            Ok(()) => match self.client() {
+                Ok(client) => client.download(&file.url, &path).await,
+                Err(error) => Err(error),
+            }
+            .map_err(|error| error.message),
             Err(error) => Err(error.to_string()),
         };
         match downloaded {
@@ -160,7 +170,7 @@ impl LinqService {
 
 impl ChatService for LinqService {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
-        self.client.list_chats(page).await
+        self.client()?.list_chats(page).await
     }
 
     async fn send(
@@ -171,7 +181,7 @@ impl ChatService for LinqService {
         files: &[PathBuf],
         effect: Option<&str>,
     ) -> Result<String, ToolError> {
-        self.client
+        self.client()?
             .send(chat_id, text, reply_to, files, effect)
             .await
     }
@@ -184,7 +194,7 @@ impl ChatService for LinqService {
         emoji: &str,
         remove: bool,
     ) -> Result<(), ToolError> {
-        self.client.react(message_id, emoji, remove).await
+        self.client()?.react(message_id, emoji, remove).await
     }
 
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
@@ -219,7 +229,7 @@ impl ChatService for LinqService {
     }
 
     async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
-        self.client.start_typing(chat_id).await
+        self.client()?.start_typing(chat_id).await
     }
 
     /// Returns once the CLI says its subscription is live. Two calls at once
@@ -231,6 +241,8 @@ impl ChatService for LinqService {
         if self.listener.initialized() {
             return Ok(());
         }
+        // Signed out, the listener would start but nothing could be read.
+        self.client()?;
         let start = async || match Listener::start(program).await {
             Ok(listener) => Ok(Mutex::new(listener)),
             Err(error) => {
@@ -314,7 +326,8 @@ mod tests {
         let program = fake_linq_running(&folder, rest);
         let downloads = folder.join("downloads");
         let program = Some(program.to_str().unwrap());
-        let service = LinqService::with(client(api_url), program, downloads).unwrap();
+        let client = Lazy::from(client(api_url));
+        let service = LinqService::with(client, program, downloads).unwrap();
         (service, folder)
     }
 

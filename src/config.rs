@@ -46,6 +46,15 @@ impl Config {
                 SUPPORTED_PROVIDERS.join(", ")
             ));
         }
+        if let Some(name) = table
+            .iter()
+            .find_map(|(name, value)| (!value.is_table()).then_some(name))
+        {
+            return Err(format!(
+                "{}: {name} must be a table, written [{name}]",
+                path.display()
+            ));
+        }
         Ok(Config {
             providers: table.into_iter().map(|(name, _)| name).collect(),
         })
@@ -59,12 +68,10 @@ impl Config {
 }
 
 /// The current time as an RFC 3339 timestamp in UTC, such as
-/// `2026-12-04T18:02:11Z`: the form chat services stamp messages with.
+/// `2026-12-04T18:02:11.25Z`: the form chat services stamp messages with.
 pub fn now() -> String {
-    // Whole seconds, so the timestamp has no fraction.
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0);
-    let now = now.expect("0 is a valid nanosecond");
-    now.format(&Rfc3339)
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
         .expect("a UTC time formats as RFC 3339")
 }
 
@@ -117,12 +124,19 @@ mod tests {
     }
 
     #[test]
-    fn now_is_in_whole_seconds_utc() {
-        let now = now();
-        assert_eq!(
-            (now.len(), &now[10..11], &now[19..]),
-            (20, "T", "Z"),
-            "{now}"
-        );
+    fn a_provider_that_is_not_a_table_fails_to_load() {
+        let path = config_file("not-a-table", "linq = false\n");
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("linq must be a table"), "{error}");
+    }
+
+    #[test]
+    fn now_orders_two_instants_in_the_same_second() {
+        let first = now();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = now();
+        assert!(first.ends_with('Z'), "{first}");
+        let (first, second) = (crate::chat::instant(&first), crate::chat::instant(&second));
+        assert!(first < second, "{first} then {second}");
     }
 }

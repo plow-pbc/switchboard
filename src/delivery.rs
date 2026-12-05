@@ -6,7 +6,7 @@
 //! taken it. The record is kept in memory: a restarted session receives
 //! nothing until it joins again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::AgentTool;
 use crate::chat::{ChatService, Inbound, Message, Page, instant};
@@ -15,9 +15,6 @@ use crate::wake;
 
 /// How many of a chat's latest messages a catch-up reads.
 const CATCH_UP_PAGE: usize = 50;
-/// How many delivered message ids are kept per chat: more than a catch-up
-/// reads, so a catch-up never repeats a message.
-const REMEMBERED: usize = 200;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
 
@@ -26,8 +23,8 @@ struct Record {
     /// When the chat was joined, as an RFC 3339 timestamp. Joining again
     /// changes it and starts the record afresh.
     joined: String,
-    /// The latest message ids delivered, oldest first.
-    delivered: VecDeque<String>,
+    /// The ids of the messages delivered since the join.
+    delivered: BTreeSet<String>,
 }
 
 /// The delivery of one chat service's messages to one agent tool.
@@ -110,12 +107,12 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             .entry(chat_id.to_owned())
             .or_insert_with(|| Record {
                 joined: joined.clone(),
-                delivered: VecDeque::new(),
+                delivered: BTreeSet::new(),
             });
         if record.joined != joined {
             *record = Record {
                 joined: joined.clone(),
-                delivered: VecDeque::new(),
+                delivered: BTreeSet::new(),
             };
         }
         Some(joined)
@@ -158,10 +155,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
 
     fn mark_delivered(&mut self, chat_id: &str, message_id: &str) {
         if let Some(record) = self.records.get_mut(chat_id) {
-            record.delivered.push_back(message_id.to_owned());
-            if record.delivered.len() > REMEMBERED {
-                record.delivered.pop_front();
-            }
+            record.delivered.insert(message_id.to_owned());
         }
     }
 

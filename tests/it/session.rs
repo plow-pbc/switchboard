@@ -272,6 +272,30 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
 }
 
 #[test]
+fn signed_out_the_session_starts_and_join_says_so() {
+    let home = new_home("signed-out");
+    fs::write(home.join("project").join(config::FILE_NAME), "[linq]\n").unwrap();
+    let (mut child, mut stdout) = start_switchboard(&home, Some("claude"), "/usr/bin:/bin");
+
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18"}});
+    let reply = request(&mut child, &mut stdout, initialize);
+    assert!(reply["result"]["instructions"].is_string(), "{reply}");
+    let join = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
+    let reply = request(&mut child, &mut stdout, join);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let error = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        error.contains("operation_failed") && error.contains("linq login"),
+        "{error}"
+    );
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
     // A stand-in for the Linq CLI's listener, which notes the SIGINT that
     // makes the real one delete its webhook subscription.
