@@ -107,11 +107,12 @@ impl Codex {
 }
 
 impl AgentTool for Codex {
-    async fn deliver(&self, wake: &str) {
+    async fn deliver(&self, wake: &str) -> bool {
         while let Err(reason) = self.start_turn(wake).await {
             eprintln!("switchboard: can't wake Codex yet: {reason}");
             tokio::time::sleep(RETRY).await;
         }
+        true
     }
 
     /// Learn the session's thread from a `tools/call`'s params, which Codex

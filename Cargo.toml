@@ -35,3 +35,4 @@ semicolon_if_nothing_returned = "warn"
 
 [dev-dependencies]
 minisign = "0.10"
+tokio = { version = "1", features = ["test-util"] }

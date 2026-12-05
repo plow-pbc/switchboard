@@ -97,8 +97,8 @@ struct Watcher {
 }
 
 impl AgentTool for Watcher {
-    async fn deliver(&self, _: &str) {
-        std::future::pending::<()>().await;
+    async fn deliver(&self, _: &str) -> bool {
+        std::future::pending().await
     }
 
     fn saw_call(&self, params: &Value) {

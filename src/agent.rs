@@ -10,11 +10,12 @@ use serde_json::Value;
 )]
 pub trait AgentTool {
     /// Put a rendered wake into the live session as a new turn, returning
-    /// once the session has taken it. Until then it waits: the session may be
+    /// whether the session took it. Until then it waits: the session may be
     /// busy with a turn, or not ready yet. A message counts as delivered only
-    /// after this returns, so a crash before then repeats the message rather
-    /// than losing it.
-    async fn deliver(&self, wake: &str);
+    /// once this returns `true`, so a crash before then repeats the message
+    /// rather than losing it, and a wake given up on is offered again by the
+    /// next catch-up.
+    async fn deliver(&self, wake: &str) -> bool;
 
     /// Learn from the params of a `tools/call` the session made, such as
     /// which session it is. Most agent tools need nothing from them.
@@ -22,8 +23,8 @@ pub trait AgentTool {
 }
 
 impl<A: AgentTool> AgentTool for &A {
-    async fn deliver(&self, wake: &str) {
-        (**self).deliver(wake).await;
+    async fn deliver(&self, wake: &str) -> bool {
+        (**self).deliver(wake).await
     }
 
     fn saw_call(&self, params: &Value) {
