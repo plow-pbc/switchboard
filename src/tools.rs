@@ -159,7 +159,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send text or local files to a chat; returns message_id. Write text in Markdown: bold, italic, strikethrough, headings and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) show as formatting where the chat supports it. Add effect for an iMessage screen or bubble effect.",
+                "Send Markdown text or local files; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -167,7 +167,7 @@ impl<S: ChatService> Tools<S> {
                     // agent tools refuse a schema with a top-level anyOf.
                     "text": {"type": "string", "description": "Required unless files are given."},
                     "files": {"type": "array", "items": string, "description": "Absolute paths of local files. Required unless text is given."},
-                    "effect": {"type": "string", "enum": EFFECTS, "description": "iMessage only; use sparingly."},
+                    "effect": {"type": "string", "enum": EFFECTS, "description": "iMessage-only screen or bubble effect; use sparingly."},
                 }),
                 &["provider", "chat_id"],
                 &remote,
