@@ -189,7 +189,7 @@ impl<S: ChatService> Tools<S> {
                 json!({
                     "provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT),
                     "cursor": cursor("next_cursor from a previous history call for older messages."),
-                    "after": {"type": "string", "description": "A message_id: read the oldest messages newer than it instead, to poll for replies. Not with cursor."},
+                    "after": {"type": "string", "description": "Read the oldest messages newer than this message_id to poll for replies. Not with cursor."},
                 }),
                 &["provider", "chat_id"],
                 &read_only,
@@ -318,7 +318,7 @@ impl<S: ChatService> Tools<S> {
             return Ok(with_cursor(result(listing.items), listing.next_cursor));
         };
         if page.cursor.is_some() {
-            return Err(invalid("Give after or cursor, not both."));
+            return Err(invalid("Pass after or cursor, not both."));
         }
         let newer = self.service.history_after(&args.chat_id, after, page.limit);
         Ok(result(newer.await?))

@@ -21,7 +21,7 @@ use crate::tools::Tools;
 pub const INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). A <switchboard> tag is a real person's message in a joined chat; copy its provider and chat_id when acting. Answer in that chat with send; senders never see terminal output (in groups, answer only when addressed). Keep messages brief, like texts. <file path> is a saved attachment to read; <file error> couldn't download. When asked to text someone (e.g. \"text me if stuck\"), find the chat with list_chats, join it, then send. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
 
 /// What the agent is told when nothing is pushed and it polls instead.
-pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Nothing is pushed here: to talk with someone, find the chat with list_chats, join it, send, then check for replies with history after the last message_id you have. Keep messages brief, like texts. Never repeat a call that failed with outcome_unknown without checking first (e.g. via history).";
+pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Messages aren't pushed here: find a chat with list_chats, join it, send, and poll replies with history using after (your last message_id). Keep messages brief, like texts. Never repeat an outcome_unknown error without checking history first.";
 
 /// The MCP versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];

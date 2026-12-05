@@ -65,6 +65,17 @@ folder without `switchboard.toml` stays idle. switchboard keeps which messages
 it has delivered, and downloaded attachments, in a `.switchboard` folder next
 to it.
 
+## Any agent
+
+Use switchboard from any MCP client by registering `switchboard mcp` (no agent
+argument) as a stdio MCP server. Run it from a folder whose `switchboard.toml`
+has `[linq]` (`echo '[linq]' > switchboard.toml` creates one), after
+`linq login`.
+
+Nothing is pushed into the session in this mode: the agent joins a chat, calls
+`send`, and polls for replies with `history` passing `after` set to its last
+`message_id`.
+
 ## Tools
 
 Every chat service exposes the same six MCP tools:

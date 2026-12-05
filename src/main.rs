@@ -17,8 +17,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the MCP server: bare for any MCP client, which polls for replies,
-    /// or for Claude Code or Codex, which switchboard also wakes.
+    /// Run the MCP server (bare for any polling client, or pass claude/codex to push incoming messages).
     Mcp { agent: Option<Agent> },
     /// Register switchboard with an agent tool.
     Install { agent: Agent },
