@@ -2,12 +2,14 @@
 //! and forwards each event as one HTTP POST to a port on this machine.
 
 use std::io;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::routing::post;
 use tokio::net::TcpListener;
+use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -28,21 +30,21 @@ impl Listener {
     pub async fn start(program: &str) -> io::Result<Listener> {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let forward_to = format!("http://{}", socket.local_addr()?);
-        let (sender, messages) = mpsc::unbounded_channel();
-        let app = Router::new().fallback(receive).with_state(sender);
-        let server = tokio::spawn(async move {
-            // The server only stops when the listener is dropped.
-            let _ = axum::serve(socket, app).await;
-        });
 
         // The CLI prints the webhook signing secret and can print message
         // bodies, so none of its output may reach switchboard's own.
-        let child = Command::new(program)
+        let child = tokio::process::Command::new(program)
             .args(["webhooks", "listen", "--forward-to", &forward_to])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+
+        let (sender, messages) = mpsc::unbounded_channel();
+        let app = Router::new().route("/", post(receive)).with_state(sender);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(socket, app).await;
+        });
         Ok(Listener {
             child,
             server,
@@ -50,13 +52,18 @@ impl Listener {
         })
     }
 
-    /// The next message received, in arrival order.
+    /// The next message received, in arrival order, or `None` once the CLI
+    /// has exited and every message it forwarded has been taken.
     pub async fn next(&mut self) -> Option<Received> {
-        self.messages.recv().await
+        tokio::select! {
+            biased;
+            received = self.messages.recv() => received,
+            _ = self.child.wait() => None,
+        }
     }
 }
 
-/// Every POST gets a 200, even one we skip, so nothing is resent for it.
+/// Every event that reaches here gets a 200, even one we skip.
 async fn receive(State(sender): State<mpsc::UnboundedSender<Received>>, body: Bytes) {
     if let Some(received) = parse_received(&body) {
         let _ = sender.send(received);
@@ -66,12 +73,13 @@ async fn receive(State(sender): State<mpsc::UnboundedSender<Received>>, body: By
 impl Drop for Listener {
     fn drop(&mut self) {
         self.server.abort();
-        // `kill` the command, since sending a signal directly needs unsafe code.
-        let interrupted = Command::new("kill")
-            .args(["-INT", &self.child.id().to_string()])
-            .status();
-        if interrupted.is_ok_and(|status| status.success()) {
-            let _ = self.child.wait();
+        // No id means the CLI has already exited. Signal it with the `kill`
+        // command, since sending a signal directly needs unsafe code; the
+        // CLI finishes its cleanup on its own.
+        if let Some(id) = self.child.id() {
+            let _ = Command::new("kill")
+                .args(["-INT", &id.to_string()])
+                .status();
         }
     }
 }
@@ -87,6 +95,11 @@ mod tests {
     /// A stand-in for the Linq CLI: it writes its arguments to `args`, prints
     /// to stdout and stderr, and writes `interrupted` when it gets SIGINT.
     fn fake_linq(folder: &Path) -> PathBuf {
+        fake_linq_running(folder, "while true; do sleep 0.05; done")
+    }
+
+    /// The fake CLI, running `rest` after its setup.
+    fn fake_linq_running(folder: &Path, rest: &str) -> PathBuf {
         std::fs::create_dir_all(folder).unwrap();
         let script = folder.join("linq");
         let body = format!(
@@ -96,7 +109,7 @@ mod tests {
              echo \"$@\" > args\n\
              echo 'signing secret: fake-secret'\n\
              echo 'fake-secret' >&2\n\
-             while true; do sleep 0.05; done\n",
+             {rest}\n",
             folder.display()
         );
         std::fs::write(&script, body).unwrap();
@@ -183,9 +196,22 @@ mod tests {
 
         drop(listener);
 
-        assert_eq!(
-            std::fs::read_to_string(folder.join("interrupted")).unwrap(),
-            "yes\n"
+        assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
+    }
+
+    #[tokio::test]
+    async fn messages_end_once_the_cli_exits() {
+        let folder = test_folder("exit");
+        // Forward one event, then exit as the CLI would on a failed login.
+        let rest = format!(
+            "curl -s -o /dev/null --data-binary '{}' \"$4\"\nexit 1",
+            received_event("msg-1")
         );
+        let mut listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(listener.next().await.unwrap().message.id, "msg-1");
+        assert_eq!(listener.next().await, None);
     }
 }
