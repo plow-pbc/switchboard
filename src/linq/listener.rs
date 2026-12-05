@@ -107,7 +107,6 @@ impl Drop for Listener {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -139,8 +138,17 @@ pub(crate) mod tests {
              {rest}\n",
             folder.display()
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written from a child shell, so this process never holds the script
+        // open for writing. On Linux, another test's process started meanwhile
+        // would inherit that handle until it runs, and running the script then
+        // fails with "Text file busy".
+        let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+        let status = Command::new("sh")
+            .args(["-c", write, "sh", &body])
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "couldn't write {}", script.display());
         script
     }
 
