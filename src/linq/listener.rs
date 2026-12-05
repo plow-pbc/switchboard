@@ -2,6 +2,7 @@
 //! and forwards each event as one HTTP POST to a port on this machine.
 
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use axum::Router;
@@ -111,12 +112,15 @@ impl Drop for Listener {
         }
         // Not waited for, so switchboard can exit at once; the CLI prints
         // to switchboard's stderr if the delete fails. stdout is the MCP
-        // channel, so it gets none of the CLI's output.
+        // channel, so it gets none of the CLI's output. It runs in a process
+        // group of its own: Codex stops an MCP server by signalling the
+        // server's whole group, which would cut the delete short.
         if let Some(subscription) = &self.subscription {
             let deleting = Command::new(&self.program)
                 .args(["webhooks", "delete", subscription])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
+                .process_group(0)
                 .spawn();
             if let Err(error) = deleting {
                 eprintln!("switchboard: couldn't delete Linq webhook {subscription}: {error}");
@@ -134,7 +138,8 @@ pub(crate) mod tests {
 
     /// A stand-in for the Linq CLI: it writes its arguments to `args`, prints
     /// to stdout and stderr, and writes `interrupted` when it gets SIGINT.
-    /// `webhooks delete` writes the id it was given to `deleted`.
+    /// `webhooks delete` writes the id it was given to `deleted`, and its
+    /// process id and process group id to `delete-group`.
     fn fake_linq(folder: &Path) -> PathBuf {
         fake_linq_running(
             folder,
@@ -152,7 +157,11 @@ pub(crate) mod tests {
         let body = format!(
             "#!/bin/sh\n\
              cd '{}'\n\
-             if [ \"$2\" = delete ]; then echo \"$3\" > deleted; exit 0; fi\n\
+             if [ \"$2\" = delete ]; then\n\
+                 echo \"$$ $(ps -o pgid= -p $$)\" > delete-group\n\
+                 echo \"$3\" > deleted\n\
+                 exit 0\n\
+             fi\n\
              trap 'echo yes > interrupted; exit 0' INT\n\
              echo \"$@\" > args\n\
              echo 'Webhook created: sub-123'\n\
@@ -256,6 +265,10 @@ pub(crate) mod tests {
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
         assert_eq!(read_when_written(folder.join("deleted")).await, "sub-123\n");
+        // Its own group: the delete's process id is its group id.
+        let group = read_when_written(folder.join("delete-group")).await;
+        let ids: Vec<&str> = group.split_whitespace().collect();
+        assert_eq!(ids[0], ids[1], "the delete has a process group of its own");
     }
 
     #[tokio::test]
