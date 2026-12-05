@@ -12,14 +12,14 @@ use crate::fake::FakeService;
 use crate::linq_tools;
 
 /// The agent tool's ends of the server's stdin and stdout.
-struct Agent {
+pub struct Agent {
     to_server: DuplexStream,
     from_server: Lines<BufReader<DuplexStream>>,
     next_id: u64,
 }
 
 /// A server reading `input` and writing `output`, and the agent's ends.
-fn connect() -> (Agent, DuplexStream, DuplexStream) {
+pub fn connect() -> (Agent, DuplexStream, DuplexStream) {
     let (to_server, input) = duplex(1 << 16);
     let (output, from_server) = duplex(1 << 16);
     let agent = Agent {
@@ -42,7 +42,7 @@ impl Agent {
     }
 
     /// Send a request and return its whole reply.
-    async fn request(&mut self, method: &str, params: Value) -> Value {
+    pub async fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let request =
             json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params});

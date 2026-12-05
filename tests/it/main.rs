@@ -6,6 +6,7 @@ mod delivery;
 mod fake;
 mod install;
 mod mcp;
+mod session;
 mod tools;
 
 use std::path::PathBuf;
