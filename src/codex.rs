@@ -9,7 +9,8 @@
 //!
 //! Codex doesn't tell an MCP server which thread it serves. switchboard takes
 //! the one loaded thread whose folder is its own. With none or several, wakes
-//! wait until a tool call names the thread in its `_meta.threadId`.
+//! wait until a tool call names the thread in its `_meta.threadId`. A
+//! thread named by a tool call always wins over the folder match.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ pub struct Codex {
     socket: PathBuf,
     /// The session's folder, which is switchboard's own.
     cwd: PathBuf,
-    /// The session's thread id, once known; it never changes after that.
+    /// The session's thread id, once known.
     thread: RefCell<Option<String>>,
 }
 
@@ -57,10 +58,11 @@ impl Codex {
     }
 
     /// Learn the session's thread from a `tools/call`'s params, which Codex
-    /// tags with `_meta.threadId`. A thread already known stays.
+    /// tags with `_meta.threadId`. This beats the folder match, which can
+    /// pick another session's thread in the same folder.
     pub fn saw_call(&self, params: &Value) {
         if let Some(thread) = params["_meta"]["threadId"].as_str() {
-            self.thread.borrow_mut().get_or_insert(thread.to_owned());
+            self.thread.replace(Some(thread.to_owned()));
         }
     }
 
@@ -278,10 +280,21 @@ mod tests {
         assert!(waiting.contains("2 Codex threads"), "{waiting}");
 
         codex.saw_call(&json!({"name": "list_chats", "_meta": {"threadId": "thread-2"}}));
-        // Only the first thread named counts.
-        codex.saw_call(&json!({"name": "list_chats", "_meta": {"threadId": "thread-1"}}));
         codex.start_turn("hi").await.unwrap();
         assert_eq!(started.recv().await.unwrap(), turn("thread-2", "hi"));
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_replaces_the_thread_found_by_folder() {
+        let threads = &[("thread-1", "/work/other"), ("thread-2", "/work/here")];
+        let (socket, mut started) = fake_daemon("replaced", threads);
+        let codex = Codex::new(socket, PathBuf::from("/work/here"));
+        codex.start_turn("first").await.unwrap();
+        assert_eq!(started.recv().await.unwrap(), turn("thread-2", "first"));
+
+        codex.saw_call(&json!({"name": "list_chats", "_meta": {"threadId": "thread-1"}}));
+        codex.start_turn("second").await.unwrap();
+        assert_eq!(started.recv().await.unwrap(), turn("thread-1", "second"));
     }
 
     #[tokio::test]
