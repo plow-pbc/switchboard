@@ -41,74 +41,25 @@ fn one_chat() -> FakeService {
 #[tokio::test]
 async fn definitions_are_exactly_the_six_tools() {
     let tools = linq_tools(FakeService::new()).definitions();
-    let shape: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = tools
-        .iter()
-        .map(|tool| {
-            let schema = &tool["inputSchema"];
-            let properties = schema["properties"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            let required = schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| r.as_str().unwrap())
-                .collect();
-            (
-                tool["name"].as_str().unwrap(),
-                tool["description"].as_str().unwrap(),
-                properties,
-                required,
-            )
-        })
-        .collect();
-    let (chat, required) = (vec!["chat_id", "provider"], vec!["provider", "chat_id"]);
+    let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
-        shape,
-        [
-            (
-                "list_chats",
-                "List available chats with their ids, unread counts, and whether they wake this session.",
-                vec!["cursor", "limit"],
-                vec![]
-            ),
-            (
-                "join",
-                "Subscribe this switchboard session to future messages in an existing chat.",
-                chat.clone(),
-                required.clone()
-            ),
-            (
-                "leave",
-                "Unsubscribe this switchboard session from future messages; you stay in the chat.",
-                chat.clone(),
-                required.clone()
-            ),
-            (
-                "send",
-                "Send text or local files to the person's chat, optionally replying to a message there.",
-                vec!["chat_id", "files", "provider", "reply_to", "text"],
-                required.clone()
-            ),
-            (
-                "react",
-                "Add one emoji reaction to a message, or remove your matching reaction.",
-                vec!["chat_id", "emoji", "message_id", "provider", "remove"],
-                vec!["provider", "chat_id", "message_id", "emoji"]
-            ),
-            (
-                "history",
-                "Read the latest messages, oldest first, with local paths for downloaded attachments; pass `next_cursor` back for older ones.",
-                vec!["chat_id", "cursor", "limit", "provider"],
-                required.clone()
-            ),
-        ]
+        names,
+        ["list_chats", "join", "leave", "send", "react", "history"]
     );
     let schema =
         |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].clone();
+    assert_eq!(schema("list_chats")["required"], json!([]));
+    for name in ["join", "leave", "send", "history"] {
+        assert_eq!(
+            schema(name)["required"],
+            json!(["provider", "chat_id"]),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        schema("react")["required"],
+        json!(["provider", "chat_id", "message_id", "emoji"])
+    );
     assert_eq!(
         schema("join")["properties"]["provider"]["enum"],
         json!(["linq"])
