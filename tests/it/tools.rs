@@ -8,7 +8,7 @@ use switchboard::config::Config;
 use switchboard::error::{Code, ToolError};
 use switchboard::tools::Tools;
 
-use crate::fake::FakeService;
+use crate::fake::{FakeService, message};
 use crate::{config_file, linq_tools};
 
 /// Call a tool; return its JSON body (the error's, when it fails) and
@@ -30,17 +30,6 @@ async fn error_code(tools: &Tools<FakeService>, name: &str, arguments: Value) ->
     let (body, failed) = call(tools, name, arguments).await;
     assert!(failed, "{name} succeeded: {body}");
     body["error"]["code"].clone()
-}
-
-fn message(id: &str, text: &str, files: Vec<Attachment>) -> Message {
-    Message {
-        id: id.to_owned(),
-        from: "+1 555 0100".to_owned(),
-        sent: "2026-12-04T18:02:11Z".to_owned(),
-        text: text.to_owned(),
-        reply_to: None,
-        files,
-    }
 }
 
 fn one_chat() -> FakeService {
@@ -269,19 +258,20 @@ async fn send_returns_the_message_id_and_history_shows_it() {
 #[tokio::test]
 async fn history_pages_back_and_marks_missing_files() {
     let service = one_chat();
-    service.push(
-        "chat-123",
-        message("msg-1", "oldest", vec![Attachment::Unavailable]),
-    );
-    service.push(
-        "chat-123",
-        message(
-            "msg-2",
-            "middle",
-            vec![Attachment::Downloaded(PathBuf::from("/tmp/photo.jpg"))],
-        ),
-    );
-    service.push("chat-123", message("msg-3", "newest", vec![]));
+    let photo = Attachment::Downloaded(PathBuf::from("/tmp/photo.jpg"));
+    for (id, text, files) in [
+        ("msg-1", "oldest", vec![Attachment::Unavailable]),
+        ("msg-2", "middle", vec![photo]),
+        ("msg-3", "newest", vec![]),
+    ] {
+        service.push(
+            "chat-123",
+            Message {
+                files,
+                ..message(id, text)
+            },
+        );
+    }
     let tools = linq_tools(service);
     let chat = json!({"provider": "linq", "chat_id": "chat-123", "limit": 2});
     let newest = ok(&tools, "history", chat.clone()).await;
@@ -312,7 +302,7 @@ async fn history_pages_back_and_marks_missing_files() {
 #[tokio::test]
 async fn react_adds_and_removes() {
     let service = one_chat();
-    service.push("chat-123", message("msg-1", "hi", vec![]));
+    service.push("chat-123", message("msg-1", "hi"));
     let tools = linq_tools(service);
     let reaction =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});

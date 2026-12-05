@@ -9,7 +9,7 @@ use switchboard::chat::{ChatService, Inbound, Message};
 use switchboard::config::Config;
 use switchboard::delivery::Delivery;
 
-use crate::fake::FakeService;
+use crate::fake::{FakeService, message};
 
 /// An agent tool that takes every wake at once, or, when `crashed`, never.
 #[derive(Default)]
@@ -63,19 +63,20 @@ fn start<'a>(
     Delivery::load("linq", service, config, FakeAgent::default(), record).unwrap()
 }
 
-fn message(id: &str, from: &str, sent: &str) -> Message {
+fn from_them(id: &str, sent: &str) -> Message {
+    let sent = sent.to_owned();
     Message {
-        id: id.to_owned(),
-        from: from.to_owned(),
-        sent: sent.to_owned(),
-        text: "hi".to_owned(),
-        reply_to: None,
-        files: Vec::new(),
+        sent,
+        ..message(id, "hi")
     }
 }
 
-fn from_them(id: &str, sent: &str) -> Message {
-    message(id, "+1 555 0100", sent)
+fn from_me(id: &str, sent: &str) -> Message {
+    let from = "me".to_owned();
+    Message {
+        from,
+        ..from_them(id, sent)
+    }
 }
 
 /// Push a message into the fake service and hand it to delivery as it arrives.
@@ -142,7 +143,7 @@ async fn an_unjoined_chat_counts_unread_until_joined() {
         &delivery,
         &service,
         "chat-123",
-        message("msg-3", "me", "2026-12-04T18:02:00Z"),
+        from_me("msg-3", "2026-12-04T18:02:00Z"),
     )
     .await;
     assert_eq!(delivery.unread("chat-123"), 2);
@@ -204,7 +205,7 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
         from_them("msg-b", "2026-12-04T18:02:00Z"),
         from_them("msg-a2", "2026-12-04T18:01:00Z"),
         from_them("msg-a1", "2026-12-04T18:01:00Z"),
-        message("msg-mine", "me", "2026-12-04T18:04:00Z"),
+        from_me("msg-mine", "2026-12-04T18:04:00Z"),
     ];
     for message in &missed {
         service.push("chat-123", message.clone());
