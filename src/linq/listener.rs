@@ -17,12 +17,16 @@ use tokio::task::JoinHandle;
 use super::message::{Received, parse_received};
 
 /// A running `linq webhooks listen` child and the local server it forwards
-/// to. Dropping it stops the child with SIGINT, which makes the CLI delete
-/// the webhook subscription it created.
+/// to. Dropping it stops the child with SIGINT and deletes the webhook
+/// subscription the CLI created, which the CLI leaves in place when it exits.
 pub struct Listener {
     child: Child,
     server: JoinHandle<()>,
     messages: mpsc::UnboundedReceiver<Received>,
+    /// The Linq CLI, run again to delete the subscription.
+    program: String,
+    /// The subscription's id, once the CLI has said it.
+    subscription: Option<String>,
 }
 
 impl Listener {
@@ -50,22 +54,26 @@ impl Listener {
         });
         // Owned before waiting for the CLI, so a start that fails or is
         // cancelled while waiting still stops it on drop.
-        let listener = Listener {
+        let mut listener = Listener {
             child,
             server,
             messages,
+            program: program.to_string(),
+            subscription: None,
         };
 
         let mut lines = BufReader::new(stdout).lines();
         loop {
-            match lines.next_line().await? {
-                Some(line) if line.contains("Listening for events") => break,
-                Some(_) => {}
-                None => {
-                    return Err(io::Error::other(
-                        "the Linq CLI exited before it was listening",
-                    ));
-                }
+            let Some(line) = lines.next_line().await? else {
+                return Err(io::Error::other(
+                    "the Linq CLI exited before it was listening",
+                ));
+            };
+            if let Some(id) = line.strip_prefix("Webhook created: ") {
+                listener.subscription = Some(id.trim().to_string());
+            }
+            if line.contains("Listening for events") {
+                break;
             }
         }
         // Keep reading so the CLI never blocks on a full pipe.
@@ -95,12 +103,24 @@ impl Drop for Listener {
     fn drop(&mut self) {
         self.server.abort();
         // No id means the CLI has already exited. Signal it with the `kill`
-        // command, since sending a signal directly needs unsafe code; the
-        // CLI finishes its cleanup on its own.
+        // command, since sending a signal directly needs unsafe code.
         if let Some(id) = self.child.id() {
             let _ = Command::new("kill")
                 .args(["-INT", &id.to_string()])
                 .status();
+        }
+        // Not waited for, so switchboard can exit at once; the CLI prints
+        // to switchboard's stderr if the delete fails. stdout is the MCP
+        // channel, so it gets none of the CLI's output.
+        if let Some(subscription) = &self.subscription {
+            let deleting = Command::new(&self.program)
+                .args(["webhooks", "delete", subscription])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn();
+            if let Err(error) = deleting {
+                eprintln!("switchboard: couldn't delete Linq webhook {subscription}: {error}");
+            }
         }
     }
 }
@@ -114,6 +134,7 @@ pub(crate) mod tests {
 
     /// A stand-in for the Linq CLI: it writes its arguments to `args`, prints
     /// to stdout and stderr, and writes `interrupted` when it gets SIGINT.
+    /// `webhooks delete` writes the id it was given to `deleted`.
     fn fake_linq(folder: &Path) -> PathBuf {
         fake_linq_running(
             folder,
@@ -131,8 +152,10 @@ pub(crate) mod tests {
         let body = format!(
             "#!/bin/sh\n\
              cd '{}'\n\
+             if [ \"$2\" = delete ]; then echo \"$3\" > deleted; exit 0; fi\n\
              trap 'echo yes > interrupted; exit 0' INT\n\
              echo \"$@\" > args\n\
+             echo 'Webhook created: sub-123'\n\
              echo 'signing secret: fake-secret'\n\
              echo 'fake-secret' >&2\n\
              {rest}\n",
@@ -222,7 +245,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_listener_interrupts_the_cli() {
+    async fn dropping_the_listener_interrupts_the_cli_and_deletes_its_subscription() {
         let folder = test_folder("interrupt");
         let listener = Listener::start(fake_linq(&folder).to_str().unwrap())
             .await
@@ -232,19 +255,22 @@ pub(crate) mod tests {
         drop(listener);
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
+        assert_eq!(read_when_written(folder.join("deleted")).await, "sub-123\n");
     }
 
     #[tokio::test]
-    async fn cancelling_start_before_the_cli_is_listening_interrupts_it() {
+    async fn cancelling_start_before_the_cli_is_listening_still_cleans_up() {
         let folder = test_folder("cancel");
         let never_listening = fake_linq_running(&folder, "while true; do sleep 0.05; done");
 
+        // Long enough for start to read the subscription's id.
         tokio::select! {
             _ = Listener::start(never_listening.to_str().unwrap()) => panic!("started without listening"),
-            _ = read_when_written(folder.join("args")) => {}
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
         }
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
+        assert_eq!(read_when_written(folder.join("deleted")).await, "sub-123\n");
     }
 
     #[tokio::test]
