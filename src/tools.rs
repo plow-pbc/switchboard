@@ -142,14 +142,14 @@ impl<S: ChatService> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List available chats with ids, titles, and whether this session joined them. For 1:1 chats, title is usually the other person's number.",
+                "List chats with ids, titles, and whether this session joined them. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
             ),
             tool(
                 "join",
-                "Subscribe this session to a chat's texts. Join only the chats your instructions or the user name. Only future messages arrive; call history for earlier ones.",
+                "Subscribe this session to a chat's future messages. Join only chats your instructions or the user name; call history for earlier messages.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
@@ -163,7 +163,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "send",
-                "Send Markdown text or local files to a chat, joining it for this session if needed; returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a chat (joins it for this session); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -178,7 +178,7 @@ impl<S: ChatService> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message, or remove it when remove is true. Joins the chat for this session if needed.",
+                "Add one emoji reaction to a message (joins the chat for this session), or remove it when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
