@@ -1,0 +1,147 @@
+//! The MCP server: JSON-RPC 2.0 messages, one per line, on the agent tool's
+//! stdin and stdout.
+//!
+//! Each request is answered in a task of its own, so a call that waits on the
+//! chat service never holds up the requests after it. Replies go out in the
+//! order they finish.
+
+use std::io;
+use std::rc::Rc;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::{LocalSet, spawn_local};
+
+use crate::chat::ChatService;
+use crate::tools::Tools;
+
+/// What the agent is told about switchboard when it connects.
+pub const INSTRUCTIONS: &str = "Joined chats send messages in tags. Copy provider and chat_id from the tag when acting in that chat. Copy message_id into react, or into send's reply_to to answer a specific message. Read attachments using the paths in the file elements. Use send to put your response in the person's chat, including a final response after long work. In groups, answer messages meant for you. switchboard shows typing automatically. To get messages from another chat, find it with list_chats and call join.";
+
+/// The MCP versions this server speaks, newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// A JSON-RPC error: its code and message.
+type RpcError = (i64, String);
+
+/// Answer requests from `input` on `output` until `input` ends and every
+/// reply is written. Fails if `output` can't be written, which also stops
+/// reading requests.
+pub async fn serve<S: ChatService + 'static>(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    tools: Rc<Tools<S>>,
+) -> io::Result<()> {
+    // The tools are not thread-safe, so every task runs on this thread.
+    LocalSet::new()
+        .run_until(async move {
+            let (replies, mut to_write) = mpsc::unbounded_channel::<Value>();
+            // Each request's task holds a sender until it replies, so `write`
+            // ends only once every request read has been answered.
+            let read = async move {
+                let mut lines = BufReader::new(input).lines();
+                while let Some(line) = lines.next_line().await? {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let (tools, replies) = (tools.clone(), replies.clone());
+                    spawn_local(async move {
+                        if let Some(reply) = answer(&tools, &line).await {
+                            replies.send(reply).ok();
+                        }
+                    });
+                }
+                Ok(())
+            };
+            let write = async move {
+                while let Some(reply) = to_write.recv().await {
+                    output.write_all(format!("{reply}\n").as_bytes()).await?;
+                    output.flush().await?;
+                }
+                Ok(())
+            };
+            tokio::try_join!(read, write).map(drop)
+        })
+        .await
+}
+
+/// The reply to one line, or `None` for a notification, which gets none.
+async fn answer<S: ChatService>(tools: &Tools<S>, line: &str) -> Option<Value> {
+    let Ok(request) = serde_json::from_str::<Value>(line) else {
+        return Some(error_reply(Value::Null, (PARSE_ERROR, "Not JSON.".into())));
+    };
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str);
+    let Some(method) = method.filter(|_| request["jsonrpc"] == "2.0") else {
+        return Some(error_reply(
+            id.unwrap_or(Value::Null),
+            (INVALID_REQUEST, "Not a JSON-RPC 2.0 request.".into()),
+        ));
+    };
+    let id = id?;
+    Some(match handle(tools, method, &request["params"]).await {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(error) => error_reply(id, error),
+    })
+}
+
+async fn handle<S: ChatService>(
+    tools: &Tools<S>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "initialize" => Ok(initialize(params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tools.definitions()})),
+        "tools/call" => call_tool(tools, params).await,
+        _ => Err((METHOD_NOT_FOUND, format!("Unknown method {method}."))),
+    }
+}
+
+fn initialize(params: &Value) -> Value {
+    let asked = params["protocolVersion"].as_str();
+    let version = PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|version| Some(*version) == asked)
+        .unwrap_or(PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "switchboard", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+/// A tool's result or failure is one text block of compact JSON; a failure
+/// also sets `isError`.
+async fn call_tool<S: ChatService>(tools: &Tools<S>, params: &Value) -> Result<Value, RpcError> {
+    let Some(name) = params["name"].as_str() else {
+        return Err((INVALID_PARAMS, "tools/call needs a tool name.".into()));
+    };
+    let arguments = match &params["arguments"] {
+        Value::Null => json!({}),
+        arguments => arguments.clone(),
+    };
+    let Some(result) = tools.call(name, &arguments).await else {
+        return Err((INVALID_PARAMS, format!("Unknown tool {name}.")));
+    };
+    let (body, is_error) = match result {
+        Ok(body) => (body, false),
+        Err(error) => (error.to_json(), true),
+    };
+    Ok(json!({
+        "content": [{"type": "text", "text": body.to_string()}],
+        "isError": is_error,
+    }))
+}
+
+fn error_reply(id: Value, (code, message): RpcError) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}

@@ -4,4 +4,5 @@
 pub mod chat;
 pub mod error;
 pub mod linq;
+pub mod mcp;
 pub mod tools;
