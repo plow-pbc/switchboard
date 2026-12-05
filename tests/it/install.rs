@@ -1,10 +1,10 @@
-//! `install claude` and `uninstall claude`, against a fake Claude Code CLI.
+//! `install` and `uninstall`, against fake Claude Code and Codex CLIs.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use switchboard::install::{install_claude, uninstall_claude};
+use switchboard::install::{install_claude, install_codex, uninstall_claude, uninstall_codex};
 
 /// A folder of its own holding a fake `claude` that records each command it
 /// is given in `calls.log`. Removing what isn't there fails, as the real CLI
@@ -13,15 +13,24 @@ fn fake_claude(test: &str) -> (PathBuf, PathBuf) {
     let folder = std::env::temp_dir().join(format!("switchboard-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
-    let log = folder.join("calls.log");
-    let script = format!(
-        "#!/bin/sh\necho \"$*\" >> {}\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") exit 1;; esac\n",
-        log.display()
-    );
+    let script = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") exit 1;; esac\n";
     let claude = folder.join("claude");
-    fs::write(&claude, script).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&claude, script);
     (claude, folder)
+}
+
+/// Write an executable script from a child shell, so this process never
+/// holds the file open for writing. On Linux, another test's process
+/// started meanwhile would inherit that handle until it runs, and running
+/// the script then fails with "Text file busy".
+fn write_script(path: &Path, script: &str) {
+    let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+    let status = Command::new("sh")
+        .args(["-c", write, "sh", script])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "couldn't write {}", path.display());
 }
 
 fn calls(folder: &Path) -> String {
@@ -58,7 +67,7 @@ fn install_registers_the_server_and_the_plugin() {
 #[test]
 fn a_failed_step_stops_the_install() {
     let (claude, folder) = fake_claude("failed-install");
-    fs::write(&claude, "#!/bin/sh\nexit 1\n").unwrap();
+    write_script(&claude, "#!/bin/sh\nexit 1\n");
     let error = install_claude(&claude, Path::new("/bin/switchboard"), &folder.join("p"));
     let error = error.unwrap_err().to_string();
     assert!(error.contains("mcp add -s local switchboard"), "{error}");
@@ -74,4 +83,33 @@ fn uninstall_removes_both_even_when_one_is_missing() {
          plugin uninstall -s local switchboard@switchboard\n\
          plugin marketplace remove --scope local switchboard\n"
     );
+}
+
+/// A folder of its own holding a fake `codex` that records each command it
+/// is given in `calls.log` and exits with `status`.
+fn fake_codex(test: &str, status: u8) -> (PathBuf, PathBuf) {
+    let (codex, folder) = fake_claude(test);
+    let script =
+        format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\nexit {status}\n");
+    write_script(&codex, &script);
+    (codex, folder)
+}
+
+#[test]
+fn codex_install_and_uninstall_go_through_its_cli() {
+    let (codex, folder) = fake_codex("codex", 0);
+    install_codex(&codex, Path::new("/bin/switchboard")).unwrap();
+    uninstall_codex(&codex).unwrap();
+    assert_eq!(
+        calls(&folder),
+        "mcp add switchboard -- /bin/switchboard mcp codex\n\
+         mcp remove switchboard\n"
+    );
+}
+
+#[test]
+fn a_failing_codex_cli_fails_the_install() {
+    let (codex, _) = fake_codex("failed-codex", 1);
+    let error = install_codex(&codex, Path::new("/bin/switchboard")).unwrap_err();
+    assert!(error.to_string().contains("mcp add switchboard"), "{error}");
 }

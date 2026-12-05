@@ -29,6 +29,7 @@ enum Agent {
 
 fn main() -> ExitCode {
     let claude = Path::new("claude");
+    let codex = Path::new("codex");
     let done = match Cli::parse().command {
         Command::Install {
             agent: Agent::Claude,
@@ -41,6 +42,13 @@ fn main() -> ExitCode {
             install::uninstall_claude(claude);
             Ok(())
         }
+        Command::Install {
+            agent: Agent::Codex,
+        } => std::env::current_exe()
+            .and_then(|switchboard| install::install_codex(codex, &switchboard)),
+        Command::Uninstall {
+            agent: Agent::Codex,
+        } => install::uninstall_codex(codex),
         _ => Err(std::io::Error::other("not implemented yet")),
     };
     match done {
