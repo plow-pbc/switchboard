@@ -1,0 +1,575 @@
+//! A small client for Linq's partner REST API (v3).
+//!
+//! Every call is made once and never retried, since a retried send can reach a
+//! phone twice: when a call may have reached Linq but no clear answer came
+//! back, the caller gets `Error::OutcomeUnknown` instead.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use reqwest::{RequestBuilder, Response};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+const BASE_URL: &str = "https://api.linqapp.com/api/partner";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a call failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Linq did not act on the request: it was refused (4xx), never sent, or
+    /// a file to send couldn't be uploaded.
+    Failed(String),
+    /// Linq may or may not have acted on the request (5xx, timeout, or an
+    /// unreadable answer). Don't resend without checking first.
+    OutcomeUnknown(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Failed(message) => write!(f, "{message}"),
+            Error::OutcomeUnknown(message) => write!(f, "outcome unknown: {message}"),
+        }
+    }
+}
+
+/// Holds the API key, so it deliberately doesn't implement `Debug`.
+pub struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    api_key: String,
+}
+
+impl Client {
+    /// A client using the API key the Linq CLI saved with `linq login`.
+    pub fn from_cli_config() -> Result<Client, Error> {
+        let home = std::env::home_dir()
+            .ok_or_else(|| Error::Failed("no home folder to find the Linq CLI config in".into()))?;
+        let api_key = read_api_key(&home.join(".linq/config.json"))?;
+        Ok(Client::new(BASE_URL, api_key, TIMEOUT))
+    }
+
+    pub fn new(base_url: &str, api_key: String, timeout: Duration) -> Client {
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("the HTTP client settings are valid");
+        Client {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+        }
+    }
+
+    /// Send text and/or files as one message, optionally as a reply, and
+    /// return the new message's id. Each file is uploaded first; the message
+    /// itself is one POST with an idempotency key.
+    pub async fn send(
+        &self,
+        chat_id: &str,
+        text: Option<&str>,
+        reply_to: Option<&str>,
+        files: &[PathBuf],
+    ) -> Result<String, Error> {
+        let mut parts = Vec::new();
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            parts.push(json!({"type": "text", "value": text}));
+        }
+        for path in files {
+            let attachment_id = self.upload(path).await.map_err(|error| {
+                Error::Failed(format!("couldn't upload {}: {error}", path.display()))
+            })?;
+            parts.push(json!({"type": "media", "attachment_id": attachment_id}));
+        }
+
+        let mut message = json!({"parts": parts, "idempotency_key": idempotency_key()});
+        if let Some(reply_to) = reply_to {
+            message["reply_to"] = json!({"message_id": reply_to});
+        }
+        let request = self
+            .http
+            .post(self.url(&format!("/v3/chats/{chat_id}/messages")))
+            .json(&json!({"message": message}));
+
+        #[derive(Deserialize)]
+        struct Sent {
+            message: SentMessage,
+        }
+        #[derive(Deserialize)]
+        struct SentMessage {
+            id: String,
+        }
+        let sent: Sent = read_json(self.call(request).await?).await?;
+        Ok(sent.message.id)
+    }
+
+    /// Add an emoji reaction to a message, or remove our matching one. The
+    /// six iMessage tapback emoji become tapbacks; any other is sent as a
+    /// custom emoji.
+    pub async fn react(&self, message_id: &str, emoji: &str, remove: bool) -> Result<(), Error> {
+        let operation = if remove { "remove" } else { "add" };
+        let body = match tapback(emoji) {
+            Some(tapback) => json!({"operation": operation, "type": tapback}),
+            None => json!({"operation": operation, "type": "custom", "custom_emoji": emoji}),
+        };
+        let request = self
+            .http
+            .post(self.url(&format!("/v3/messages/{message_id}/reactions")))
+            .json(&body);
+        self.call(request).await?;
+        Ok(())
+    }
+
+    /// Show a typing indicator in a chat. Linq clears it on the next send or
+    /// after about 90 seconds.
+    pub async fn start_typing(&self, chat_id: &str) -> Result<(), Error> {
+        let request = self
+            .http
+            .post(self.url(&format!("/v3/chats/{chat_id}/typing")));
+        self.call(request).await?;
+        Ok(())
+    }
+
+    /// Upload one file to Linq's storage and return its attachment id.
+    async fn upload(&self, path: &Path) -> Result<String, Error> {
+        let bytes = std::fs::read(path).map_err(|error| Error::Failed(error.to_string()))?;
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let request = self.http.post(self.url("/v3/attachments")).json(&json!({
+            "filename": filename,
+            "content_type": content_type(path),
+            "size_bytes": bytes.len(),
+        }));
+
+        #[derive(Deserialize)]
+        struct Slot {
+            attachment_id: String,
+            upload_url: String,
+            required_headers: HashMap<String, String>,
+        }
+        let slot: Slot = read_json(self.call(request).await?).await?;
+
+        // The upload URL is presigned storage, not Linq's API: no API key, and
+        // the signed headers exactly as given.
+        let mut put = self.http.put(&slot.upload_url).body(bytes);
+        for (name, value) in &slot.required_headers {
+            put = put.header(name, value);
+        }
+        let response = put
+            .send()
+            .await
+            .map_err(|error| Error::Failed(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(Error::Failed(format!(
+                "the upload was refused with {}",
+                response.status()
+            )));
+        }
+        Ok(slot.attachment_id)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    /// Make one API request and sort out what its failure means.
+    async fn call(&self, request: RequestBuilder) -> Result<Response, Error> {
+        let response = request
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_connect() {
+                    Error::Failed(format!("couldn't reach Linq: {error}"))
+                } else {
+                    Error::OutcomeUnknown(format!("no answer from Linq: {error}"))
+                }
+            })?;
+        let status = response.status();
+        if status.is_server_error() {
+            return Err(Error::OutcomeUnknown(format!("Linq answered {status}")));
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(Error::Failed(format!("Linq answered {status}: {body}")));
+        }
+        Ok(response)
+    }
+}
+
+/// Linq accepted the request, so an answer we can't read leaves the outcome
+/// unknown rather than failed.
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
+    response
+        .json()
+        .await
+        .map_err(|error| Error::OutcomeUnknown(format!("unreadable answer from Linq: {error}")))
+}
+
+/// Read the current profile's API key from the Linq CLI's config file.
+fn read_api_key(path: &Path) -> Result<String, Error> {
+    let not_logged_in = || Error::Failed("no Linq API key found: run `linq login` first".into());
+    let text = std::fs::read_to_string(path).map_err(|_| not_logged_in())?;
+    let config: Value = serde_json::from_str(&text).map_err(|_| not_logged_in())?;
+    let profile = config["profile"].as_str().unwrap_or("default");
+    config["profiles"][profile]["token"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(not_logged_in)
+}
+
+/// The iMessage tapback for an emoji, if it has one. The emoji may come with
+/// or without the U+FE0F variation selector.
+fn tapback(emoji: &str) -> Option<&'static str> {
+    match emoji.trim_end_matches('\u{FE0F}') {
+        "❤" => Some("love"),
+        "👍" => Some("like"),
+        "👎" => Some("dislike"),
+        "😂" => Some("laugh"),
+        "‼" => Some("emphasize"),
+        "❓" => Some("question"),
+        _ => None,
+    }
+}
+
+/// Linq needs a declared content type for each upload; it accepts a fixed
+/// list, so an unknown extension is refused by Linq with a clear error.
+fn content_type(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "heic" => "image/heic",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/x-m4a",
+        "wav" => "audio/x-wav",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" => "text/html",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "vcf" => "text/vcard",
+        "ics" => "text/calendar",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A key unique to this send, so Linq can tell a repeat of it from a new
+/// message.
+fn idempotency_key() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("switchboard-{}-{nanos}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// One request the fake Linq server received.
+    struct Seen {
+        method: Method,
+        path: String,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    impl Seen {
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+
+        fn is_message_post(&self) -> bool {
+            self.method == Method::POST && self.path.ends_with("/messages")
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeLinq {
+        url: String,
+        /// How the fake answers a message send.
+        send_status: StatusCode,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    /// Start a fake Linq API on a local port that answers like Linq does,
+    /// except that message sends get `send_status`.
+    async fn fake_linq(send_status: StatusCode) -> FakeLinq {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake = FakeLinq {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            send_status,
+            seen: Arc::default(),
+        };
+        let app = axum::Router::new()
+            .fallback(answer)
+            .with_state(fake.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        fake
+    }
+
+    async fn answer(
+        State(fake): State<FakeLinq>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, Json<Value>) {
+        let mut seen = fake.seen.lock().unwrap();
+        let reply = match (method.as_str(), uri.path()) {
+            ("POST", "/v3/attachments") => {
+                let id = format!("att-{}", seen.len());
+                let slot = json!({
+                    "attachment_id": id,
+                    "upload_url": format!("{}/upload/{id}", fake.url),
+                    "required_headers": {"content-type": "image/png"},
+                });
+                (StatusCode::OK, slot)
+            }
+            ("POST", path) if path.ends_with("/messages") => {
+                let sent = json!({"chat_id": "chat-123", "message": {"id": "msg-456"}});
+                (fake.send_status, sent)
+            }
+            _ => (StatusCode::OK, json!({})),
+        };
+        seen.push(Seen {
+            method,
+            path: uri.to_string(),
+            headers,
+            body,
+        });
+        (reply.0, Json(reply.1))
+    }
+
+    fn client(url: &str) -> Client {
+        Client::new(url, "test-key".into(), Duration::from_secs(5))
+    }
+
+    fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn text_and_two_files_go_out_as_one_message() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let files = [temp_file("a.png", b"first"), temp_file("b.png", b"second")];
+
+        let id = client(&linq.url)
+            .send("chat-123", Some("Here you go"), Some("msg-100"), &files)
+            .await;
+
+        assert_eq!(id, Ok("msg-456".to_string()));
+        let seen = linq.seen.lock().unwrap();
+        let calls: Vec<String> = seen
+            .iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "POST /v3/attachments",
+                "PUT /upload/att-0",
+                "POST /v3/attachments",
+                "PUT /upload/att-2",
+                "POST /v3/chats/chat-123/messages",
+            ]
+        );
+        assert_eq!(
+            seen[0].json(),
+            json!({"filename": files[0].file_name().unwrap().to_str(), "content_type": "image/png", "size_bytes": 5})
+        );
+
+        let upload = &seen[1];
+        assert_eq!(upload.body.as_ref(), b"first");
+        assert_eq!(upload.headers["content-type"], "image/png");
+        assert!(upload.headers.get("authorization").is_none());
+
+        let send = &seen[4];
+        assert_eq!(send.headers["authorization"], "Bearer test-key");
+        let message = &send.json()["message"];
+        assert_eq!(
+            message["parts"],
+            json!([
+                {"type": "text", "value": "Here you go"},
+                {"type": "media", "attachment_id": "att-0"},
+                {"type": "media", "attachment_id": "att-2"},
+            ])
+        );
+        assert_eq!(message["reply_to"], json!({"message_id": "msg-100"}));
+        assert!(!message["idempotency_key"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_alone_is_one_message_without_a_text_part() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let files = [temp_file("alone.png", b"bytes")];
+
+        let id = client(&linq.url).send("chat-123", None, None, &files).await;
+
+        assert_eq!(id, Ok("msg-456".to_string()));
+        let seen = linq.seen.lock().unwrap();
+        let sends: Vec<&Seen> = seen.iter().filter(|s| s.is_message_post()).collect();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            sends[0].json()["message"]["parts"],
+            json!([{"type": "media", "attachment_id": "att-0"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_error_on_send_is_outcome_unknown_and_not_retried() {
+        let linq = fake_linq(StatusCode::BAD_GATEWAY).await;
+
+        let result = client(&linq.url)
+            .send("chat-123", Some("hi"), None, &[])
+            .await;
+
+        assert!(
+            matches!(result, Err(Error::OutcomeUnknown(_))),
+            "{result:?}"
+        );
+        let seen = linq.seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|s| s.is_message_post()).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_on_send_is_outcome_unknown_and_not_retried() {
+        // A server that accepts connections and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let held = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                held.lock().unwrap().push(socket);
+            }
+        });
+        let client = Client::new(&url, "test-key".into(), Duration::from_millis(200));
+
+        let result = client.send("chat-123", Some("hi"), None, &[]).await;
+
+        assert!(
+            matches!(result, Err(Error::OutcomeUnknown(_))),
+            "{result:?}"
+        );
+        assert_eq!(connections.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_fails() {
+        let linq = fake_linq(StatusCode::BAD_REQUEST).await;
+
+        let result = client(&linq.url)
+            .send("chat-123", Some("hi"), None, &[])
+            .await;
+
+        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_linq_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let result = client(&url).send("chat-123", Some("hi"), None, &[]).await;
+
+        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn reactions_map_tapback_emoji_and_send_others_as_custom() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let client = client(&linq.url);
+
+        client.react("msg-456", "❤️", false).await.unwrap();
+        client.react("msg-456", "👍", true).await.unwrap();
+        client.react("msg-456", "🎉", false).await.unwrap();
+
+        let seen = linq.seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .all(|s| s.path == "/v3/messages/msg-456/reactions")
+        );
+        let bodies: Vec<Value> = seen.iter().map(Seen::json).collect();
+        assert_eq!(
+            bodies,
+            [
+                json!({"operation": "add", "type": "love"}),
+                json!({"operation": "remove", "type": "like"}),
+                json!({"operation": "add", "type": "custom", "custom_emoji": "🎉"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn tapbacks_match_with_or_without_the_variation_selector() {
+        assert_eq!(tapback("‼️"), Some("emphasize"));
+        assert_eq!(tapback("‼"), Some("emphasize"));
+        assert_eq!(tapback("❤"), Some("love"));
+        assert_eq!(tapback("😂"), Some("laugh"));
+        assert_eq!(tapback("👎"), Some("dislike"));
+        assert_eq!(tapback("❓"), Some("question"));
+        assert_eq!(tapback("👍🏽"), None);
+    }
+
+    #[tokio::test]
+    async fn typing_posts_to_the_chat() {
+        let linq = fake_linq(StatusCode::OK).await;
+
+        client(&linq.url).start_typing("chat-123").await.unwrap();
+
+        let seen = linq.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, Method::POST);
+        assert_eq!(seen[0].path, "/v3/chats/chat-123/typing");
+    }
+
+    #[test]
+    fn the_api_key_comes_from_the_cli_configs_current_profile() {
+        let config = json!({
+            "version": 2,
+            "profile": "work",
+            "profiles": {"default": {"token": "default-key"}, "work": {"token": "work-key"}},
+        });
+        let path = temp_file("config.json", config.to_string().as_bytes());
+
+        assert_eq!(read_api_key(&path), Ok("work-key".to_string()));
+    }
+
+    #[test]
+    fn a_config_without_a_key_says_to_log_in() {
+        let path = temp_file("empty-config.json", br#"{"profiles": {"default": {}}}"#);
+
+        let error = read_api_key(&path).unwrap_err();
+
+        assert!(error.to_string().contains("linq login"), "{error}");
+    }
+}
