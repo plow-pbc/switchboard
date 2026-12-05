@@ -5,12 +5,14 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::agent::AgentTool;
 use crate::chat::{Chat, ChatService, Inbound, Listing, Message, Page};
 use crate::claude::{self, ClaudeCode};
+use crate::codex::Codex;
 use crate::config::{self, Config};
 use crate::delivery::Delivery;
 use crate::error::{Code, ToolError};
@@ -22,24 +24,42 @@ use crate::tools::Tools;
 const PROVIDER: &str = "linq";
 
 /// `switchboard mcp claude`: the session of the Claude Code process
-/// `claude_pid`, which started switchboard in `folder`. A folder whose
-/// `switchboard.toml` doesn't set up Linq gets the tools but no listener and
-/// no delivery. Ends once Claude Code closes stdin, or on SIGINT or SIGTERM;
-/// ending stops the Linq listener, which deletes its webhook subscription.
+/// `claude_pid`, which started switchboard in `folder`.
 pub async fn claude(folder: &Path, home: &Path, claude_pid: u32) -> Result<(), String> {
+    let socket = claude::socket_path(home, claude_pid);
+    let agent = || {
+        ClaudeCode::listen(socket.clone())
+            .map_err(|e| format!("can't listen on {}: {e}", socket.display()))
+    };
+    serve_folder(folder, agent).await
+}
+
+/// `switchboard mcp codex`: the session of the Codex thread that started
+/// switchboard in `folder`.
+pub async fn codex(folder: &Path) -> Result<(), String> {
+    serve_folder(folder, || Ok(Codex::from_env(folder.to_path_buf()))).await
+}
+
+/// The session in `folder`, waking the agent tool `agent` makes. A folder
+/// whose `switchboard.toml` doesn't set up Linq gets the tools but no
+/// listener and no delivery. Ends once the agent tool closes stdin, or on
+/// SIGINT or SIGTERM; ending stops the Linq listener, which deletes its
+/// webhook subscription.
+async fn serve_folder<A: AgentTool + 'static>(
+    folder: &Path,
+    agent: impl FnOnce() -> Result<A, String>,
+) -> Result<(), String> {
     let config = Config::load(&folder.join(config::FILE_NAME))?;
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
-        let served = async { mcp::serve(stdin, stdout, tools).await.map_err(io_failed) };
-        return until_signal(served).await;
+        let served = mcp::serve(stdin, stdout, tools, |_| {});
+        return until_signal(async { served.await.map_err(io_failed) }).await;
     }
     // Delivery's record and downloaded attachments live next to the config.
     let state = folder.join(".switchboard");
     let service = LinqService::start(state.join("downloads")).await?;
-    let socket = claude::socket_path(home, claude_pid);
-    let agent = ClaudeCode::listen(socket.clone())
-        .map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
+    let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     let record = state.join("delivered.json");
     until_signal(run(tools, agent, &record, stdin, stdout)).await
@@ -47,24 +67,27 @@ pub async fn claude(folder: &Path, home: &Path, claude_pid: u32) -> Result<(), S
 
 /// Answer the agent's requests from `input` on `output`, and deliver joined
 /// chats' messages to `agent`, until `input` ends. Delivery keeps its record
-/// at `record`.
-pub async fn run<S: ChatService + 'static, A: AgentTool>(
+/// at `record`. `agent` sees each tool call too.
+pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
     tools: Rc<Tools<S>>,
     agent: A,
     record: &Path,
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> Result<(), String> {
+    let agent = Rc::new(agent);
     let mut delivery = Delivery::load(
         tools.provider(),
         tools.service(),
         tools.config(),
         tools.unread(),
-        agent,
+        &*agent,
         record,
     )?;
+    let watcher = agent.clone();
+    let saw_call = move |params: &Value| watcher.saw_call(params);
     tokio::select! {
-        served = mcp::serve(input, output, tools.clone()) => served.map_err(io_failed),
+        served = mcp::serve(input, output, tools.clone(), saw_call) => served.map_err(io_failed),
         () = delivery.run() => Ok(()),
     }
 }
