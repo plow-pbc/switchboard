@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentTool;
-use crate::chat::{ChatService, Inbound, Message, Page};
+use crate::chat::{ChatService, Inbound, Message, Page, instant};
 use crate::config::{self, Config};
 use crate::wake;
 
@@ -118,6 +118,12 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         self.records
             .borrow_mut()
             .retain(|chat_id, _| chat_ids.contains(chat_id));
+        // Record every chat's join time before waiting on anything, so a chat
+        // joined by hand counts from now, not from when its turn comes.
+        for chat_id in &chat_ids {
+            self.joined_at(chat_id);
+        }
+        self.save_or_warn();
         for chat_id in chat_ids {
             let page = Page {
                 limit: CATCH_UP_PAGE,
@@ -130,7 +136,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
                     continue;
                 }
             };
-            messages.sort_by(|a, b| (&a.sent, &a.id).cmp(&(&b.sent, &b.id)));
+            messages.sort_by_key(|m| (instant(&m.sent), m.id.clone()));
             for message in &messages {
                 self.deliver_if_new(&chat_id, message).await;
             }
@@ -191,7 +197,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         let delivered = self.records.borrow()[chat_id]
             .delivered
             .contains(&message.id);
-        if message.from == "me" || message.sent < joined || delivered {
+        if message.from == "me" || instant(&message.sent) < instant(&joined) || delivered {
             return;
         }
         let wake = wake::render(&self.provider, chat_id, group, message);

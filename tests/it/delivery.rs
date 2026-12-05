@@ -282,3 +282,40 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
     tokio::join!(delivery.catch_up(), leave);
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }
+
+#[tokio::test]
+async fn times_compare_as_instants_not_text() {
+    let service = FakeService::new();
+    service.add_chat("chat-123", None, false);
+    let (config, record) = setup();
+    join(&config, "2026-12-04T18:02:12Z");
+    // As text, "…12.5Z" sorts before "…12Z" and so before the join.
+    service.push("chat-123", from_them("msg-1", "2026-12-04T18:02:12.5Z"));
+    service.push("chat-123", from_them("msg-2", "2026-12-04T18:02:12Z"));
+
+    let delivery = start(&service, &config, &record);
+    delivery.catch_up().await;
+    assert_eq!(delivery.agent().delivered(), ["msg-2", "msg-1"]);
+}
+
+#[tokio::test]
+async fn a_chat_joined_by_hand_counts_from_when_catch_up_starts() {
+    let service = FakeService::new();
+    service.add_chat("chat-123", None, false);
+    let path = crate::config_file();
+    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let config = RefCell::new(Config::load(&path).unwrap());
+    let delivery = start(&service, &config, &path.with_file_name("delivered.json"));
+
+    // A message sent once catch-up has started arrives a second later,
+    // while catch-up still waits for history.
+    let history_read = service.hold_next_call();
+    let late_arrival = async {
+        let sent = switchboard::config::now();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        arrive(&delivery, &service, "chat-123", from_them("msg-1", &sent)).await;
+        history_read.notify_one();
+    };
+    tokio::join!(delivery.catch_up(), late_arrival);
+    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+}

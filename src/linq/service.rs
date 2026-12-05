@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use super::{Chat, Client, Error, Listener, Message, RemoteFile};
-use crate::chat::{self, Attachment, ChatService, Inbound, Listing, Page};
+use crate::chat::{self, Attachment, ChatService, Inbound, Listing, Page, instant};
 use crate::error::{Code, ToolError};
 
 /// How long to wait before starting the listener again after it exits, so a
@@ -150,9 +150,8 @@ impl ChatService for LinqService {
             .list_messages(chat_id, page.limit, page.cursor.as_deref())
             .await
             .map_err(tool_error)?;
-        // Oldest first, whatever order Linq returns. Linq's timestamps share
-        // one format, so they sort as text.
-        messages.sort_by(|a, b| (&a.sent, &a.id).cmp(&(&b.sent, &b.id)));
+        // Oldest first, whatever order Linq returns.
+        messages.sort_by_key(|m| (instant(&m.sent), m.id.clone()));
         let mut items = Vec::new();
         for message in messages {
             let files = self.attachments(chat_id, &message).await;
