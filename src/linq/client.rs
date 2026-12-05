@@ -220,16 +220,22 @@ impl Client {
         // partial file at `path` that looks downloaded.
         let mut partial = path.as_os_str().to_owned();
         partial.push(".part");
-        let saved = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path));
+        let save = async {
+            tokio::fs::write(&partial, bytes).await?;
+            tokio::fs::rename(&partial, path).await
+        };
+        let saved = save.await;
         if saved.is_err() {
-            let _ = std::fs::remove_file(&partial);
+            let _ = tokio::fs::remove_file(&partial).await;
         }
         saved.map_err(|error| Error::Failed(error.to_string()))
     }
 
     /// Upload one file to Linq's storage and return its attachment id.
     async fn upload(&self, path: &Path) -> Result<String, Error> {
-        let bytes = std::fs::read(path).map_err(|error| Error::Failed(error.to_string()))?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|error| Error::Failed(error.to_string()))?;
         let filename = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -854,6 +860,32 @@ pub(crate) mod tests {
         let result = client(&linq.url).list_messages("chat-odd", 20, None).await;
 
         assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn reading_a_file_to_upload_leaves_the_thread_free() {
+        let linq = fake_linq(StatusCode::OK).await;
+        // A named pipe has nothing to read until a writer arrives a second
+        // later, so a read that blocks the thread holds up the timer too.
+        let pipe = std::env::temp_dir().join(format!("switchboard-{}-pipe", std::process::id()));
+        let _ = std::fs::remove_file(&pipe);
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let writer_pipe = pipe.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::write(writer_pipe, b"bytes").unwrap();
+        });
+        let client = client(&linq.url);
+        let files = [pipe];
+        let started = std::time::Instant::now();
+
+        tokio::select! {
+            _ = client.send("chat-123", None, None, &files) => panic!("sent before the file was written"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
