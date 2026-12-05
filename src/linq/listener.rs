@@ -41,7 +41,22 @@ impl Listener {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let stdout = child.stdout.take().expect("stdout is piped");
+
+        let (sender, messages) = mpsc::unbounded_channel();
+        let app = Router::new().route("/", post(receive)).with_state(sender);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(socket, app).await;
+        });
+        // Owned before waiting for the CLI, so a start that fails or is
+        // cancelled while waiting still stops it on drop.
+        let listener = Listener {
+            child,
+            server,
+            messages,
+        };
+
+        let mut lines = BufReader::new(stdout).lines();
         loop {
             match lines.next_line().await? {
                 Some(line) if line.contains("Listening for events") => break,
@@ -55,17 +70,7 @@ impl Listener {
         }
         // Keep reading so the CLI never blocks on a full pipe.
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-
-        let (sender, messages) = mpsc::unbounded_channel();
-        let app = Router::new().route("/", post(receive)).with_state(sender);
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(socket, app).await;
-        });
-        Ok(Listener {
-            child,
-            server,
-            messages,
-        })
+        Ok(listener)
     }
 
     /// The next message received, in arrival order, or `None` once the CLI
@@ -102,7 +107,6 @@ impl Drop for Listener {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -134,8 +138,17 @@ pub(crate) mod tests {
              {rest}\n",
             folder.display()
         );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written from a child shell, so this process never holds the script
+        // open for writing. On Linux, another test's process started meanwhile
+        // would inherit that handle until it runs, and running the script then
+        // fails with "Text file busy".
+        let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+        let status = Command::new("sh")
+            .args(["-c", write, "sh", &body])
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "couldn't write {}", script.display());
         script
     }
 
@@ -217,6 +230,19 @@ pub(crate) mod tests {
         read_when_written(folder.join("args")).await;
 
         drop(listener);
+
+        assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_before_the_cli_is_listening_interrupts_it() {
+        let folder = test_folder("cancel");
+        let never_listening = fake_linq_running(&folder, "while true; do sleep 0.05; done");
+
+        tokio::select! {
+            _ = Listener::start(never_listening.to_str().unwrap()) => panic!("started without listening"),
+            _ = read_when_written(folder.join("args")) => {}
+        }
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
     }

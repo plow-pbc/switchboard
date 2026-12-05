@@ -20,19 +20,26 @@ export const register: Register = on => {
     const socketPath = `${home}/.switchboard/run/claude-${env.CLAUDE_PID}.sock`
 
     const take = async () => {
+      // The id of a wake already submitted as a prompt but not yet
+      // acknowledged: only its ack is retried, so it is never submitted twice.
+      let submittedId: string | undefined
       for (;;) {
         try {
-          const asked = await $.http.fetch('http://switchboard/next', { socketPath, timeoutMs: ASK_MS })
-          if (asked.status === 204) continue
-          if (!asked.ok) throw new Error(`switchboard answered ${asked.status}`)
-          const wake: Wake = JSON.parse(asked.text)
-          const submitted = await $.prompt.submit({ text: wake.text })
-          if (submitted.drop !== undefined) throw new Error('the prompt was not taken')
-          await $.http.fetch('http://switchboard/ack', { method: 'POST', body: wake.id, socketPath })
+          if (submittedId === undefined) {
+            const asked = await $.http.fetch('http://switchboard/next', { socketPath, timeoutMs: ASK_MS })
+            if (asked.status === 204) continue
+            if (!asked.ok) throw new Error(`switchboard answered ${asked.status}`)
+            const wake: Wake = JSON.parse(asked.text)
+            const submitted = await $.prompt.submit({ text: wake.text })
+            if (submitted.drop !== undefined) throw new Error('the prompt was not taken')
+            submittedId = wake.id
+          }
+          await $.http.fetch('http://switchboard/ack', { method: 'POST', body: submittedId, socketPath })
+          submittedId = undefined
         } catch {
-          // switchboard isn't running yet, or the wake wasn't taken: ask again
-          // in a while. Once this module unloads, the sleep fails and the
-          // loop ends.
+          // switchboard isn't running yet, the wake wasn't taken, or its ack
+          // didn't arrive: try again in a while. Once this module unloads,
+          // the sleep fails and the loop ends.
           await $.clock.sleep(RETRY_MS)
         }
       }
