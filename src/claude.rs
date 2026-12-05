@@ -11,9 +11,8 @@
 //! wake no plugin asks for within a minute is withdrawn, so a session
 //! running without the plugin doesn't hold up delivery for good.
 
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,11 +22,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
-use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::agent::AgentTool;
+use crate::agent::{self, AgentTool};
 
 /// How long one `GET /next` waits for a wake.
 const POLL: Duration = Duration::from_secs(20);
@@ -65,15 +63,9 @@ pub fn socket_path(home: &Path, claude_pid: u32) -> PathBuf {
 }
 
 impl ClaudeCode {
-    /// Serve on `socket`, in a folder only this user can open (an existing
-    /// folder is made so). A file left there by an earlier switchboard is
-    /// replaced.
+    /// Serve on `socket` (see `agent::listen`).
     pub fn listen(socket: PathBuf) -> io::Result<ClaudeCode> {
-        let folder = socket.parent().expect("a socket path has a folder");
-        fs::create_dir_all(folder)?;
-        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
-        let _ = fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)?;
+        let listener = agent::listen(&socket)?;
 
         let offer: Offer = watch::channel(None).0;
         let app = Router::new()

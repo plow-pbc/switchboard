@@ -2,14 +2,21 @@
 //! tool switchboard can wake, the delivery of joined chats' messages to it,
 //! running side by side until the agent goes away.
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::rc::Rc;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Notify;
+use tokio::task::{LocalSet, spawn_local};
 
-use crate::agent::AgentTool;
+use crate::acp::Acp;
+use crate::agent::{self, AgentTool};
 use crate::chat::{Chat, ChatService, Inbound, Listing, Message, Page};
 use crate::claude::{self, ClaudeCode};
 use crate::codex::Codex;
@@ -82,6 +89,120 @@ async fn serve_folder<A: AgentTool + 'static>(
     until_signal(run(tools, agent, &record, stdin, stdout)).await
 }
 
+/// `switchboard acp [--prompt TEXT] -- COMMAND…`: start the ACP agent
+/// `command` in `folder` and run its session until it exits, or until
+/// SIGINT or SIGTERM. Ending kills the agent and stops the Linq listener.
+pub async fn acp(
+    folder: &Path,
+    home: &Path,
+    command: &[String],
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let config = Config::load(&folder.join(config::FILE_NAME))?;
+    if !config.providers().contains(&PROVIDER) {
+        return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
+    }
+    let service = LinqService::start(folder.join(STATE).join("downloads")).await?;
+    let tools = Rc::new(Tools::new(PROVIDER, service, config));
+    let switchboard =
+        std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
+    let socket = home.join(format!(".switchboard/run/acp-{}.sock", std::process::id()));
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("can't start {}: {e}", command[0]))?;
+    let (to_agent, from_agent) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let session = run_acp(
+        tools,
+        from_agent,
+        to_agent,
+        folder,
+        &switchboard,
+        &socket,
+        prompt,
+    );
+    let ended = until_signal(async {
+        tokio::select! {
+            ended = session => ended,
+            exited = child.wait() => Err(format!("the agent exited: {exited:?}")),
+        }
+    })
+    .await;
+    let _ = fs::remove_file(&socket);
+    ended
+}
+
+/// An ACP agent's session in `folder`: serve the tools on `socket` to the
+/// agent's relay, open the session, wait for the agent to list the tools,
+/// run `prompt` if given, then deliver joined chats' messages one turn at
+/// a time. Ends if the agent closes the connection mid-turn.
+pub async fn run_acp<S: ChatService + 'static>(
+    tools: Rc<Tools<S>>,
+    from_agent: impl AsyncRead + Unpin + 'static,
+    to_agent: impl AsyncWrite + Unpin + 'static,
+    folder: &Path,
+    switchboard: &Path,
+    socket: &Path,
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let relay =
+        agent::listen(socket).map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
+    let listed = Rc::new(Notify::new());
+    let serve_relay = async {
+        while let Ok((stream, _)) = relay.accept().await {
+            let (input, output) = stream.into_split();
+            let listed = listed.clone();
+            let saw_request = move |method: &str, _: &Value| {
+                if method == "tools/list" {
+                    listed.notify_one();
+                }
+            };
+            spawn_local(mcp::serve(
+                input,
+                output,
+                tools.clone(),
+                Mode::Agent,
+                saw_request,
+            ));
+        }
+        "can't accept the agent's relay".to_owned()
+    };
+    let session = async {
+        let agent = Acp::start(from_agent, to_agent, folder, switchboard, socket).await?;
+        let listing = tokio::time::timeout(Duration::from_secs(10), listed.notified());
+        if listing.await.is_err() {
+            return Err(
+                "can't use the agent: it didn't list switchboard's tools in 10s".to_owned(),
+            );
+        }
+        if let Some(prompt) = prompt {
+            agent.deliver(prompt).await;
+        }
+        let record = folder.join(STATE).join("delivered.json");
+        let (service, config, unread) = (tools.service(), tools.config(), tools.unread());
+        let mut delivery =
+            Delivery::load(tools.provider(), service, config, unread, &agent, &record)?;
+        tokio::select! {
+            () = delivery.run() => Ok(()),
+            () = agent.closed.notified() => Err("can't reach the agent: it closed its connection".to_owned()),
+        }
+    };
+    // Relay connections are served on tasks of this thread, which end with
+    // the session.
+    LocalSet::new()
+        .run_until(async {
+            tokio::select! {
+                ended = session => ended,
+                error = serve_relay => Err(error),
+            }
+        })
+        .await
+}
+
 /// Answer the agent's requests from `input` on `output`, and deliver joined
 /// chats' messages to `agent`, until `input` ends. Delivery keeps its record
 /// at `record`. `agent` sees each tool call too.
@@ -102,7 +223,11 @@ pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
         record,
     )?;
     let watcher = agent.clone();
-    let saw_call = move |params: &Value| watcher.saw_call(params);
+    let saw_call = move |method: &str, params: &Value| {
+        if method == "tools/call" {
+            watcher.saw_call(params);
+        }
+    };
     tokio::select! {
         served = mcp::serve(input, output, tools.clone(), Mode::Agent, saw_call) => {
             served.map_err(io_failed)
@@ -118,7 +243,7 @@ async fn serve_tools<S: ChatService + 'static>(
     mode: Mode,
 ) -> Result<(), String> {
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let served = mcp::serve(stdin, stdout, tools, mode, |_| {});
+    let served = mcp::serve(stdin, stdout, tools, mode, |_, _| {});
     served.await.map_err(io_failed)
 }
 

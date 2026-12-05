@@ -1,7 +1,13 @@
 //! The agent-tool plug point: how switchboard puts a message in front of a
 //! live agent session, such as Claude Code or Codex.
 
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
 use serde_json::Value;
+use tokio::net::UnixListener;
 
 /// An agent tool whose live session switchboard wakes.
 #[allow(
@@ -30,4 +36,15 @@ impl<A: AgentTool> AgentTool for &A {
     fn saw_call(&self, params: &Value) {
         (**self).saw_call(params);
     }
+}
+
+/// Listen on `socket`, in a folder only this user can open (an existing
+/// folder is made so). A file left there by an earlier switchboard is
+/// replaced.
+pub fn listen(socket: &Path) -> io::Result<UnixListener> {
+    let folder = socket.parent().expect("a socket path has a folder");
+    fs::create_dir_all(folder)?;
+    fs::set_permissions(folder, Permissions::from_mode(0o700))?;
+    let _ = fs::remove_file(socket);
+    UnixListener::bind(socket)
 }

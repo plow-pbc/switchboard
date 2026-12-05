@@ -1,6 +1,7 @@
 //! Integration tests, built as one test crate so they share the fake chat
 //! service and the helpers below.
 
+mod acp;
 mod claude;
 mod delivery;
 mod events;

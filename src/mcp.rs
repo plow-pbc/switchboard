@@ -63,17 +63,21 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> RpcError {
     json!({"code": code, "message": message.into()})
 }
 
+/// Sees each request's method and params before it is answered.
+type SawRequest = dyn Fn(&str, &Value);
+
 /// What every request's task shares.
 struct Server<S> {
     tools: Rc<Tools<S>>,
     mode: Mode,
-    saw_call: Box<dyn Fn(&Value)>,
+    saw_request: Box<SawRequest>,
     /// Whether an events stream is open.
     streaming: Cell<bool>,
 }
 
 /// Answer requests from `input` on `output` until `input` ends and every
-/// reply is written, passing each `tools/call`'s params to `saw_call` first.
+/// reply is written, passing each request's method and params to
+/// `saw_request` first.
 /// An events stream ends when `input` does. Fails if `output` can't be
 /// written, which also stops reading requests.
 pub async fn serve<S: ChatService + 'static>(
@@ -81,12 +85,12 @@ pub async fn serve<S: ChatService + 'static>(
     mut output: impl AsyncWrite + Unpin,
     tools: Rc<Tools<S>>,
     mode: Mode,
-    saw_call: impl Fn(&Value) + 'static,
+    saw_request: impl Fn(&str, &Value) + 'static,
 ) -> io::Result<()> {
     let server = Rc::new(Server {
         tools,
         mode,
-        saw_call: Box::new(saw_call),
+        saw_request: Box::new(saw_request),
         streaming: Cell::new(false),
     });
     // The tools are not thread-safe, so every task runs on this thread.
@@ -162,6 +166,7 @@ impl<S: ChatService> Server<S> {
         };
         let id = id?;
         let params = &request["params"];
+        (self.saw_request)(method, params);
         let modern = method == "server/discover" || params["_meta"].get(VERSION_KEY).is_some();
         let answered = if self.mode == Mode::Bare && modern {
             self.handle_modern(&id, method, params, replies).await
@@ -247,7 +252,6 @@ impl<S: ChatService> Server<S> {
     /// A tool's result or failure is one text block of compact JSON; a
     /// failure also sets `isError`.
     async fn call_tool(&self, params: &Value) -> Result<Value, RpcError> {
-        (self.saw_call)(params);
         let Some(name) = params["name"].as_str() else {
             return Err(rpc_error(INVALID_PARAMS, "tools/call needs a tool name."));
         };

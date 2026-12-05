@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use std::{fs, io};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use switchboard::{install, session, update};
+use switchboard::{acp, install, session, update};
 
 static VERSION: LazyLock<String> = LazyLock::new(|| update::version(update::RELEASE_TAG));
 
@@ -25,6 +25,18 @@ enum Command {
     Uninstall { agent: Agent },
     /// Replace this binary with the latest release.
     Update,
+    /// Start an ACP agent in this folder and prompt it with incoming messages.
+    Acp {
+        /// A first prompt, sent once the agent has switchboard's tools.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// The agent's command, such as `opencode acp`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Relay an ACP agent's MCP connection to `switchboard acp`.
+    #[command(hide = true)]
+    AcpRelay { socket: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -54,6 +66,14 @@ fn main() -> ExitCode {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
         Command::Update => self_update(),
+        Command::Acp { prompt, command } => std::env::current_dir().and_then(|folder| {
+            let home = std::env::home_dir().expect("a home folder");
+            run_session(session::acp(&folder, &home, &command, prompt.as_deref()))
+        }),
+        Command::AcpRelay { socket } => run_session(async move {
+            let relayed = acp::relay(&socket).await;
+            relayed.map_err(|e| format!("can't relay to {}: {e}", socket.display()))
+        }),
         Command::Mcp { agent: None } => mcp_bare(),
         Command::Mcp {
             agent: Some(Agent::Claude),
@@ -141,7 +161,10 @@ mod tests {
     fn help_lists_the_subcommands() {
         let cli = Cli::command();
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
-        assert_eq!(names, ["mcp", "install", "uninstall", "update"]);
+        assert_eq!(
+            names,
+            ["mcp", "install", "uninstall", "update", "acp", "acp-relay"]
+        );
     }
 
     #[test]
