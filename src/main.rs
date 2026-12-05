@@ -1,6 +1,8 @@
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use switchboard::install;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -26,13 +28,34 @@ enum Agent {
 }
 
 fn main() -> ExitCode {
-    let name = match Cli::parse().command {
-        Command::Mcp { .. } => "mcp",
-        Command::Install { .. } => "install",
-        Command::Uninstall { .. } => "uninstall",
+    let claude = Path::new("claude");
+    let done = match Cli::parse().command {
+        Command::Install {
+            agent: Agent::Claude,
+        } => std::env::current_exe().and_then(|switchboard| {
+            install::install_claude(claude, &switchboard, &claude_plugin())
+        }),
+        Command::Uninstall {
+            agent: Agent::Claude,
+        } => {
+            install::uninstall_claude(claude);
+            Ok(())
+        }
+        _ => Err(std::io::Error::other("not implemented yet")),
     };
-    eprintln!("switchboard {name}: not implemented yet");
-    ExitCode::FAILURE
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("switchboard: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Where `install claude` writes switchboard's Claude Code plugin.
+fn claude_plugin() -> PathBuf {
+    let home = std::env::home_dir().expect("a home folder");
+    home.join(".switchboard").join("claude-plugin")
 }
 
 #[cfg(test)]

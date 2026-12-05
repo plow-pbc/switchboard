@@ -5,6 +5,7 @@ pub mod agent;
 pub mod chat;
 pub mod config;
 pub mod error;
+pub mod install;
 pub mod linq;
 pub mod mcp;
 pub mod tools;
