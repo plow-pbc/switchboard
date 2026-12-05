@@ -1,10 +1,12 @@
 //! `switchboard install` and `uninstall`: register switchboard with an agent
 //! tool through that tool's own CLI, which edits its own config.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
+
+use crate::config;
 
 /// switchboard's Claude Code plugin, a marketplace of one plugin, as files
 /// relative to the folder it is written to.
@@ -37,7 +39,7 @@ const PLUGIN_UNINSTALL: &str = "plugin uninstall --scope local switchboard@switc
 /// binary, and `plugin` the folder to write the plugin to.
 pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::Result<()> {
     // Removed first so a reinstall points at this binary.
-    remove(&mut cli(claude, MCP_REMOVE))?;
+    remove_quietly(&mut cli(claude, MCP_REMOVE))?;
     let add = &mut cli(claude, "mcp add --scope local switchboard --");
     run(add.arg(switchboard).args(["mcp", "claude"]))?;
 
@@ -48,7 +50,7 @@ pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::R
     }
     // Claude Code installs its own copy of a plugin, so the old copy goes
     // first.
-    remove(&mut cli(claude, PLUGIN_UNINSTALL))?;
+    remove_quietly(&mut cli(claude, PLUGIN_UNINSTALL))?;
     run(cli(claude, "plugin marketplace add --scope local").arg(plugin))?;
     run(&mut cli(
         claude,
@@ -82,6 +84,21 @@ pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
     run(&mut cli(codex, "mcp remove switchboard"))
 }
 
+/// Write `switchboard.toml` in `folder` with Linq set up, unless the folder
+/// already has one, so the first session there can chat at once.
+pub fn create_config(folder: &Path) -> io::Result<()> {
+    let path = folder.join(config::FILE_NAME);
+    match File::create_new(&path) {
+        Ok(mut file) => {
+            file.write_all(b"[linq]\n")?;
+            println!("Created {} for Linq (iMessage).", path.display());
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// A command running `program` with `words`, separated by spaces. A path,
 /// which may hold a space, is added with `arg`.
 fn cli(program: &Path, words: &str) -> Command {
@@ -104,6 +121,13 @@ fn run(command: &mut Command) -> io::Result<()> {
 /// remove: only failing to start it is an error.
 fn remove(command: &mut Command) -> io::Result<()> {
     start(command).map(drop)
+}
+
+/// Run a removal that clears the way for an install, hiding its output: on
+/// a first install there is nothing to remove, and the CLI's complaint would
+/// read as a failure.
+fn remove_quietly(command: &mut Command) -> io::Result<()> {
+    remove(command.stdout(Stdio::null()).stderr(Stdio::null()))
 }
 
 fn start(command: &mut Command) -> io::Result<ExitStatus> {
