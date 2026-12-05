@@ -2,4 +2,5 @@
 //! service.
 
 mod fake;
+mod mcp;
 mod tools;

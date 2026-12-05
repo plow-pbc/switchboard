@@ -2,8 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 use switchboard::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page};
 use switchboard::error::{Code, ToolError};
@@ -12,6 +13,8 @@ pub struct FakeService {
     chats: RefCell<Vec<FakeChat>>,
     /// Returned by the next call of an action, instead of carrying it out.
     failure: RefCell<Option<ToolError>>,
+    /// The next call of an action waits until this is notified.
+    hold: RefCell<Option<Rc<Notify>>>,
     sent: Cell<usize>,
     inbound: mpsc::UnboundedSender<Inbound>,
     received: Mutex<mpsc::UnboundedReceiver<Inbound>>,
@@ -30,6 +33,7 @@ impl Default for FakeService {
         FakeService {
             chats: RefCell::default(),
             failure: RefCell::default(),
+            hold: RefCell::default(),
             sent: Cell::new(0),
             inbound,
             received: Mutex::new(received),
@@ -73,7 +77,20 @@ impl FakeService {
         *self.failure.borrow_mut() = Some(error);
     }
 
-    fn take_failure(&self) -> Result<(), ToolError> {
+    /// The next `list_chats`, `send`, `react` or `history` waits until the
+    /// returned `Notify` is notified.
+    pub fn hold_next_call(&self) -> Rc<Notify> {
+        let release = Rc::new(Notify::new());
+        *self.hold.borrow_mut() = Some(release.clone());
+        release
+    }
+
+    /// What every action does first: wait if held, fail if told to.
+    async fn start_call(&self) -> Result<(), ToolError> {
+        let hold = self.hold.borrow_mut().take();
+        if let Some(release) = hold {
+            release.notified().await;
+        }
         match self.failure.borrow_mut().take() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -121,7 +138,7 @@ fn history_page(messages: &[Message], page: &Page) -> Result<Listing<Message>, T
 
 impl ChatService for FakeService {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
-        self.take_failure()?;
+        self.start_call().await?;
         // The cursor is the number of chats already listed.
         let chats = self.chats.borrow();
         let start = match &page.cursor {
@@ -143,7 +160,7 @@ impl ChatService for FakeService {
         reply_to: Option<&str>,
         files: &[PathBuf],
     ) -> Result<String, ToolError> {
-        self.take_failure()?;
+        self.start_call().await?;
         self.with_chat(chat_id, |chat| {
             // Ids are unique within a chat, even next to pushed ones.
             let id = loop {
@@ -177,7 +194,7 @@ impl ChatService for FakeService {
         _emoji: &str,
         _remove: bool,
     ) -> Result<(), ToolError> {
-        self.take_failure()?;
+        self.start_call().await?;
         let found = self.with_chat(chat_id, |chat| {
             chat.messages.iter().any(|m| m.id == message_id)
         })?;
@@ -191,7 +208,7 @@ impl ChatService for FakeService {
     }
 
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
-        self.take_failure()?;
+        self.start_call().await?;
         self.with_chat(chat_id, |chat| history_page(&chat.messages, &page))?
     }
 
