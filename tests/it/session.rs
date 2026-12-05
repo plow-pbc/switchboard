@@ -1,10 +1,11 @@
 //! A whole session: the MCP server and delivery running together, from the
 //! fake chat service to a fake Claude Code plugin over the real socket; and
-//! the `switchboard mcp claude|codex` binary starting and stopping.
+//! the `switchboard mcp claude|codex|pi` binary starting and stopping.
 
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
@@ -13,15 +14,15 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use switchboard::agent::AgentTool;
 use switchboard::chat::Message;
-use switchboard::claude::{ClaudeCode, socket_path};
 use switchboard::config::{self, Config};
 use switchboard::mcp::POLLING_INSTRUCTIONS;
+use switchboard::plugin::{PluginSocket, socket_path};
 use switchboard::session::run;
 use switchboard::tools::Tools;
 
-use crate::claude::{Plugin, new_socket};
 use crate::fake::{FakeService, message};
 use crate::mcp::{Agent, connect};
+use crate::plugin::{Plugin, new_socket};
 
 /// Call a tool over MCP and return its JSON result.
 async fn call(agent: &mut Agent, name: &str, arguments: Value) -> Value {
@@ -50,7 +51,7 @@ async fn a_message_reaches_the_plugin_and_the_tools_show_joins() {
     let path = crate::config_file();
     let tools = Rc::new(Tools::new("linq", service, Config::load(&path).unwrap()));
     let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let claude = PluginSocket::listen(socket.clone()).unwrap();
     let plugin = Plugin::new(&socket);
     let (mut agent, input, output) = connect();
 
@@ -183,7 +184,7 @@ fn eventually(mut done: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn a_folder_without_a_config_serves_the_tools_and_stays_idle() {
-    for agent in [Some("claude"), Some("codex"), None] {
+    for agent in [Some("claude"), Some("codex"), Some("pi"), None] {
         let home = new_home(&format!("idle-{}", agent.unwrap_or("bare")));
         let (mut child, mut stdout) = start_switchboard(&home, agent, "/usr/bin:/bin");
 
@@ -268,7 +269,7 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
     let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
     assert_eq!(config, "[linq]\n", "the join is not saved");
     assert!(!home.join("ran").exists(), "the Linq CLI never ran");
-    assert!(!socket_path(&home, std::process::id()).exists(), "no wake");
+    assert!(!home.join(".switchboard").exists(), "no wake");
 }
 
 #[test]
@@ -303,29 +304,46 @@ fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
          trap 'touch \"$HOME/interrupted\"; exit 0' INT\n\
          echo 'Listening for events'\n\
          while true; do sleep 0.05; done\n";
-    let (home, path) = linq_home("sigterm", script);
-    let (mut child, mut stdout) = start_switchboard(&home, Some("claude"), &path);
-    // This test process is the Claude Code that started switchboard.
-    let socket = socket_path(&home, std::process::id());
-    assert!(
-        eventually(|| socket.exists()),
-        "the plugin's socket is served"
-    );
-    let join = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
-    let joined = request(&mut child, &mut stdout, join);
-    assert_eq!(joined["result"]["isError"], false, "{joined}");
+    for agent in ["claude", "pi"] {
+        let (home, path) = linq_home(&format!("sigterm-{agent}"), script);
+        let (mut child, mut stdout) = start_switchboard(&home, Some(agent), &path);
+        // This test process is the agent tool that started switchboard.
+        let socket = socket_path(&home, agent, std::process::id());
+        assert!(
+            eventually(|| socket.exists()),
+            "{agent}: the plugin's socket is served"
+        );
+        assert_eq!(ack(&socket), "HTTP/1.1 204 No Content\r\n", "{agent}");
+        let run = fs::read_dir(socket.parent().unwrap()).unwrap();
+        assert_eq!(run.count(), 1, "{agent}: one socket, its own");
+        let join = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
+        let joined = request(&mut child, &mut stdout, join);
+        assert_eq!(joined["result"]["isError"], false, "{agent}: {joined}");
 
-    // Claude Code may still hold switchboard's stdin open when it signals it.
-    let stdin = child.stdin.take();
-    let pid = child.id().to_string();
-    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
-    assert!(
-        eventually(|| child.try_wait().unwrap().is_some()),
-        "it exits"
-    );
-    assert!(child.wait().unwrap().success());
-    drop(stdin);
-    assert!(eventually(|| home.join("interrupted").exists()));
-    assert!(!socket.exists());
+        // The agent tool may still hold switchboard's stdin open when it
+        // signals it.
+        let stdin = child.stdin.take();
+        let pid = child.id().to_string();
+        Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(
+            eventually(|| child.try_wait().unwrap().is_some()),
+            "it exits"
+        );
+        assert!(child.wait().unwrap().success());
+        drop(stdin);
+        assert!(eventually(|| home.join("interrupted").exists()));
+        assert!(!socket.exists());
+    }
+}
+
+/// Acknowledge a wake on `socket` as a plugin does, returning the status
+/// line of the answer.
+fn ack(socket: &Path) -> String {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    let request = "POST /ack HTTP/1.1\r\nHost: switchboard\r\nContent-Length: 6\r\n\r\nwake-1";
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).unwrap();
+    status
 }

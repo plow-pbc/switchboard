@@ -1,6 +1,7 @@
-//! The Claude Code agent tool. switchboard's plugin in the Claude Code session
-//! takes each wake over HTTP on a Unix socket, submits it as a prompt, and
-//! acknowledges it once the prompt's turn has started:
+//! An agent tool woken through switchboard's plugin in its session: the
+//! Claude Code plugin or the Pi extension. The plugin takes each wake over
+//! HTTP on a Unix socket, hands it to its session, and acknowledges it once
+//! the session has taken it:
 //!
 //! - `GET /next` waits up to 20 seconds for a wake, then answers
 //!   `200 {"id", "text"}`, or `204` when there is none.
@@ -46,25 +47,25 @@ struct Wake {
     taken: bool,
 }
 
-/// Serves the plugin of one Claude Code session, one wake at a time.
-pub struct ClaudeCode {
+/// Serves the plugin of one agent session, one wake at a time.
+pub struct PluginSocket {
     offer: Offer,
     socket: PathBuf,
     server: JoinHandle<()>,
 }
 
-/// Where switchboard and the plugin of the Claude Code process `claude_pid`
-/// meet: `~/.switchboard/run/claude-<pid>.sock`. The plugin builds the same
-/// path from its session's `CLAUDE_PID`.
-pub fn socket_path(home: &Path, claude_pid: u32) -> PathBuf {
+/// Where switchboard and the plugin in the process `pid` of the agent tool
+/// `agent` meet: `~/.switchboard/run/<agent>-<pid>.sock`. The plugin builds
+/// the same path from its session's process id.
+pub fn socket_path(home: &Path, agent: &str, pid: u32) -> PathBuf {
     home.join(".switchboard")
         .join("run")
-        .join(format!("claude-{claude_pid}.sock"))
+        .join(format!("{agent}-{pid}.sock"))
 }
 
-impl ClaudeCode {
+impl PluginSocket {
     /// Serve on `socket` (see `agent::listen`).
-    pub fn listen(socket: PathBuf) -> io::Result<ClaudeCode> {
+    pub fn listen(socket: PathBuf) -> io::Result<PluginSocket> {
         let listener = agent::listen(&socket)?;
 
         let offer: Offer = watch::channel(None).0;
@@ -75,7 +76,7 @@ impl ClaudeCode {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(ClaudeCode {
+        Ok(PluginSocket {
             offer,
             socket,
             server,
@@ -83,7 +84,7 @@ impl ClaudeCode {
     }
 }
 
-impl AgentTool for ClaudeCode {
+impl AgentTool for PluginSocket {
     /// Offer the wake and wait for the plugin to acknowledge it, or withdraw
     /// it if no plugin takes it in time. Once taken it may wait long for its
     /// ack: the session may be busy with a turn. The caller delivers one wake
@@ -98,7 +99,7 @@ impl AgentTool for ClaudeCode {
         if tokio::time::timeout(UNTAKEN, take).await.is_err() {
             self.offer.send_replace(None);
             eprintln!(
-                "switchboard: no Claude Code plugin took a wake within {}s; is switchboard's plugin enabled in this folder?",
+                "switchboard: no plugin picked up a message within {}s; is switchboard installed for this agent here?",
                 UNTAKEN.as_secs()
             );
             return false;
@@ -108,7 +109,7 @@ impl AgentTool for ClaudeCode {
     }
 }
 
-impl Drop for ClaudeCode {
+impl Drop for PluginSocket {
     fn drop(&mut self) {
         self.server.abort();
         let _ = fs::remove_file(&self.socket);
@@ -149,29 +150,29 @@ async fn ack(State(offer): State<Offer>, id: String) -> StatusCode {
 mod tests {
     use super::*;
 
-    fn claude(name: &str) -> ClaudeCode {
+    fn agent(name: &str) -> PluginSocket {
         let folder = format!("sb-{}-{name}", std::process::id());
-        ClaudeCode::listen(std::env::temp_dir().join(folder).join("claude.sock")).unwrap()
+        PluginSocket::listen(std::env::temp_dir().join(folder).join("agent.sock")).unwrap()
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_wake_no_plugin_takes_is_withdrawn() {
-        let claude = claude("untaken");
-        assert!(!claude.deliver("wake").await);
-        assert!(claude.offer.borrow().is_none());
+        let agent = agent("untaken");
+        assert!(!agent.deliver("wake").await);
+        assert!(agent.offer.borrow().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_taken_wake_waits_for_its_ack_past_the_limit() {
         // The session is busy with a long turn before it starts the wake's.
-        let claude = claude("taken");
+        let agent = agent("taken");
         let session = async {
-            next(State(claude.offer.clone())).await;
-            let id = claude.offer.borrow().as_ref().unwrap().id.clone();
+            next(State(agent.offer.clone())).await;
+            let id = agent.offer.borrow().as_ref().unwrap().id.clone();
             tokio::time::sleep(UNTAKEN * 10).await;
-            ack(State(claude.offer.clone()), id).await;
+            ack(State(agent.offer.clone()), id).await;
         };
-        let (delivered, ()) = tokio::join!(claude.deliver("wake"), session);
+        let (delivered, ()) = tokio::join!(agent.deliver("wake"), session);
         assert!(delivered);
     }
 }

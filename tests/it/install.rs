@@ -1,10 +1,12 @@
-//! `install` and `uninstall`, against fake Claude Code and Codex CLIs.
+//! `install` and `uninstall`, against fake Claude Code, Codex and Pi CLIs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use switchboard::install::{install_claude, install_codex, uninstall_claude, uninstall_codex};
+use switchboard::install::{
+    install_claude, install_codex, install_pi, uninstall_claude, uninstall_codex, uninstall_pi,
+};
 
 /// A folder of its own holding a fake `claude` that records each command it
 /// is given in `calls.log`. Removing what isn't there fails with a complaint,
@@ -120,8 +122,32 @@ fn a_failing_codex_cli_fails_the_install() {
 }
 
 #[test]
+fn pi_install_writes_the_extension_and_installs_it_for_the_user() {
+    let (pi, folder) = fake_codex("pi", 0);
+    let extension = folder.join("pi/switchboard.ts");
+    install_pi(&pi, Path::new("/bin/switchboard"), &extension).unwrap();
+    uninstall_pi(&pi, &extension).unwrap();
+    let extension_path = extension.display();
+    let expected = format!("install {extension_path}\nremove {extension_path}\n");
+    assert_eq!(calls(&folder), expected);
+    let written = fs::read_to_string(&extension).unwrap();
+    assert!(written.contains("const SWITCHBOARD = \"/bin/switchboard\"\n"));
+    assert!(written.contains("args: ['mcp', 'pi']"));
+}
+
+#[test]
+fn a_failing_pi_cli_fails_the_install_but_not_the_uninstall() {
+    // Pi's CLI fails to remove what isn't installed.
+    let (pi, folder) = fake_codex("failed-pi", 1);
+    let extension = folder.join("pi/switchboard.ts");
+    let error = install_pi(&pi, Path::new("/bin/switchboard"), &extension).unwrap_err();
+    assert!(error.to_string().contains(r#""install""#), "{error}");
+    uninstall_pi(&pi, &extension).unwrap();
+}
+
+#[test]
 fn uninstall_fails_when_the_agent_cli_cannot_run() {
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "pi"] {
         let uninstall = Command::new(env!("CARGO_BIN_EXE_switchboard"))
             .args(["uninstall", agent])
             .env("PATH", "")

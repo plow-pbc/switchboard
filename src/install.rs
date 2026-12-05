@@ -28,6 +28,15 @@ const CLAUDE_PLUGIN: [(&str, &str); 3] = [
     ),
 ];
 
+/// switchboard's Pi extension. It is written with this binary's path filled
+/// in: see `extension_for`.
+const PI_EXTENSION: &str = include_str!("../plugin/pi/switchboard.ts");
+/// The line of the extension naming the binary that serves its MCP server.
+const PI_COMMAND: &str = "const SWITCHBOARD = 'switchboard'";
+/// Installing or removing an extension reaches running Pi sessions only once
+/// they reload.
+const PI_RELOAD: &str = "Run /reload in open Pi sessions to apply.";
+
 /// Removes the MCP server earlier versions registered on their own. Claude
 /// Code files a local-scope server under the folder's git repository, so it
 /// showed up in every worktree; the plugin is enabled for one folder only.
@@ -78,6 +87,33 @@ pub fn install_codex(codex: &Path, switchboard: &Path) -> io::Result<()> {
 /// there is nothing to remove.
 pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
     run(&mut cli(codex, "mcp remove switchboard"))
+}
+
+/// Install switchboard's Pi extension, which carries its MCP server, for
+/// every folder of this user: it wakes Pi only in a folder with a
+/// `switchboard.toml`. (A project install would write this home's path into
+/// the project's `.pi/settings.json`.) Installing again replaces it. `pi` is
+/// the Pi CLI to run, `switchboard` this binary, and `extension` the file to
+/// write the extension to.
+pub fn install_pi(pi: &Path, switchboard: &Path, extension: &Path) -> io::Result<()> {
+    write_file(extension, &extension_for(switchboard))?;
+    run(cli(pi, "install").arg(extension))?;
+    println!("{PI_RELOAD}");
+    Ok(())
+}
+
+/// Remove switchboard's Pi extension, and with it its MCP server.
+pub fn uninstall_pi(pi: &Path, extension: &Path) -> io::Result<()> {
+    remove(cli(pi, "remove").arg(extension))?;
+    println!("{PI_RELOAD}");
+    Ok(())
+}
+
+/// The Pi extension, its MCP server started as `switchboard`. A JSON string
+/// is a JavaScript string too.
+fn extension_for(switchboard: &Path) -> String {
+    let command = serde_json::to_string(&switchboard.to_string_lossy()).expect("a string is JSON");
+    PI_EXTENSION.replacen(PI_COMMAND, &format!("const SWITCHBOARD = {command}"), 1)
 }
 
 /// The plugin's manifest, its MCP server started as `switchboard`.

@@ -2,13 +2,13 @@
 //! service and the helpers below.
 
 mod acp;
-mod claude;
 mod delivery;
 mod events;
 mod fake;
 mod install;
 mod installer;
 mod mcp;
+mod plugin;
 mod session;
 mod tools;
 mod update;
