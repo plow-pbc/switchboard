@@ -80,6 +80,18 @@ Clients that support MCP Events (such as OpenCode automations) can subscribe to
 `message.received` on bare `switchboard mcp` to start a turn when a text
 arrives. Events carry ids only; the agent reads the message with `history`.
 
+## ACP agents
+
+From a folder with `[linq]` in `switchboard.toml` (after `linq login`,
+`echo "[linq]" > switchboard.toml`), start an ACP agent (tested: `opencode acp`)
+with `switchboard acp [--prompt TEXT] -- <agent command…>`.
+
+switchboard starts its own session (it can't attach to one you already have
+open), gives the agent its tools, sends the optional `--prompt` (e.g. to join a
+chat), then sends each new text in a joined chat as a prompt, one at a time;
+the agent replies with `send`. Permission requests are declined, so allow
+switchboard's tools in the agent's own settings. Ctrl-C stops both.
+
 ## Tools
 
 Every chat service exposes the same six MCP tools:
