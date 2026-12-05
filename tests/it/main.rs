@@ -2,6 +2,7 @@
 //! service and the helpers below.
 
 mod fake;
+mod install;
 mod mcp;
 mod tools;
 
