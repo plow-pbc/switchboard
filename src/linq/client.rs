@@ -494,7 +494,7 @@ pub(crate) mod tests {
                 (fake.send_status, sent)
             }
             ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
-            ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page()),
+            ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             _ => (StatusCode::OK, json!({})),
         };
@@ -530,7 +530,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn messages_page() -> Value {
+    fn messages_page(url: &str) -> Value {
         json!({
             "messages": [
                 {
@@ -547,7 +547,7 @@ pub(crate) mod tests {
                     "chat_id": "chat-123",
                     "is_from_me": false,
                     "from_handle": {"handle": "+15555550100", "is_me": false},
-                    "parts": [{"type": "media", "url": "https://cdn.example.com/photo.jpg", "filename": "photo.jpg"}],
+                    "parts": [{"type": "media", "url": format!("{url}/cdn/photo.jpg"), "filename": "photo.jpg"}],
                     "sent_at": null,
                     "created_at": "2026-12-04T18:02:11Z",
                 },
@@ -823,7 +823,7 @@ pub(crate) mod tests {
                     text: String::new(),
                     reply_to: None,
                     files: vec![RemoteFile {
-                        url: "https://cdn.example.com/photo.jpg".into(),
+                        url: format!("{}/cdn/photo.jpg", linq.url),
                         filename: "photo.jpg".into(),
                     }],
                 },
