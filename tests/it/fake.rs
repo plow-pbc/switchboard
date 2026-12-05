@@ -16,6 +16,8 @@ pub struct FakeService {
     /// The next call of an action waits until this is notified.
     hold: RefCell<Option<Rc<Notify>>>,
     sent: Cell<usize>,
+    /// How many times `list_chats`, `send`, `react` or `history` was called.
+    calls: Cell<usize>,
     inbound: mpsc::UnboundedSender<Inbound>,
     received: Mutex<mpsc::UnboundedReceiver<Inbound>>,
 }
@@ -35,6 +37,7 @@ impl Default for FakeService {
             failure: RefCell::default(),
             hold: RefCell::default(),
             sent: Cell::new(0),
+            calls: Cell::new(0),
             inbound,
             received: Mutex::new(received),
         }
@@ -85,8 +88,15 @@ impl FakeService {
         release
     }
 
-    /// What every action does first: wait if held, fail if told to.
+    /// How many times `list_chats`, `send`, `react` or `history` was called.
+    pub fn calls(&self) -> usize {
+        self.calls.get()
+    }
+
+    /// What every action does first: count the call, wait if held, fail if
+    /// told to.
     async fn start_call(&self) -> Result<(), ToolError> {
+        self.calls.set(self.calls.get() + 1);
         let hold = self.hold.borrow_mut().take();
         if let Some(release) = hold {
             release.notified().await;
