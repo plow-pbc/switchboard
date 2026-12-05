@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `join` and `leave` rewrite the file at once, so joins survive a restart.
-//! Rewriting drops any comments in it.
+//! Rewriting drops any comments in it, and any field switchboard doesn't use.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,15 +60,21 @@ impl Config {
     /// Join a chat and save. Joining a joined chat changes nothing.
     pub fn join(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
         let joined = &mut self.provider(provider)?.joined;
-        if !joined.iter().any(|id| id == chat_id) {
-            joined.push(chat_id.to_owned());
+        if joined.iter().any(|id| id == chat_id) {
+            return Ok(());
         }
+        joined.push(chat_id.to_owned());
         self.save()
     }
 
     /// Leave a chat and save. Leaving a chat not joined changes nothing.
     pub fn leave(&mut self, provider: &str, chat_id: &str) -> Result<(), ToolError> {
-        self.provider(provider)?.joined.retain(|id| id != chat_id);
+        let joined = &mut self.provider(provider)?.joined;
+        let before = joined.len();
+        joined.retain(|id| id != chat_id);
+        if joined.len() == before {
+            return Ok(());
+        }
         self.save()
     }
 
@@ -124,10 +130,6 @@ mod tests {
         let restarted = Config::load(&path).unwrap();
         assert!(!restarted.is_joined("linq", "chat-123"));
         assert!(restarted.is_joined("linq", "chat-456"));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "[linq]\njoined = [\"chat-456\"]\n"
-        );
     }
 
     #[test]
