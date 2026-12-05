@@ -62,6 +62,22 @@ pub fn uninstall_claude(claude: &Path) {
     );
 }
 
+/// Register switchboard's MCP server with Codex for every folder of this
+/// user, which is the only scope Codex's CLI offers. Adding replaces an entry
+/// already there. `codex` is the Codex CLI to run and `switchboard` this
+/// binary.
+pub fn install_codex(codex: &Path, switchboard: &Path) -> io::Result<()> {
+    let mut add = Command::new(codex);
+    add.args(["mcp", "add", "switchboard", "--"]);
+    check(add.arg(switchboard).args(["mcp", "codex"]))
+}
+
+/// Remove switchboard's MCP server from Codex. Codex's CLI succeeds when
+/// there is nothing to remove.
+pub fn uninstall_codex(codex: &Path) -> io::Result<()> {
+    run(codex, "mcp remove switchboard")
+}
+
 /// Run `program` with `args`, a list of words separated by spaces.
 fn run(program: &Path, args: &str) -> io::Result<()> {
     check(Command::new(program).args(args.split(' ')))

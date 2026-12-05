@@ -1,10 +1,10 @@
-//! `install claude` and `uninstall claude`, against a fake Claude Code CLI.
+//! `install` and `uninstall`, against fake Claude Code and Codex CLIs.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use switchboard::install::{install_claude, uninstall_claude};
+use switchboard::install::{install_claude, install_codex, uninstall_claude, uninstall_codex};
 
 /// A folder of its own holding a fake `claude` that records each command it
 /// is given in `calls.log`. Removing what isn't there fails, as the real CLI
@@ -74,4 +74,36 @@ fn uninstall_removes_both_even_when_one_is_missing() {
          plugin uninstall -s local switchboard@switchboard\n\
          plugin marketplace remove --scope local switchboard\n"
     );
+}
+
+/// A folder of its own holding a fake `codex` that records each command it
+/// is given in `calls.log` and exits with `status`.
+fn fake_codex(test: &str, status: u8) -> (PathBuf, PathBuf) {
+    let (codex, folder) = fake_claude(test);
+    let log = folder.join("calls.log");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> {}\nexit {status}\n",
+        log.display()
+    );
+    fs::write(&codex, script).unwrap();
+    (codex, folder)
+}
+
+#[test]
+fn codex_install_and_uninstall_go_through_its_cli() {
+    let (codex, folder) = fake_codex("codex", 0);
+    install_codex(&codex, Path::new("/bin/switchboard")).unwrap();
+    uninstall_codex(&codex).unwrap();
+    assert_eq!(
+        calls(&folder),
+        "mcp add switchboard -- /bin/switchboard mcp codex\n\
+         mcp remove switchboard\n"
+    );
+}
+
+#[test]
+fn a_failing_codex_cli_fails_the_install() {
+    let (codex, _) = fake_codex("failed-codex", 1);
+    let error = install_codex(&codex, Path::new("/bin/switchboard")).unwrap_err();
+    assert!(error.to_string().contains("mcp add switchboard"), "{error}");
 }
