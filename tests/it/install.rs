@@ -7,13 +7,13 @@ use std::process::Command;
 use switchboard::install::{install_claude, install_codex, uninstall_claude, uninstall_codex};
 
 /// A folder of its own holding a fake `claude` that records each command it
-/// is given in `calls.log`. Removing what isn't there fails, as the real CLI
-/// does on a first install.
+/// is given in `calls.log`. Removing what isn't there fails with a complaint,
+/// as the real CLI does on a first install.
 fn fake_claude(test: &str) -> (PathBuf, PathBuf) {
     let folder = std::env::temp_dir().join(format!("switchboard-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
-    let script = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") exit 1;; esac\n";
+    let script = "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\ncase \"$1 $2\" in \"mcp remove\"|\"plugin uninstall\") echo \"✘ not installed\"; echo \"✘ not installed\" >&2; exit 1;; esac\n";
     let claude = folder.join("claude");
     write_script(&claude, script);
     (claude, folder)
@@ -132,7 +132,7 @@ fn uninstall_fails_when_the_agent_cli_cannot_run() {
 }
 
 #[test]
-fn install_creates_switchboard_toml_once() {
+fn install_creates_switchboard_toml_once_and_quietly() {
     let (_, folder) = fake_claude("config");
     let work = folder.join("work");
     fs::create_dir_all(&work).unwrap();
@@ -146,7 +146,10 @@ fn install_creates_switchboard_toml_once() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!format!("{stdout}{stderr}").contains("not installed"));
+        stdout
     };
     let config = work.join("switchboard.toml");
 

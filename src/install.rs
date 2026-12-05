@@ -38,9 +38,8 @@ const PLUGIN_UNINSTALL: &str = "plugin uninstall --scope local switchboard@switc
 /// current folder. `claude` is the Claude Code CLI to run, `switchboard` this
 /// binary, and `plugin` the folder to write the plugin to.
 pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::Result<()> {
-    // Removed first so a reinstall points at this binary. On a first
-    // install there is nothing to remove, so the CLI's complaint is hidden.
-    remove(cli(claude, MCP_REMOVE).stderr(Stdio::null()))?;
+    // Removed first so a reinstall points at this binary.
+    remove_quietly(&mut cli(claude, MCP_REMOVE))?;
     let add = &mut cli(claude, "mcp add --scope local switchboard --");
     run(add.arg(switchboard).args(["mcp", "claude"]))?;
 
@@ -51,7 +50,7 @@ pub fn install_claude(claude: &Path, switchboard: &Path, plugin: &Path) -> io::R
     }
     // Claude Code installs its own copy of a plugin, so the old copy goes
     // first.
-    remove(cli(claude, PLUGIN_UNINSTALL).stderr(Stdio::null()))?;
+    remove_quietly(&mut cli(claude, PLUGIN_UNINSTALL))?;
     run(cli(claude, "plugin marketplace add --scope local").arg(plugin))?;
     run(&mut cli(
         claude,
@@ -122,6 +121,13 @@ fn run(command: &mut Command) -> io::Result<()> {
 /// remove: only failing to start it is an error.
 fn remove(command: &mut Command) -> io::Result<()> {
     start(command).map(drop)
+}
+
+/// Run a removal that clears the way for an install, hiding its output: on
+/// a first install there is nothing to remove, and the CLI's complaint would
+/// read as a failure.
+fn remove_quietly(command: &mut Command) -> io::Result<()> {
+    remove(command.stdout(Stdio::null()).stderr(Stdio::null()))
 }
 
 fn start(command: &mut Command) -> io::Result<ExitStatus> {
