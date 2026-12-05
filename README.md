@@ -79,8 +79,9 @@ Nothing is pushed into the session in this mode: the agent joins a chat, calls
 A client that supports MCP Events (protocol 2026-07-28; for example an OpenCode
 automation or fast-agent) can subscribe to `message.received` instead. Each
 event names a new message from someone else in a joined chat by `provider`,
-`chat_id` and `message_id`, without its text: the agent reads it with `history`
-on that chat (without `after`, since the newest messages include it). The
+`chat_id` and `message_id`, without its text: the agent finds that
+`message_id` with `history` on that chat (without `after`), following
+`next_cursor` if it isn't on the newest page. The
 stream checks joined chats every five seconds while it is open; a message that
 arrives while no stream is open is found with `history`.
 

@@ -3,6 +3,7 @@
 //! and heartbeats come at once.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use switchboard::chat::Message;
@@ -182,4 +183,54 @@ async fn a_folder_without_a_chat_service_lists_no_events() {
     };
     let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_| {}), client);
     served.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_later_in_the_second_of_the_join_is_an_event() {
+    with_server_in(Mode::Bare, two_chats(), async |mut agent, tools| {
+        agent.write(&open_stream("s")).await;
+        notification(&mut agent, "s").await;
+        join(&mut agent, "chat-456").await;
+        let joined = tools
+            .config()
+            .borrow()
+            .joined_at("linq", "chat-456")
+            .unwrap()
+            .to_owned();
+        // Half a second after the whole-second join time.
+        let sent = joined.replace('Z', ".5Z");
+        tools.service().push(
+            "chat-456",
+            Message {
+                sent,
+                ..message("first", "hi")
+            },
+        );
+        let event = notification(&mut agent, "s").await;
+        assert_eq!(event["params"]["eventId"], "linq:chat-456:first");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_left_while_its_history_is_read_sends_no_event() {
+    with_server_in(Mode::Bare, two_chats(), async |mut agent, tools| {
+        join(&mut agent, "chat-123").await;
+        agent.write(&open_stream("s")).await;
+        notification(&mut agent, "s").await;
+        let service = tools.service();
+        let calls = service.calls();
+        let release = service.hold_next_call();
+        service.push("chat-123", from_them("new"));
+        while service.calls() == calls {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let leave =
+            json!({"name": "leave", "arguments": {"provider": "linq", "chat_id": "chat-123"}});
+        agent.request("tools/call", modern(leave)).await;
+        release.notify_one();
+        let next = notification(&mut agent, "s").await;
+        assert_eq!(next["method"], "notifications/events/heartbeat");
+    })
+    .await;
 }

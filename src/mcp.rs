@@ -31,7 +31,7 @@ pub const INSTRUCTIONS: &str = "switchboard gives this session chat channels (pr
 pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Messages aren't pushed here: find a chat with list_chats, join it, send, and poll replies with history using after (your last message_id). Keep messages brief, like texts. Never repeat an outcome_unknown error without checking history first.";
 
 /// What a 2026-07-28 client is told: its client may wake it with events.
-pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Find a chat with list_chats, join it, and answer with send. A message.received event names a new message in a joined chat by ids only: read it with history on that chat (without after). Without events, poll replies with history using after (your last message_id). Keep messages brief, like texts. Never repeat an outcome_unknown error without checking history first.";
+pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Find a chat with list_chats, join it, and answer with send. A message.received event names a new message in a joined chat by ids only: find its message_id with history on that chat (without after), following next_cursor if it isn't on the first page. Without events, poll replies with history using after (your last message_id). Keep messages brief, like texts. Never repeat an outcome_unknown error without checking history first.";
 
 /// The versions with an `initialize` handshake, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::chat::{ChatService, Message, Page};
+use crate::chat::{ChatService, Message, Page, instant};
 use crate::error::Code;
 use crate::mcp::{INVALID_PARAMS, RpcError};
 use crate::tools::Tools;
@@ -119,6 +119,9 @@ pub async fn stream<S: ChatService>(
     loop {
         ticks.tick().await;
         for (chat_id, message) in new_messages(tools, &mut newest).await {
+            if !wakes(tools, &chat_id, &message) {
+                continue;
+            }
             notify(
                 "notifications/events/event",
                 event(tools.provider(), &chat_id, &message),
@@ -149,30 +152,25 @@ impl Drop for Open<'_> {
     }
 }
 
-/// The messages that wake the agent, oldest first, among those that
-/// arrived in joined chats since the newest one seen in each (by chat id in
-/// `newest`). The rule is delivery's: from someone else, and sent no
-/// earlier than the chat was joined.
+/// The messages that arrived in joined chats since the newest one seen in
+/// each (by chat id in `newest`), oldest first.
 async fn new_messages<S: ChatService>(
     tools: &Tools<S>,
     newest: &mut HashMap<String, String>,
 ) -> Vec<(String, Message)> {
-    let joined: Vec<(String, String)> = {
-        let config = tools.config().borrow();
-        let provider = tools.provider();
-        // A chat added to switchboard.toml by hand has no join time.
-        let since = |chat_id| config.joined_at(provider, chat_id).unwrap_or("").to_owned();
-        let chats = config.joined_chats(provider);
-        chats.iter().map(|id| (id.clone(), since(id))).collect()
-    };
-    newest.retain(|chat_id, _| joined.iter().any(|(id, _)| id == chat_id));
+    let joined = tools
+        .config()
+        .borrow()
+        .joined_chats(tools.provider())
+        .to_vec();
+    newest.retain(|chat_id, _| joined.contains(chat_id));
     let mut found = Vec::new();
-    for (chat_id, since) in joined {
+    for chat_id in joined {
         let service = tools.service();
         let read = match newest.get(&chat_id) {
             Some(last) => service.history_after(&chat_id, last, PER_POLL).await,
-            // A chat joined since the last poll: its latest page, which the
-            // rule below trims to what came since the join.
+            // A chat joined since the last poll: its latest page, which
+            // `wakes` trims to what came since the join.
             None => {
                 let page = Page {
                     limit: PER_POLL,
@@ -194,12 +192,28 @@ async fn new_messages<S: ChatService>(
         if let Some(last) = messages.last() {
             newest.insert(chat_id.clone(), last.id.clone());
         }
-        let wakes = |message: &Message| message.from != "me" && message.sent >= since;
-        let new = messages.into_iter().filter(wakes);
-        found.extend(new.map(|message| (chat_id.clone(), message)));
+        found.extend(
+            messages
+                .into_iter()
+                .map(|message| (chat_id.clone(), message)),
+        );
     }
-    found.sort_by(|(_, a), (_, b)| a.sent.cmp(&b.sent));
+    found.sort_by_key(|(_, message)| instant(&message.sent));
     found
+}
+
+/// Delivery's rule, checked just before the event is sent, since the chat
+/// may have been left or joined again while history was read: the chat is
+/// joined, and the message is from someone else, sent no earlier than the
+/// join. A chat added to `switchboard.toml` by hand has no join time.
+fn wakes<S: ChatService>(tools: &Tools<S>, chat_id: &str, message: &Message) -> bool {
+    let config = tools.config().borrow();
+    let provider = tools.provider();
+    let since_join = match config.joined_at(provider, chat_id) {
+        Some(joined) => instant(&message.sent) >= instant(joined),
+        None => true,
+    };
+    config.is_joined(provider, chat_id) && message.from != "me" && since_join
 }
 
 /// One `message.received` occurrence. A message id is unique only within
