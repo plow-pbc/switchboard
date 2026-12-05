@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use tokio::sync::{Mutex, mpsc};
 
-use crate::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page};
-use crate::error::{Code, ToolError};
+use switchboard::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page};
+use switchboard::error::{Code, ToolError};
 
 pub struct FakeService {
     chats: RefCell<Vec<FakeChat>>,
@@ -19,8 +19,17 @@ pub struct FakeService {
 
 struct FakeChat {
     chat: Chat,
-    /// Oldest first.
+    /// Oldest first by `sent`. The fake's timestamps all share one RFC 3339
+    /// form (UTC, whole seconds), so they sort correctly as strings.
     messages: Vec<Message>,
+}
+
+impl FakeChat {
+    /// Add a message in time order, after any sent at the same moment.
+    fn insert(&mut self, message: Message) {
+        let at = self.messages.partition_point(|m| m.sent <= message.sent);
+        self.messages.insert(at, message);
+    }
 }
 
 impl Default for FakeService {
@@ -56,12 +65,8 @@ impl FakeService {
     /// A message arrives in `chat_id`: it joins the chat's history and comes
     /// out of `receive`.
     pub fn push(&self, chat_id: &str, message: Message) {
-        let mut chats = self.chats.borrow_mut();
-        let chat = chats
-            .iter_mut()
-            .find(|c| c.chat.id == chat_id)
+        self.with_chat(chat_id, |chat| chat.insert(message.clone()))
             .expect("push into a chat added with add_chat");
-        chat.messages.push(message.clone());
         let arrived = Inbound::Message {
             chat_id: chat_id.to_owned(),
             message,
@@ -100,25 +105,41 @@ impl FakeService {
     }
 }
 
-/// The fake's cursors are counts of items already returned.
-fn skipped(page: &Page) -> Result<usize, ToolError> {
-    match &page.cursor {
-        None => Ok(0),
-        Some(cursor) => cursor.parse().map_err(|_| {
-            ToolError::new(Code::InvalidArgument, format!("Unknown cursor {cursor}."))
-        }),
-    }
+fn unknown_cursor(cursor: &str) -> ToolError {
+    ToolError::new(Code::InvalidArgument, format!("Unknown cursor {cursor}."))
+}
+
+/// A page of history ending just before the message the cursor names (the
+/// oldest one the previous page returned), so messages arriving meanwhile
+/// don't shift it.
+fn history_page(messages: &[Message], page: &Page) -> Result<Listing<Message>, ToolError> {
+    let end = match &page.cursor {
+        None => messages.len(),
+        Some(cursor) => messages
+            .iter()
+            .position(|m| &m.id == cursor)
+            .ok_or_else(|| unknown_cursor(cursor))?,
+    };
+    let start = end.saturating_sub(page.limit);
+    Ok(Listing {
+        items: messages[start..end].to_vec(),
+        next_cursor: (start > 0).then(|| messages[start].id.clone()),
+    })
 }
 
 impl ChatService for FakeService {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
         self.take_failure()?;
-        let start = skipped(&page)?;
+        // The cursor is the number of chats already listed.
         let chats = self.chats.borrow();
-        let end = chats.len().min(start + page.limit);
-        let items = chats.get(start..end).unwrap_or_default();
+        let start = match &page.cursor {
+            None => 0,
+            Some(cursor) => cursor.parse().map_err(|_| unknown_cursor(cursor))?,
+        }
+        .min(chats.len());
+        let end = start + page.limit.min(chats.len() - start);
         Ok(Listing {
-            items: items.iter().map(|c| c.chat.clone()).collect(),
+            items: chats[start..end].iter().map(|c| c.chat.clone()).collect(),
             next_cursor: (end < chats.len()).then(|| end.to_string()),
         })
     }
@@ -132,15 +153,18 @@ impl ChatService for FakeService {
     ) -> Result<String, ToolError> {
         self.take_failure()?;
         let id = format!("sent-{}", self.sent.get() + 1);
+        // Sent "now": no earlier than the chat's newest message.
+        let newest =
+            self.with_chat(chat_id, |chat| chat.messages.last().map(|m| m.sent.clone()))?;
         let message = Message {
             id: id.clone(),
             from: "me".to_owned(),
-            sent: "2026-12-04T18:00:00Z".to_owned(),
+            sent: newest.unwrap_or_else(|| "2026-12-04T18:00:00Z".to_owned()),
             text: text.unwrap_or_default().to_owned(),
             reply_to: reply_to.map(str::to_owned),
             files: files.iter().cloned().map(Attachment::Downloaded).collect(),
         };
-        self.with_chat(chat_id, |chat| chat.messages.push(message))?;
+        self.with_chat(chat_id, |chat| chat.insert(message))?;
         self.sent.set(self.sent.get() + 1);
         Ok(id)
     }
@@ -167,15 +191,7 @@ impl ChatService for FakeService {
 
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
         self.take_failure()?;
-        let skip = skipped(&page)?;
-        self.with_chat(chat_id, |chat| {
-            let end = chat.messages.len().saturating_sub(skip);
-            let start = end.saturating_sub(page.limit);
-            Listing {
-                items: chat.messages[start..end].to_vec(),
-                next_cursor: (start > 0).then(|| (skip + end - start).to_string()),
-            }
-        })
+        self.with_chat(chat_id, |chat| history_page(&chat.messages, &page))?
     }
 
     async fn start_typing(&self, _chat_id: &str) -> Result<(), ToolError> {
@@ -196,10 +212,14 @@ mod tests {
     use super::*;
 
     fn message(id: &str, text: &str) -> Message {
+        message_at(id, text, "2026-12-04T18:02:11Z")
+    }
+
+    fn message_at(id: &str, text: &str, sent: &str) -> Message {
         Message {
             id: id.to_owned(),
             from: "+1 555 0100".to_owned(),
-            sent: "2026-12-04T18:02:11Z".to_owned(),
+            sent: sent.to_owned(),
             text: text.to_owned(),
             reply_to: None,
             files: Vec::new(),
@@ -321,5 +341,57 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, Code::NotFound);
+    }
+
+    fn ids(listing: &Listing<Message>) -> Vec<&str> {
+        listing.items.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn history_is_in_time_order_and_a_reply_is_newest() {
+        let service = FakeService::new();
+        service.add_chat("chat-123", None, false);
+        service.push(
+            "chat-123",
+            message_at("msg-2", "on time", "2026-12-04T18:05:00Z"),
+        );
+        service.push(
+            "chat-123",
+            message_at("msg-1", "late", "2026-12-04T18:01:00Z"),
+        );
+        let reply = service
+            .send("chat-123", Some("ok"), None, &[])
+            .await
+            .unwrap();
+
+        let all = service.history("chat-123", page(20, None)).await.unwrap();
+        assert_eq!(ids(&all), ["msg-1", "msg-2", reply.as_str()]);
+        let latest = service.history("chat-123", page(1, None)).await.unwrap();
+        assert_eq!(ids(&latest), [reply.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_history_cursor_still_reaches_back_after_new_messages() {
+        let service = FakeService::new();
+        service.add_chat("chat-123", None, false);
+        for id in ["msg-1", "msg-2", "msg-3"] {
+            service.push("chat-123", message(id, "hi"));
+        }
+        let newest = service.history("chat-123", page(2, None)).await.unwrap();
+        service.push("chat-123", message("msg-4", "hi"));
+        let older = service
+            .history("chat-123", page(2, newest.next_cursor.as_deref()))
+            .await
+            .unwrap();
+        assert_eq!(ids(&older), ["msg-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_cursor_past_the_end_lists_nothing() {
+        let service = FakeService::new();
+        service.add_chat("chat-123", None, false);
+        let cursor = usize::MAX.to_string();
+        let listing = service.list_chats(page(1, Some(&cursor))).await.unwrap();
+        assert_eq!((listing.items.len(), listing.next_cursor), (0, None));
     }
 }
