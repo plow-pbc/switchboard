@@ -1,0 +1,11 @@
+# Checked by `cargo deny check`. Only permissive licences compatible with
+# Apache-2.0 are allowed; add another such licence here when a new dependency
+# needs it.
+[licenses]
+allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+
+[advisories]
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"

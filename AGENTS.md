@@ -14,7 +14,16 @@ every file, commit message and PR.
 
 ## Before pushing
 
-Run `cargo test` and `cargo clippy -- -D warnings`; both must pass.
+Run these; CI runs the same and all must pass:
+
+- `cargo fmt --check`: code uses the standard rustfmt style (`cargo fmt` fixes it).
+- `cargo clippy --all-targets -- -D warnings`: no lint warnings, including the
+  extra readability lints in `Cargo.toml`.
+- `cargo test`: all tests pass.
+- `cargo deny check`: dependencies have no known advisories and only the
+  licences allowed in `deny.toml` (install with `cargo install cargo-deny`).
+
+The Rust version is pinned in `rust-toolchain.toml`; rustup installs it.
 
 ## Review (maintainers)
 
