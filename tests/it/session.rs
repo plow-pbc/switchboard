@@ -15,6 +15,7 @@ use switchboard::agent::AgentTool;
 use switchboard::chat::Message;
 use switchboard::claude::{ClaudeCode, socket_path};
 use switchboard::config::{self, Config};
+use switchboard::mcp::POLLING_INSTRUCTIONS;
 use switchboard::session::run;
 use switchboard::tools::Tools;
 
@@ -144,11 +145,16 @@ fn new_home(test: &str) -> PathBuf {
     home
 }
 
-/// `switchboard mcp <agent>` started by this test process, as the agent
-/// tool would start it, in `home/project`.
-fn start_switchboard(home: &Path, agent: &str, path: &str) -> (Child, BufReader<ChildStdout>) {
+/// `switchboard mcp`, with `agent` after it if given, started by this test
+/// process as the agent tool would start it, in `home/project`.
+fn start_switchboard(
+    home: &Path,
+    agent: Option<&str>,
+    path: &str,
+) -> (Child, BufReader<ChildStdout>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_switchboard"))
-        .args(["mcp", agent])
+        .arg("mcp")
+        .args(agent)
         .current_dir(home.join("project"))
         .env("HOME", home)
         .env("PATH", path)
@@ -180,41 +186,37 @@ fn eventually(mut done: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn a_folder_without_a_config_serves_the_tools_and_stays_idle() {
-    for agent in ["claude", "codex"] {
-        let home = new_home(&format!("idle-{agent}"));
+    for agent in [Some("claude"), Some("codex"), None] {
+        let home = new_home(&format!("idle-{}", agent.unwrap_or("bare")));
         let (mut child, mut stdout) = start_switchboard(&home, agent, "/usr/bin:/bin");
 
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "list_chats", "arguments": {}}});
         let reply = request(&mut child, &mut stdout, list);
-        assert_eq!(reply["result"]["isError"], true, "{agent}");
+        assert_eq!(reply["result"]["isError"], true, "{agent:?}");
         let error = reply["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(error.contains("not_supported"), "{agent}: {error}");
+        assert!(error.contains("not_supported"), "{agent:?}: {error}");
 
         drop(child.stdin.take());
-        assert!(child.wait().unwrap().success(), "{agent}");
+        assert!(child.wait().unwrap().success(), "{agent:?}");
         assert!(
             !home.join(".switchboard").exists(),
-            "{agent}: no socket, no listener"
+            "{agent:?}: no socket, no listener"
         );
     }
 }
 
-#[test]
-fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
-    let home = new_home("sigterm");
+/// A home whose project folder sets up Linq, logged in to the Linq CLI,
+/// with `script` standing in for the CLI. Returns the home and the `PATH`
+/// that finds the stand-in.
+fn linq_home(test: &str, script: &str) -> (PathBuf, String) {
+    let home = new_home(test);
     fs::write(home.join("project").join(config::FILE_NAME), "[linq]\n").unwrap();
     fs::create_dir_all(home.join(".linq")).unwrap();
     let linq_config = json!({"profiles": {"default": {"token": "fake-token"}}});
     fs::write(home.join(".linq/config.json"), linq_config.to_string()).unwrap();
-    // A stand-in for the Linq CLI's listener, which notes the SIGINT that
-    // makes the real one delete its webhook subscription.
     fs::create_dir_all(home.join("bin")).unwrap();
     let linq = home.join("bin/linq");
-    let script = "#!/bin/sh\n\
-         trap 'touch \"$HOME/interrupted\"; exit 0' INT\n\
-         echo 'Listening for events'\n\
-         while true; do sleep 0.05; done\n";
     // Written from a child shell, so this process never holds the script
     // open for writing: on Linux, a process another test starts meanwhile
     // would inherit that handle, and running the script would fail with
@@ -226,9 +228,53 @@ fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
         .status()
         .unwrap();
     assert!(written.success());
-
     let path = format!("{}:/usr/bin:/bin", home.join("bin").display());
-    let (mut child, mut stdout) = start_switchboard(&home, "claude", &path);
+    (home, path)
+}
+
+#[test]
+fn bare_mcp_serves_the_linq_tools_without_a_listener() {
+    // Running the stand-in at all would leave `ran` behind.
+    let script = "#!/bin/sh\ntouch \"$HOME/ran\"\necho 'Listening for events'\nsleep 5\n";
+    let (home, path) = linq_home("bare", script);
+    let (mut child, mut stdout) = start_switchboard(&home, None, &path);
+
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18"}});
+    let reply = request(&mut child, &mut stdout, initialize);
+    assert_eq!(reply["result"]["instructions"], POLLING_INSTRUCTIONS);
+    let call = |id: u32, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+    };
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    let joined = request(&mut child, &mut stdout, call(2, "join", chat));
+    assert_eq!(joined["result"]["isError"], false, "{joined}");
+    let both = json!({"provider": "linq", "chat_id": "chat-123", "after": "msg-1", "cursor": "c"});
+    let refused = request(&mut child, &mut stdout, call(3, "history", both));
+    let error = refused["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains("invalid_argument"), "{error}");
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
+    assert!(config.contains("chat-123"), "the join is saved: {config}");
+    assert!(!home.join("ran").exists(), "the Linq CLI never ran");
+    let state = home.join("project/.switchboard");
+    assert!(!state.join("delivered.json").exists(), "no delivery record");
+    assert!(!socket_path(&home, std::process::id()).exists(), "no wake");
+}
+
+#[test]
+fn sigterm_stops_the_linq_listener_and_removes_the_socket() {
+    // A stand-in for the Linq CLI's listener, which notes the SIGINT that
+    // makes the real one delete its webhook subscription.
+    let script = "#!/bin/sh\n\
+         trap 'touch \"$HOME/interrupted\"; exit 0' INT\n\
+         echo 'Listening for events'\n\
+         while true; do sleep 0.05; done\n";
+    let (home, path) = linq_home("sigterm", script);
+    let (mut child, mut stdout) = start_switchboard(&home, Some("claude"), &path);
     // This test process is the Claude Code that started switchboard.
     let socket = socket_path(&home, std::process::id());
     assert!(

@@ -1,5 +1,5 @@
-//! The `linq` chat service: the REST client for actions and reads, and the
-//! CLI's webhook listener for new messages.
+//! The `linq` chat service: the REST client for actions and reads, and, when
+//! started with it, the CLI's webhook listener for new messages.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,7 +9,9 @@ use tokio::sync::Mutex;
 use super::client::Client;
 use super::listener::Listener;
 use super::message::{Received, RemoteFile};
-use crate::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant};
+use crate::chat::{
+    Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant, newer_than,
+};
 use crate::error::ToolError;
 
 /// How long to wait before starting the listener again after it exits, so a
@@ -24,7 +26,8 @@ pub struct LinqService {
     client: Client,
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
     program: String,
-    listener: Mutex<Listener>,
+    /// None when only the REST API is used: then nothing is received.
+    listener: Option<Mutex<Listener>>,
     /// Where incoming attachments are saved.
     downloads: PathBuf,
 }
@@ -36,21 +39,35 @@ impl LinqService {
         LinqService::with(client, "linq", downloads).await
     }
 
+    /// Connect with the Linq CLI's API key, without a listener: actions and
+    /// reads work, and `receive` never returns.
+    pub fn connect(downloads: PathBuf) -> Result<LinqService, String> {
+        let client = Client::from_cli_config().map_err(|error| error.message)?;
+        LinqService::rest_only(client, downloads)
+    }
+
+    fn rest_only(client: Client, downloads: PathBuf) -> Result<LinqService, String> {
+        std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
+        Ok(LinqService {
+            client,
+            program: "linq".to_string(),
+            listener: None,
+            downloads,
+        })
+    }
+
     async fn with(
         client: Client,
         program: &str,
         downloads: PathBuf,
     ) -> Result<LinqService, String> {
-        std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
+        let mut service = LinqService::rest_only(client, downloads)?;
         let listener = Listener::start(program)
             .await
             .map_err(|error| format!("couldn't start `{program} webhooks listen`: {error}"))?;
-        Ok(LinqService {
-            client,
-            program: program.to_string(),
-            listener: Mutex::new(listener),
-            downloads,
-        })
+        service.program = program.to_string();
+        service.listener = Some(Mutex::new(listener));
+        Ok(service)
     }
 
     /// Where an attachment of a message is saved: one folder per chat, since
@@ -89,6 +106,20 @@ impl LinqService {
             });
         }
         attachments
+    }
+
+    /// One page of a chat's messages, oldest first whatever order Linq
+    /// returns, with attachments not yet downloaded.
+    async fn messages(
+        &self,
+        chat_id: &str,
+        page: Page,
+    ) -> Result<Listing<(Message, Vec<RemoteFile>)>, ToolError> {
+        let mut listing = self.client.list_messages(chat_id, page).await?;
+        listing
+            .items
+            .sort_by_key(|(message, _)| (instant(&message.sent), message.id.clone()));
+        Ok(listing)
     }
 
     async fn download(
@@ -148,11 +179,7 @@ impl ChatService for LinqService {
     }
 
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
-        let mut listing = self.client.list_messages(chat_id, page).await?;
-        // Oldest first, whatever order Linq returns.
-        listing
-            .items
-            .sort_by_key(|(message, _)| (instant(&message.sent), message.id.clone()));
+        let listing = self.messages(chat_id, page).await?;
         let mut items = Vec::new();
         for (mut message, files) in listing.items {
             message.files = self.attachments(chat_id, &message.id, &files).await;
@@ -164,14 +191,36 @@ impl ChatService for LinqService {
         })
     }
 
+    /// Reads back without downloading, then downloads attachments only for
+    /// the messages returned.
+    async fn history_after(
+        &self,
+        chat_id: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, ToolError> {
+        let read = async |cursor| self.messages(chat_id, Page { limit, cursor }).await;
+        let found = newer_than(after, limit, read, |(message, _)| &message.id).await?;
+        let mut items = Vec::new();
+        for (mut message, files) in found {
+            message.files = self.attachments(chat_id, &message.id, &files).await;
+            items.push(message);
+        }
+        Ok(items)
+    }
+
     async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
         self.client.start_typing(chat_id).await
     }
 
     /// When the listener's CLI exits, it is started again and the caller is
     /// told to catch up, since messages may have been missed meanwhile.
+    /// Without a listener, nothing ever arrives.
     async fn receive(&self) -> Inbound {
-        let mut listener = self.listener.lock().await;
+        let Some(listener) = &self.listener else {
+            return std::future::pending().await;
+        };
+        let mut listener = listener.lock().await;
         loop {
             if let Some(Received {
                 chat_id,
@@ -300,6 +349,23 @@ mod tests {
         // Reconnected comes only after the restarted CLI is listening.
         let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
         assert_eq!(runs.lines().count(), 2, "started once, then restarted once");
+    }
+
+    #[tokio::test]
+    async fn history_after_downloads_only_the_messages_it_returns() {
+        let api = fake_api(StatusCode::OK).await;
+        let listen = format!("{LISTENING}\nsleep 5");
+        let (service, folder) = service("history-after", &api.url, &listen).await;
+
+        // msg-456, which has a photo, is the anchor; msg-457 is newer.
+        let newer = service.history_after("chat-123", "msg-456", 20).await;
+
+        let ids: Vec<String> = newer.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["msg-457"]);
+        let photo = folder.join("downloads/chat-chat-123/msg-456-0-photo.jpg");
+        assert!(!photo.exists());
+        let seen = api.seen.lock().unwrap();
+        assert!(!seen.iter().any(|request| request.path.starts_with("/cdn/")));
     }
 
     #[tokio::test]

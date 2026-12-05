@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use switchboard::mcp::serve;
+use switchboard::mcp::{INSTRUCTIONS, serve};
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
@@ -58,7 +58,7 @@ async fn with_server(service: FakeService, test: impl AsyncFnOnce(Agent, Rc<Tool
     let (agent, input, output) = connect();
     let tools = Rc::new(linq_tools(service));
     tokio::select! {
-        served = serve(input, output, tools.clone(), |_| {}) => panic!("server stopped: {served:?}"),
+        served = serve(input, output, tools.clone(), INSTRUCTIONS, |_| {}) => panic!("server stopped: {served:?}"),
         () = test(agent, tools) => {}
     }
 }
@@ -192,7 +192,10 @@ async fn a_call_still_running_at_end_of_input_is_answered() {
         release.notify_one();
         agent.read().await
     };
-    let (served, reply) = tokio::join!(serve(input, output, tools.clone(), |_| {}), reply);
+    let (served, reply) = tokio::join!(
+        serve(input, output, tools.clone(), INSTRUCTIONS, |_| {}),
+        reply
+    );
     served.unwrap();
     assert_eq!(reply.expect("a reply")["id"], "last");
 }
@@ -211,5 +214,9 @@ async fn a_closed_output_stops_the_server() {
 
     // `to_server` stays open: the server stops because it can't reply.
     let tools = Rc::new(linq_tools(one_chat()));
-    assert!(serve(input, output, tools, |_| {}).await.is_err());
+    assert!(
+        serve(input, output, tools, INSTRUCTIONS, |_| {})
+            .await
+            .is_err()
+    );
 }

@@ -1,6 +1,6 @@
-//! One switchboard session: the MCP server the agent calls, and the delivery
-//! of joined chats' messages to the agent, running side by side until the
-//! agent goes away.
+//! One switchboard session: the MCP server the agent calls and, for an agent
+//! tool switchboard can wake, the delivery of joined chats' messages to it,
+//! running side by side until the agent goes away.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,6 +22,26 @@ use crate::tools::Tools;
 
 /// The only chat service so far.
 const PROVIDER: &str = "linq";
+
+/// The folder, next to the config, holding delivery's record and downloaded
+/// attachments.
+const STATE: &str = ".switchboard";
+
+/// `switchboard mcp`: the folder's tools alone, for any MCP client. Nothing
+/// is pushed: no listener, no delivery, no wake. The agent polls with
+/// `history`'s `after`. Ends once the client closes stdin, or on SIGINT or
+/// SIGTERM.
+pub async fn bare(folder: &Path) -> Result<(), String> {
+    let config = Config::load(&folder.join(config::FILE_NAME))?;
+    let polling = mcp::POLLING_INSTRUCTIONS;
+    if !config.providers().contains(&PROVIDER) {
+        let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
+        return until_signal(serve_tools(tools, polling)).await;
+    }
+    let service = LinqService::connect(folder.join(STATE).join("downloads"))?;
+    let tools = Rc::new(Tools::new(PROVIDER, service, config));
+    until_signal(serve_tools(tools, polling)).await
+}
 
 /// `switchboard mcp claude`: the session of the Claude Code process
 /// `claude_pid`, which started switchboard in `folder`.
@@ -50,14 +70,12 @@ async fn serve_folder<A: AgentTool + 'static>(
     agent: impl FnOnce() -> Result<A, String>,
 ) -> Result<(), String> {
     let config = Config::load(&folder.join(config::FILE_NAME))?;
-    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
-        let served = mcp::serve(stdin, stdout, tools, |_| {});
-        return until_signal(async { served.await.map_err(io_failed) }).await;
+        return until_signal(serve_tools(tools, mcp::INSTRUCTIONS)).await;
     }
-    // Delivery's record and downloaded attachments live next to the config.
-    let state = folder.join(".switchboard");
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    let state = folder.join(STATE);
     let service = LinqService::start(state.join("downloads")).await?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
@@ -87,9 +105,22 @@ pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
     let watcher = agent.clone();
     let saw_call = move |params: &Value| watcher.saw_call(params);
     tokio::select! {
-        served = mcp::serve(input, output, tools.clone(), saw_call) => served.map_err(io_failed),
+        served = mcp::serve(input, output, tools.clone(), mcp::INSTRUCTIONS, saw_call) => {
+            served.map_err(io_failed)
+        }
         () = delivery.run() => Ok(()),
     }
+}
+
+/// Answer the agent's requests on stdin and stdout with `tools` alone, until
+/// stdin ends.
+async fn serve_tools<S: ChatService + 'static>(
+    tools: Rc<Tools<S>>,
+    instructions: &'static str,
+) -> Result<(), String> {
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    let served = mcp::serve(stdin, stdout, tools, instructions, |_| {});
+    served.await.map_err(io_failed)
 }
 
 /// Run `session` until it ends, or until SIGINT or SIGTERM ends it early.

@@ -69,6 +69,7 @@ async fn definitions_are_exactly_the_six_tools() {
         json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 50})
     );
     assert_eq!(schema("history")["properties"]["limit"]["default"], 20);
+    assert_eq!(schema("history")["properties"]["after"]["type"], "string");
     assert_eq!(
         schema("send")["properties"]["files"]["items"],
         json!({"type": "string"})
@@ -256,6 +257,58 @@ async fn history_pages_back_and_marks_missing_files() {
         json!([{"unavailable": true}])
     );
     assert_eq!(older.get("next_cursor"), None);
+}
+
+/// The message ids in a `history` result.
+fn ids(history: &Value) -> Vec<&str> {
+    let messages = history["messages"].as_array().unwrap();
+    messages
+        .iter()
+        .map(|m| m["message_id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn history_after_reads_forward_from_an_older_page_without_gaps() {
+    let service = one_chat();
+    for n in 1..=7 {
+        service.push("chat-123", message(&format!("msg-{n}"), "hi"));
+    }
+    let tools = linq_tools(service);
+    let after =
+        |id: &str| json!({"provider": "linq", "chat_id": "chat-123", "limit": 2, "after": id});
+
+    // Pages of two, newest first, put msg-2 on the third page read, with
+    // five messages newer than it.
+    let first = ok(&tools, "history", after("msg-2")).await;
+    assert_eq!(ids(&first), ["msg-3", "msg-4"]);
+    assert_eq!(first.get("next_cursor"), None);
+    let second = ok(&tools, "history", after("msg-4")).await;
+    assert_eq!(ids(&second), ["msg-5", "msg-6"]);
+    let third = ok(&tools, "history", after("msg-6")).await;
+    assert_eq!(ids(&third), ["msg-7"]);
+    let caught_up = ok(&tools, "history", after("msg-7")).await;
+    assert_eq!(ids(&caught_up), Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn history_after_refuses_a_cursor_and_a_missing_anchor() {
+    let service = one_chat();
+    service.push("chat-123", message("msg-1", "hi"));
+    let tools = linq_tools(service);
+    let both =
+        json!({"provider": "linq", "chat_id": "chat-123", "after": "msg-1", "cursor": "msg-1"});
+    assert_eq!(
+        error_code(&tools, "history", both).await,
+        "invalid_argument"
+    );
+    assert_eq!(tools.service().calls(), 0);
+
+    let missing = json!({"provider": "linq", "chat_id": "chat-123", "after": "msg-9"});
+    let (body, failed) = call(&tools, "history", missing).await;
+    assert!(failed);
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["message"], "No message msg-9 in this chat.");
 }
 
 #[tokio::test]
