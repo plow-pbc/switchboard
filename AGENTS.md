@@ -1,29 +1,27 @@
 # AGENTS.md
 
-switchboard wakes live AI agent sessions with incoming chat messages and
-routes their replies back to the chat. It is written in Rust.
+switchboard is a Rust MCP server that turns incoming chat messages into new
+turns in your running coding agent and sends its replies back to the same chat.
 
-## Code standard
+## Standards
 
-Read [REVIEW.md](REVIEW.md) before writing code: it is the bar every change is
-reviewed against (lean, readable Rust; no speculative abstraction).
-
-This repository is public: follow the
-[hygiene rules](REVIEW.md#public-repository-hygiene-every-pr-every-commit) in
-every file, commit message and PR.
+- Read [REVIEW.md](REVIEW.md) first: lean, readable Rust; no speculative
+  abstraction.
+- Public repo: follow the
+  [hygiene rules](REVIEW.md#public-repository-hygiene-every-pr-every-commit) in
+  every file, commit message, and PR.
 
 ## Before pushing
 
-Run these; CI runs the same and all must pass:
+CI runs the same checks; all four must pass (toolchain pinned in
+`rust-toolchain.toml`):
 
-- `cargo fmt --check`: code uses the standard rustfmt style (`cargo fmt` fixes it).
-- `cargo clippy --all-targets -- -D warnings`: no lint warnings, including the
-  extra readability lints in `Cargo.toml`.
-- `cargo test`: all tests pass.
-- `cargo deny check`: dependencies have no known advisories and only the
-  licences allowed in `deny.toml` (install with `cargo install cargo-deny`).
-
-The Rust version is pinned in `rust-toolchain.toml`; rustup installs it.
+- `cargo fmt --check` — standard rustfmt formatting (`cargo fmt` fixes it).
+- `cargo clippy --all-targets -- -D warnings` — no warnings, including the
+  readability lints in `Cargo.toml`.
+- `cargo test` — all tests pass.
+- `cargo deny check` — no advisories and only licences allowed in `deny.toml`
+  (`cargo install cargo-deny`).
 
 ## Review (maintainers)
 
