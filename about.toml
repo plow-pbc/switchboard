@@ -1,0 +1,22 @@
+# cargo-about's policy for THIRD-PARTY-LICENSES.txt: the crates linked into
+# the release binaries and the license each is shipped under, in this order
+# of preference.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT-0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# switchboard itself is under LICENSE.
+private = { ignore = true }
