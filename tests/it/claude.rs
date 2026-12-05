@@ -9,12 +9,12 @@ use switchboard::agent::AgentTool;
 use switchboard::claude::{ClaudeCode, socket_path};
 
 /// The plugin's side: HTTP over the session's socket.
-struct Plugin {
+pub struct Plugin {
     client: reqwest::Client,
 }
 
 impl Plugin {
-    fn new(socket: &Path) -> Plugin {
+    pub fn new(socket: &Path) -> Plugin {
         let client = reqwest::Client::builder()
             .unix_socket(socket)
             .build()
@@ -22,14 +22,14 @@ impl Plugin {
         Plugin { client }
     }
 
-    async fn next(&self) -> Value {
+    pub async fn next(&self) -> Value {
         let response = self.client.get("http://switchboard/next").send().await;
         let response = response.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         response.json().await.unwrap()
     }
 
-    async fn ack(&self, id: &str) {
+    pub async fn ack(&self, id: &str) {
         let request = self
             .client
             .post("http://switchboard/ack")
@@ -41,7 +41,7 @@ impl Plugin {
 
 /// A socket path of its own under the system's temporary folder, kept short
 /// enough for a Unix socket.
-fn new_socket() -> PathBuf {
+pub fn new_socket() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let home = PathBuf::from(format!("/tmp/sb-{}-{n}", std::process::id()));

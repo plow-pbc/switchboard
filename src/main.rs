@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use switchboard::install;
+use switchboard::{install, session};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -49,6 +49,10 @@ fn main() -> ExitCode {
         Command::Uninstall {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
+        Command::Mcp {
+            agent: Agent::Claude,
+        } => mcp_claude(),
+        // `mcp codex` runs a session the same way, with the Codex agent tool.
         _ => Err(std::io::Error::other("not implemented yet")),
     };
     match done {
@@ -58,6 +62,23 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Serve the Claude Code session that started switchboard, in its folder.
+fn mcp_claude() -> std::io::Result<()> {
+    let folder = std::env::current_dir()?;
+    let home = std::env::home_dir().expect("a home folder");
+    // Claude Code starts switchboard itself. Its CLAUDE_PID would be wrong
+    // here: a session started from inside another inherits the outer one's.
+    let claude_pid = std::os::unix::process::parent_id();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ran = runtime.block_on(session::claude(&folder, &home, claude_pid));
+    // A signal can end the session while a read of stdin is still waiting,
+    // and that read can't be cancelled: don't wait for it.
+    runtime.shutdown_background();
+    ran.map_err(std::io::Error::other)
 }
 
 /// Where `install claude` writes switchboard's Claude Code plugin.

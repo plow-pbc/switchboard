@@ -28,6 +28,10 @@ const REMEMBERED: usize = 200;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
 
+/// How many messages arrived in each chat, by chat id, while it wasn't
+/// joined, since switchboard started.
+pub type Unread = RefCell<BTreeMap<String, usize>>;
+
 /// What is saved about a joined chat.
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -49,12 +53,8 @@ pub struct Delivery<'a, S, A> {
     /// Where `records` is saved.
     path: PathBuf,
     /// Keyed by chat id.
-    records: RefCell<BTreeMap<String, Record>>,
-    /// Messages that arrived in each chat not joined since switchboard
-    /// started.
-    unread: RefCell<BTreeMap<String, usize>>,
-    /// Whether each chat looked up so far is a group.
-    groups: RefCell<BTreeMap<String, bool>>,
+    records: BTreeMap<String, Record>,
+    unread: &'a Unread,
 }
 
 impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
@@ -63,6 +63,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         provider: impl Into<String>,
         service: &'a S,
         config: &'a RefCell<Config>,
+        unread: &'a Unread,
         agent: A,
         path: &Path,
     ) -> Result<Delivery<'a, S, A>, String> {
@@ -78,9 +79,8 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             config,
             agent,
             path: path.to_owned(),
-            records: RefCell::new(records),
-            unread: RefCell::default(),
-            groups: RefCell::default(),
+            records,
+            unread,
         })
     }
 
@@ -88,19 +88,10 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Messages that arrived in a chat while it wasn't joined; none once
-    /// it is.
-    pub fn unread(&self, chat_id: &str) -> usize {
-        if self.is_joined(chat_id) {
-            return 0;
-        }
-        self.unread.borrow().get(chat_id).copied().unwrap_or(0)
-    }
-
     /// Catch up, then deliver messages as they arrive, until the process
     /// ends. Each `receive` runs to the end, never cancelled: it may be
     /// partway through downloading a message's attachments.
-    pub async fn run(&self) {
+    pub async fn run(&mut self) {
         self.catch_up().await;
         loop {
             match self.service.receive().await {
@@ -113,11 +104,9 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     /// Read each joined chat's latest messages and deliver the ones sent
     /// since it was joined that weren't delivered, oldest first. This finds
     /// messages that arrived while switchboard was down or arrived late.
-    pub async fn catch_up(&self) {
+    pub async fn catch_up(&mut self) {
         let chat_ids = self.config.borrow().joined_chats(&self.provider).to_vec();
-        self.records
-            .borrow_mut()
-            .retain(|chat_id, _| chat_ids.contains(chat_id));
+        self.records.retain(|chat_id, _| chat_ids.contains(chat_id));
         // Record every chat's join time before waiting on anything, so a chat
         // joined by hand counts from now, not from when its turn comes.
         for chat_id in &chat_ids {
@@ -145,7 +134,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
 
     /// Deliver a message that just arrived, or count it unread when its
     /// chat isn't joined.
-    pub async fn arrived(&self, chat_id: &str, message: &Message) {
+    pub async fn arrived(&mut self, chat_id: &str, message: &Message) {
         if self.is_joined(chat_id) {
             self.deliver_if_new(chat_id, message).await;
         } else if message.from != "me" {
@@ -165,18 +154,19 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     /// from an earlier join is started afresh. A chat added to
     /// `switchboard.toml` by hand counts as joined from when delivery first
     /// sees it.
-    fn joined_at(&self, chat_id: &str) -> Option<String> {
+    fn joined_at(&mut self, chat_id: &str) -> Option<String> {
         let config = self.config.borrow();
         if !config.is_joined(&self.provider, chat_id) {
             return None;
         }
-        self.unread.borrow_mut().remove(chat_id);
         let joined = config.joined_at(&self.provider, chat_id);
-        let mut records = self.records.borrow_mut();
-        let record = records.entry(chat_id.to_owned()).or_insert_with(|| Record {
-            joined: joined.map_or_else(config::now, str::to_owned),
-            delivered: VecDeque::new(),
-        });
+        let record = self
+            .records
+            .entry(chat_id.to_owned())
+            .or_insert_with(|| Record {
+                joined: joined.map_or_else(config::now, str::to_owned),
+                delivered: VecDeque::new(),
+            });
         if let Some(joined) = joined.filter(|joined| *joined != record.joined) {
             *record = Record {
                 joined: joined.to_owned(),
@@ -189,14 +179,12 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     /// Deliver a message if it wakes the agent. Whether its chat is still
     /// joined is checked last thing before the wake: the chat may have been
     /// left while an earlier wake or a service call waited.
-    async fn deliver_if_new(&self, chat_id: &str, message: &Message) {
+    async fn deliver_if_new(&mut self, chat_id: &str, message: &Message) {
         let group = self.is_group(chat_id).await;
         let Some(joined) = self.joined_at(chat_id) else {
             return;
         };
-        let delivered = self.records.borrow()[chat_id]
-            .delivered
-            .contains(&message.id);
+        let delivered = self.records[chat_id].delivered.contains(&message.id);
         if message.from == "me" || instant(&message.sent) < instant(&joined) || delivered {
             return;
         }
@@ -208,8 +196,8 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
         self.service.start_typing(chat_id).await.ok();
     }
 
-    fn mark_delivered(&self, chat_id: &str, message_id: &str) {
-        if let Some(record) = self.records.borrow_mut().get_mut(chat_id) {
+    fn mark_delivered(&mut self, chat_id: &str, message_id: &str) {
+        if let Some(record) = self.records.get_mut(chat_id) {
             record.delivered.push_back(message_id.to_owned());
             if record.delivered.len() > REMEMBERED {
                 record.delivered.pop_front();
@@ -225,9 +213,6 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     async fn is_group(&self, chat_id: &str) -> bool {
         let mut cursor = None;
         loop {
-            if let Some(&group) = self.groups.borrow().get(chat_id) {
-                return group;
-            }
             let page = Page {
                 limit: CHATS_PAGE,
                 cursor,
@@ -235,21 +220,20 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             let Ok(listing) = self.service.list_chats(page).await else {
                 return false;
             };
-            let mut groups = self.groups.borrow_mut();
-            for chat in listing.items {
-                groups.insert(chat.id, chat.group);
+            if let Some(chat) = listing.items.iter().find(|chat| chat.id == chat_id) {
+                return chat.group;
             }
-            cursor = match listing.next_cursor {
-                Some(next) => Some(next),
-                None => return groups.get(chat_id).copied().unwrap_or(false),
+            let Some(next) = listing.next_cursor else {
+                return false;
             };
+            cursor = Some(next);
         }
     }
 
     /// Save the records through a temporary file, so a failed save leaves
     /// the old file whole. Delivery goes on either way.
     fn save_or_warn(&self) {
-        let text = serde_json::to_string(&*self.records.borrow())
+        let text = serde_json::to_string(&self.records)
             .expect("a map of strings and string lists is valid JSON");
         let temp = self.path.with_extension("tmp");
         let written = fs::write(&temp, text).and_then(|()| fs::rename(&temp, &self.path));

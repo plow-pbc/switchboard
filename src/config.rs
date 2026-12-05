@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -46,10 +47,13 @@ struct Provider {
 }
 
 impl Config {
-    /// Read the config file at `path`.
+    /// Read the config file at `path`. No file means no chat services.
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text =
-            fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+        };
         let providers: BTreeMap<String, Provider> =
             toml::from_str(&text).map_err(|e| format!("can't parse {}: {e}", path.display()))?;
         if let Some(name) = providers
@@ -216,6 +220,15 @@ mod tests {
         let mut config = Config::load(&path).unwrap();
         let error = config.join("slack", "chat-123", &now()).unwrap_err();
         assert_eq!(error.code, Code::InvalidArgument);
+    }
+
+    #[test]
+    fn no_file_means_no_providers() {
+        let path = config_file("no-file", "").with_file_name("missing.toml");
+        let mut config = Config::load(&path).unwrap();
+        assert!(config.providers().is_empty());
+        assert!(config.join("linq", "chat-123", &now()).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

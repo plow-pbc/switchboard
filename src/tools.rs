@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{Attachment, ChatService, Message, Page};
 use crate::config::Config;
+use crate::delivery::Unread;
 use crate::error::{Code, ToolError};
 
 /// The most items one page of a list may ask for.
@@ -23,6 +24,8 @@ pub struct Tools<S> {
     service: S,
     /// The configured providers and joined chats, saved to `switchboard.toml`.
     config: RefCell<Config>,
+    /// Counted by delivery; joining a chat clears its count.
+    unread: Unread,
 }
 
 #[derive(Deserialize)]
@@ -76,11 +79,24 @@ impl<S: ChatService> Tools<S> {
             provider: provider.into(),
             service,
             config: RefCell::new(config),
+            unread: Unread::default(),
         }
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
     }
 
     pub fn service(&self) -> &S {
         &self.service
+    }
+
+    pub fn config(&self) -> &RefCell<Config> {
+        &self.config
+    }
+
+    pub fn unread(&self) -> &Unread {
+        &self.unread
     }
 
     /// The tool definitions `tools/list` returns.
@@ -176,6 +192,7 @@ impl<S: ChatService> Tools<S> {
             .list_chats(page(args.limit, LIST_CHATS_LIMIT, args.cursor)?)
             .await?;
         let config = self.config.borrow();
+        let unread = self.unread.borrow();
         let chats: Vec<Value> = listing
             .items
             .iter()
@@ -186,8 +203,7 @@ impl<S: ChatService> Tools<S> {
                     "title": chat.title,
                     "group": chat.group,
                     "joined": config.is_joined(&self.provider, &chat.id),
-                    // Messages are counted as unread once switchboard receives them.
-                    "unread": 0,
+                    "unread": unread.get(&chat.id).copied().unwrap_or(0),
                 })
             })
             .collect();
@@ -200,6 +216,7 @@ impl<S: ChatService> Tools<S> {
         let mut config = self.config.borrow_mut();
         if joined {
             config.join(&args.provider, &args.chat_id, &crate::config::now())?;
+            self.unread.borrow_mut().remove(&args.chat_id);
         } else {
             config.leave(&args.provider, &args.chat_id)?;
         }

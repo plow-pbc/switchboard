@@ -60,7 +60,9 @@ joined = ["chat-123"]
 ```
 
 `join` and `leave` rewrite this file so subscriptions survive a restart. A
-folder without `switchboard.toml` stays idle.
+folder without `switchboard.toml` stays idle. switchboard keeps which messages
+it has delivered, and downloaded attachments, in a `.switchboard` folder next
+to it.
 
 ## Tools
 
