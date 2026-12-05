@@ -139,7 +139,7 @@ impl<S: ChatService> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number; if unsure which is theirs, ask them to text and see whose unread rises.",
+                "List available chats with ids, titles, joined status, and unread counts. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
