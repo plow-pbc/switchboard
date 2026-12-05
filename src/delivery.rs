@@ -18,15 +18,6 @@ const CATCH_UP_PAGE: usize = 50;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
 
-/// What is kept about a joined chat.
-struct Record {
-    /// When the chat was joined, as an RFC 3339 timestamp. Joining again
-    /// changes it and starts the record afresh.
-    joined: String,
-    /// The ids of the messages delivered since the join.
-    delivered: BTreeSet<String>,
-}
-
 /// The delivery of one chat service's messages to one agent tool.
 pub struct Delivery<'a, S, A> {
     /// The service's name as the agent sees it, such as `"linq"`.
@@ -35,8 +26,9 @@ pub struct Delivery<'a, S, A> {
     /// The session's joined chats.
     joined: &'a Joined,
     agent: A,
-    /// Keyed by chat id.
-    records: BTreeMap<String, Record>,
+    /// The ids of the messages delivered, by chat id. An id is unique within
+    /// its chat, so a set outlives leaving and joining again.
+    delivered: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
@@ -51,7 +43,7 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             service,
             joined,
             agent,
-            records: BTreeMap::new(),
+            delivered: BTreeMap::new(),
         }
     }
 
@@ -78,7 +70,6 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
     /// it, or late.
     pub async fn catch_up(&mut self) {
         let chat_ids: Vec<String> = self.joined.borrow().keys().cloned().collect();
-        self.records.retain(|chat_id, _| chat_ids.contains(chat_id));
         for chat_id in chat_ids {
             let page = Page {
                 limit: CATCH_UP_PAGE,
@@ -96,26 +87,6 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
                 self.arrived(&chat_id, message).await;
             }
         }
-    }
-
-    /// When a chat was joined, or `None` if it isn't joined now. A record
-    /// from an earlier join is started afresh.
-    fn joined_at(&mut self, chat_id: &str) -> Option<String> {
-        let joined = self.joined.borrow().get(chat_id)?.clone();
-        let record = self
-            .records
-            .entry(chat_id.to_owned())
-            .or_insert_with(|| Record {
-                joined: joined.clone(),
-                delivered: BTreeSet::new(),
-            });
-        if record.joined != joined {
-            *record = Record {
-                joined: joined.clone(),
-                delivered: BTreeSet::new(),
-            };
-        }
-        Some(joined)
     }
 
     /// Deliver a message, live or from a catch-up, if it wakes the agent.
@@ -139,24 +110,20 @@ impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
             self.service.start_typing(chat_id)
         );
         if taken {
-            self.mark_delivered(chat_id, &message.id);
+            let ids = self.delivered.entry(chat_id.to_owned()).or_default();
+            ids.insert(message.id.clone());
         }
     }
 
     /// Whether a message wakes the agent: it is from someone else, in a
     /// joined chat, sent no earlier than the join, and not delivered yet.
-    fn is_new(&mut self, chat_id: &str, message: &Message) -> bool {
-        let Some(joined) = self.joined_at(chat_id) else {
+    fn is_new(&self, chat_id: &str, message: &Message) -> bool {
+        let Some(joined) = self.joined.borrow().get(chat_id).map(|at| instant(at)) else {
             return false;
         };
-        let delivered = self.records[chat_id].delivered.contains(&message.id);
-        message.from != "me" && instant(&message.sent) >= instant(&joined) && !delivered
-    }
-
-    fn mark_delivered(&mut self, chat_id: &str, message_id: &str) {
-        if let Some(record) = self.records.get_mut(chat_id) {
-            record.delivered.insert(message_id.to_owned());
-        }
+        let delivered = self.delivered.get(chat_id);
+        let delivered = delivered.is_some_and(|ids| ids.contains(&message.id));
+        message.from != "me" && instant(&message.sent) >= joined && !delivered
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the

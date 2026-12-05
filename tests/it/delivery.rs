@@ -12,18 +12,14 @@ use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeService, message};
 
-/// An agent tool that takes every wake at once, or, when `crashed`, never.
+/// An agent tool that takes every wake at once.
 #[derive(Default)]
 struct FakeAgent {
     wakes: RefCell<Vec<String>>,
-    crashed: bool,
 }
 
 impl AgentTool for FakeAgent {
     async fn deliver(&self, wake: &str) -> bool {
-        if self.crashed {
-            std::future::pending::<()>().await;
-        }
         self.wakes.borrow_mut().push(wake.to_owned());
         true
     }
