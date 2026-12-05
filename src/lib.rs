@@ -1,4 +1,6 @@
 //! switchboard wakes live AI agent sessions with incoming chat messages and
 //! routes their replies back to the chat.
 
+pub mod chat;
+pub mod error;
 pub mod linq;
