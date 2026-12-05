@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use reqwest::{RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const BASE_URL: &str = "https://api.linqapp.com/api/partner";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,9 +54,15 @@ impl Client {
         Ok(Client::new(BASE_URL, api_key, TIMEOUT))
     }
 
-    pub fn new(base_url: &str, api_key: String, timeout: Duration) -> Client {
+    fn new(base_url: &str, api_key: String, timeout: Duration) -> Client {
+        // One attempt per call: no protocol-level retries and no redirects,
+        // either of which could repeat a send. Tests use a plain-HTTP local
+        // server; against Linq, every request (uploads too) must be HTTPS.
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(base_url.starts_with("https:"))
             .build()
             .expect("the HTTP client settings are valid");
         Client {
@@ -75,6 +82,7 @@ impl Client {
         reply_to: Option<&str>,
         files: &[PathBuf],
     ) -> Result<String, Error> {
+        let url = self.url(&["v3", "chats", chat_id, "messages"])?;
         let mut parts = Vec::new();
         if let Some(text) = text.filter(|text| !text.is_empty()) {
             parts.push(json!({"type": "text", "value": text}));
@@ -86,14 +94,12 @@ impl Client {
             parts.push(json!({"type": "media", "attachment_id": attachment_id}));
         }
 
-        let mut message = json!({"parts": parts, "idempotency_key": idempotency_key()});
+        let idempotency_key = Uuid::new_v4().to_string();
+        let mut message = json!({"parts": parts, "idempotency_key": idempotency_key});
         if let Some(reply_to) = reply_to {
             message["reply_to"] = json!({"message_id": reply_to});
         }
-        let request = self
-            .http
-            .post(self.url(&["v3", "chats", chat_id, "messages"])?)
-            .json(&json!({"message": message}));
+        let request = self.http.post(url).json(&json!({"message": message}));
 
         #[derive(Deserialize)]
         struct Sent {
@@ -164,10 +170,11 @@ impl Client {
         for (name, value) in &slot.required_headers {
             put = put.header(name, value);
         }
+        // The error would otherwise show the signed upload URL.
         let response = put
             .send()
             .await
-            .map_err(|error| Error::Failed(error.to_string()))?;
+            .map_err(|error| Error::Failed(error.without_url().to_string()))?;
         if !response.status().is_success() {
             return Err(Error::Failed(format!(
                 "the upload was refused with {}",
@@ -288,16 +295,6 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// A key unique to this send, so Linq can tell a repeat of it from a new
-/// message.
-fn idempotency_key() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    format!("switchboard-{}-{nanos}", std::process::id())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -305,7 +302,7 @@ mod tests {
     use axum::Json;
     use axum::body::Bytes;
     use axum::extract::State;
-    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -358,14 +355,20 @@ mod tests {
         uri: Uri,
         headers: HeaderMap,
         body: Bytes,
-    ) -> (StatusCode, Json<Value>) {
+    ) -> (StatusCode, [(header::HeaderName, String); 1], Json<Value>) {
         let mut seen = fake.seen.lock().unwrap();
         let reply = match (method.as_str(), uri.path()) {
             ("POST", "/v3/attachments") => {
                 let id = format!("att-{}", seen.len());
+                // A file named "unreachable" gets an upload URL nothing listens on.
+                let upload_to = if body.windows(11).any(|w| w == b"unreachable") {
+                    "http://127.0.0.1:1"
+                } else {
+                    &fake.url
+                };
                 let slot = json!({
                     "attachment_id": id,
-                    "upload_url": format!("{}/upload/{id}", fake.url),
+                    "upload_url": format!("{upload_to}/upload/{id}?signature=fake-signature"),
                     "required_headers": {"content-type": "image/png"},
                 });
                 (StatusCode::OK, slot)
@@ -382,7 +385,9 @@ mod tests {
             headers,
             body,
         });
-        (reply.0, Json(reply.1))
+        // A redirect to the same place, which a following client would act on.
+        let location = [(header::LOCATION, uri.to_string())];
+        (reply.0, location, Json(reply.1))
     }
 
     fn client(url: &str) -> Client {
@@ -414,9 +419,9 @@ mod tests {
             calls,
             [
                 "POST /v3/attachments",
-                "PUT /upload/att-0",
+                "PUT /upload/att-0?signature=fake-signature",
                 "POST /v3/attachments",
-                "PUT /upload/att-2",
+                "PUT /upload/att-2?signature=fake-signature",
                 "POST /v3/chats/chat-123/messages",
             ]
         );
@@ -463,22 +468,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_error_on_send_is_outcome_unknown_and_not_retried() {
-        let linq = fake_linq(StatusCode::BAD_GATEWAY).await;
-
-        let result = client(&linq.url)
-            .send("chat-123", Some("hi"), None, &[])
-            .await;
-
-        assert!(
-            matches!(result, Err(Error::OutcomeUnknown(_))),
-            "{result:?}"
-        );
-        let seen = linq.seen.lock().unwrap();
-        assert_eq!(seen.iter().filter(|s| s.is_message_post()).count(), 1);
-    }
-
-    #[tokio::test]
     async fn a_timeout_on_send_is_outcome_unknown_and_not_retried() {
         // A server that accepts connections and never answers.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,17 +491,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_send_fails() {
-        let linq = fake_linq(StatusCode::BAD_REQUEST).await;
-
-        let result = client(&linq.url)
-            .send("chat-123", Some("hi"), None, &[])
-            .await;
-
-        assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
-    }
-
-    #[tokio::test]
     async fn an_unreachable_linq_fails() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -524,39 +502,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_error_answer_to_a_send_is_not_retried() {
+        for (status, outcome_unknown) in [
+            (StatusCode::BAD_REQUEST, false),
+            (StatusCode::TEMPORARY_REDIRECT, false),
+            (StatusCode::BAD_GATEWAY, true),
+        ] {
+            let linq = fake_linq(status).await;
+
+            let error = client(&linq.url)
+                .send("chat-123", Some("hi"), None, &[])
+                .await
+                .unwrap_err();
+
+            let unknown = matches!(error, Error::OutcomeUnknown(_));
+            assert_eq!(unknown, outcome_unknown, "{status}: {error:?}");
+            let seen = linq.seen.lock().unwrap();
+            assert_eq!(
+                seen.iter().filter(|s| s.is_message_post()).count(),
+                1,
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_does_not_show_the_signed_url() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let files = [temp_file("unreachable.png", b"bytes")];
+
+        let error = client(&linq.url)
+            .send("chat-123", None, None, &files)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Failed(_)), "{error:?}");
+        assert!(!error.to_string().contains("fake-signature"), "{error}");
+        let seen = linq.seen.lock().unwrap();
+        assert!(!seen.iter().any(Seen::is_message_post));
+    }
+
+    #[tokio::test]
     async fn reactions_map_tapback_emoji_and_send_others_as_custom() {
         let linq = fake_linq(StatusCode::OK).await;
         let client = client(&linq.url);
+        let cases = [
+            ("❤️", false, json!({"operation": "add", "type": "love"})),
+            ("❤", false, json!({"operation": "add", "type": "love"})),
+            ("👍", true, json!({"operation": "remove", "type": "like"})),
+            ("👎", false, json!({"operation": "add", "type": "dislike"})),
+            ("😂", false, json!({"operation": "add", "type": "laugh"})),
+            (
+                "‼️",
+                false,
+                json!({"operation": "add", "type": "emphasize"}),
+            ),
+            ("‼", false, json!({"operation": "add", "type": "emphasize"})),
+            ("❓", false, json!({"operation": "add", "type": "question"})),
+            (
+                "🎉",
+                false,
+                json!({"operation": "add", "type": "custom", "custom_emoji": "🎉"}),
+            ),
+            (
+                "👍🏽",
+                false,
+                json!({"operation": "add", "type": "custom", "custom_emoji": "👍🏽"}),
+            ),
+        ];
 
-        client.react("msg-456", "❤️", false).await.unwrap();
-        client.react("msg-456", "👍", true).await.unwrap();
-        client.react("msg-456", "🎉", false).await.unwrap();
+        for (emoji, remove, _) in &cases {
+            client.react("msg-456", emoji, *remove).await.unwrap();
+        }
 
         let seen = linq.seen.lock().unwrap();
-        assert!(
-            seen.iter()
-                .all(|s| s.path == "/v3/messages/msg-456/reactions")
-        );
-        let bodies: Vec<Value> = seen.iter().map(Seen::json).collect();
-        assert_eq!(
-            bodies,
-            [
-                json!({"operation": "add", "type": "love"}),
-                json!({"operation": "remove", "type": "like"}),
-                json!({"operation": "add", "type": "custom", "custom_emoji": "🎉"}),
-            ]
-        );
-    }
-
-    #[test]
-    fn tapbacks_match_with_or_without_the_variation_selector() {
-        assert_eq!(tapback("‼️"), Some("emphasize"));
-        assert_eq!(tapback("‼"), Some("emphasize"));
-        assert_eq!(tapback("❤"), Some("love"));
-        assert_eq!(tapback("😂"), Some("laugh"));
-        assert_eq!(tapback("👎"), Some("dislike"));
-        assert_eq!(tapback("❓"), Some("question"));
-        assert_eq!(tapback("👍🏽"), None);
+        for (request, (emoji, _, body)) in seen.iter().zip(&cases) {
+            assert_eq!(request.method, Method::POST, "{emoji}");
+            assert_eq!(request.path, "/v3/messages/msg-456/reactions", "{emoji}");
+            assert_eq!(&request.json(), body, "{emoji}");
+        }
+        assert_eq!(seen.len(), cases.len());
     }
 
     #[tokio::test]
