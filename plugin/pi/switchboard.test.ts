@@ -184,7 +184,7 @@ test('a wake whose ack fails is acknowledged again, not handed over again', asyn
 })
 
 test('a session started twice takes each wake once', async t => {
-  // Pi 1.5 emits session_start twice after /new.
+  // Pi 1.5 emits session_start twice for a new session started over RPC.
   const folder = project(t)
   const { handlers, ctx } = loadPi()
 
