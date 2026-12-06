@@ -289,7 +289,7 @@ fn signed_out_the_session_starts_and_join_says_so() {
     assert!(
         error.contains("operation_failed")
             && error.contains("`linq signup`")
-            && error.contains("`linq login --token <token>`"),
+            && error.contains("`linq login --token YOUR_API_TOKEN`"),
         "{error}"
     );
 

@@ -2,8 +2,11 @@
 
 Text your running coding agent from your phone and get its reply in the same
 chat. switchboard is a small Rust MCP server that connects iMessage (through
-[Linq](https://linqapp.com)) to a coding agent session, with six tools to reply, react, send files, and read
-history.
+[Linq](https://linqapp.com)) to a coding agent session, with six tools to reply,
+react, send files, and read history.
+
+Prerequisite: your coding agent (Claude Code, Codex, OpenCode, …) is installed
+and signed in.
 
 ## 1. Install switchboard
 
@@ -35,27 +38,28 @@ linq signup
 ```
 
 If you already have a Linq account, sign in with your API token from the Linq
-dashboard instead:
+dashboard (replace `YOUR_API_TOKEN` with your token):
 
 ```sh
-linq login --token <token>
+linq login --token YOUR_API_TOKEN
 ```
 
-`linq signup` prints your Shared line's phone number. You can check it any time
-with `linq whoami`. *(Note: after 7 days `linq whoami` may say your session
-expired, though your saved token keeps working.)*
+`linq signup` prints your Shared line's phone number. You can check your line's
+number later with `linq phonenumbers`.
 
-## 3. Add your phone and text the line once
+## 3. Add your phone (Shared lines) and text the line once
 
-Add your own phone number in E.164 format, then send one text from your phone
-to your Linq number:
+If you are on a free Shared line from `linq signup`, add your own phone number
+in E.164 format (replace `+12025550123` with your number—paid and legacy lines
+skip this step):
 
 ```sh
-linq contacts add +15550100199
+linq contacts add +12025550123
 ```
 
-Both steps are required: a Shared line only exchanges texts with added
-contacts, and it can't text you first until you have texted it once.
+Then send one text from your phone to your Linq number. A Shared line only
+exchanges texts with added contacts, and everyone needs to text the line once
+first before it can text back.
 
 ## 4. Pick your agent
 
@@ -112,10 +116,11 @@ switchboard init
 ```
 
 Register `switchboard mcp` (no agent argument) as a stdio MCP server in your
-client, then ask the agent to find your chat with `list_chats`, join it, and
-call `send`.
+client, and set the server's working directory to the folder where you ran
+`switchboard init`. Then ask the agent to find your chat with `list_chats`,
+join it, and call `send`.
 
-Nothing is pushed into the session in polling mode: the agent checks for
+Nothing is pushed into the session in polling mode: ask the agent to check for
 replies with `history` passing `after` set to its last `message_id`. Clients
 that support MCP Events (such as OpenCode automations) can subscribe to
 `message.received` on bare `switchboard mcp` to start a turn when a text
@@ -124,16 +129,23 @@ arrives in a joined chat (events carry ids only; read the message with
 
 ## 5. Keep receiving texts after restarts
 
-Joins live per session in memory, not in `switchboard.toml`. Add a line like
-this to your agent's instructions or role file (`CLAUDE.md`, `AGENTS.md`, etc.)
-so it rejoins automatically on restart:
+Joins live per session in memory, not in `switchboard.toml`. An instruction
+file (`CLAUDE.md`, `AGENTS.md`) only runs once the agent has a turn, so after a
+restart start the agent with a first prompt—for example:
 
-> On start, join my chat on linq.
+```sh
+claude "Join my chat on linq"
+```
+
+—or tell it once after opening the session.
 
 ## 6. Reply from your phone
 
-When your agent texts you, reply from your phone. Your text arrives in the open
-session as a new turn, and the agent answers in the same chat with `send`.
+When your agent texts you, reply from your phone. For Claude Code, Codex, and
+ACP agents, your reply arrives in the open session as a new turn and the agent
+answers in the same chat with `send`. Bare polling clients don't start a new
+turn when a reply arrives: ask the agent to check `history` (unless your client
+supports MCP Events).
 
 ## Tools
 
