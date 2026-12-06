@@ -16,8 +16,8 @@ use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, duplex};
 use tokio::process::Command;
 
-use crate::claude::new_socket;
 use crate::fake::{FakeService, message};
+use crate::plugin::new_socket;
 
 /// One end of a line-delimited JSON-RPC connection.
 struct Peer<R, W> {

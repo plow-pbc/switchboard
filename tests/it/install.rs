@@ -1,10 +1,12 @@
-//! `install` and `uninstall`, against fake Claude Code and Codex CLIs.
+//! `install` and `uninstall`, against fake Claude Code, Codex and Pi CLIs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use switchboard::install::{install_claude, install_codex, uninstall_claude, uninstall_codex};
+use switchboard::install::{
+    install_claude, install_codex, install_pi, uninstall_claude, uninstall_codex, uninstall_pi,
+};
 
 /// A folder of its own holding a fake `claude` that records each command it
 /// is given in `calls.log`. Removing what isn't there fails with a complaint,
@@ -120,8 +122,83 @@ fn a_failing_codex_cli_fails_the_install() {
 }
 
 #[test]
+fn pi_install_writes_the_extension_and_installs_it_for_the_user() {
+    let (pi, folder) = fake_codex("pi", 0);
+    let extension = folder.join("pi/switchboard.ts");
+    install_pi(&pi, Path::new("/bin/switchboard"), &extension).unwrap();
+    uninstall_pi(&pi, &extension).unwrap();
+    let extension_path = extension.display();
+    let expected = format!("install {extension_path}\nremove {extension_path}\n");
+    assert_eq!(calls(&folder), expected);
+    let written = fs::read_to_string(&extension).unwrap();
+    assert!(written.contains("const SWITCHBOARD = \"/bin/switchboard\"\n"));
+    assert!(written.contains("args: ['mcp', 'pi']"));
+}
+
+#[test]
+fn a_failing_pi_cli_fails_the_install_and_the_uninstall() {
+    let (pi, folder) = fake_codex("failed-pi", 1);
+    let extension = folder.join("pi/switchboard.ts");
+    let error = install_pi(&pi, Path::new("/bin/switchboard"), &extension).unwrap_err();
+    assert!(error.to_string().contains(r#""install""#), "{error}");
+    let error = uninstall_pi(&pi, &extension).unwrap_err();
+    assert!(error.to_string().contains(r#""remove""#), "{error}");
+}
+
+#[test]
+fn uninstall_pi_says_to_reload_only_once_pi_has_removed_it() {
+    // What the stand-in Pi CLI does, whether uninstall succeeds, and whether
+    // it says to reload.
+    let cases = [
+        ("removed", "exit 0", true, true),
+        (
+            "not-installed",
+            "echo \"No matching package found for $2\" >&2; exit 1",
+            true,
+            false,
+        ),
+        (
+            "failed",
+            "echo 'pi: permission denied' >&2; exit 1",
+            false,
+            false,
+        ),
+        // With malformed settings, Pi says so and that it found no package.
+        (
+            "malformed-settings",
+            "echo 'pi: malformed settings.json' >&2; \
+             echo \"No matching package found for $2\" >&2; exit 1",
+            false,
+            false,
+        ),
+    ];
+    for (case, answer, succeeds, reloads) in cases {
+        let (_, folder) = fake_codex(&format!("uninstall-pi-{case}"), 0);
+        let script =
+            format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\n{answer}\n");
+        write_script(&folder.join("pi"), &script);
+        let uninstall = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+            .args(["uninstall", "pi"])
+            .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+            .env("HOME", &folder)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&uninstall.stdout);
+        let stderr = String::from_utf8_lossy(&uninstall.stderr);
+        assert_eq!(uninstall.status.success(), succeeds, "{case}: {stderr}");
+        assert_eq!(stdout.contains("/reload"), reloads, "{case}: {stdout}");
+        assert_eq!(stderr.contains("pi: "), !succeeds, "{case}: {stderr}");
+        // Pi's "No matching package" is passed on only alongside another
+        // complaint.
+        let passed_on = stderr.contains("No matching package");
+        assert_eq!(passed_on, case == "malformed-settings", "{case}: {stderr}");
+        assert!(calls(&folder).starts_with("remove "), "{case}");
+    }
+}
+
+#[test]
 fn uninstall_fails_when_the_agent_cli_cannot_run() {
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "pi"] {
         let uninstall = Command::new(env!("CARGO_BIN_EXE_switchboard"))
             .args(["uninstall", agent])
             .env("PATH", "")

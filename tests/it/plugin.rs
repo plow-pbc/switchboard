@@ -1,4 +1,5 @@
-//! The Claude Code agent tool's socket, driven by a fake plugin.
+//! The socket of an agent tool woken through its plugin, driven by a fake
+//! plugin.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,8 +9,8 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use switchboard::agent::AgentTool;
 use switchboard::chat::Message;
-use switchboard::claude::{ClaudeCode, socket_path};
 use switchboard::delivery::Delivery;
+use switchboard::plugin::{PluginSocket, socket_path};
 use switchboard::tools::Joined;
 
 use crate::fake::{FakeService, message};
@@ -51,13 +52,13 @@ pub fn new_socket() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let home = PathBuf::from(format!("/tmp/sb-{}-{n}", std::process::id()));
-    socket_path(&home, 4242)
+    socket_path(&home, "agent", 4242)
 }
 
 #[tokio::test]
 async fn a_wake_is_delivered_once_the_plugin_acknowledges_it() {
     let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let agent = PluginSocket::listen(socket.clone()).unwrap();
     let plugin = Plugin::new(&socket);
 
     let session = async {
@@ -65,7 +66,7 @@ async fn a_wake_is_delivered_once_the_plugin_acknowledges_it() {
         assert_eq!(wake["text"], "<switchboard>hello</switchboard>");
         plugin.ack(wake["id"].as_str().unwrap()).await;
     };
-    tokio::join!(claude.deliver("<switchboard>hello</switchboard>"), session);
+    tokio::join!(agent.deliver("<switchboard>hello</switchboard>"), session);
 }
 
 #[tokio::test]
@@ -74,7 +75,7 @@ async fn an_unacknowledged_wake_is_offered_again() {
     // is no longer on offer: either way it gets the same wake again.
     for stray_ack in [None, Some("an-earlier-wake")] {
         let socket = new_socket();
-        let claude = ClaudeCode::listen(socket.clone()).unwrap();
+        let agent = PluginSocket::listen(socket.clone()).unwrap();
         let plugin = Plugin::new(&socket);
 
         let session = async {
@@ -86,19 +87,19 @@ async fn an_unacknowledged_wake_is_offered_again() {
             assert_eq!(again, first);
             plugin.ack(again["id"].as_str().unwrap()).await;
         };
-        tokio::join!(claude.deliver("wake"), session);
+        tokio::join!(agent.deliver("wake"), session);
     }
 }
 
 #[tokio::test]
 async fn wakes_go_out_one_after_another() {
     let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let agent = PluginSocket::listen(socket.clone()).unwrap();
     let plugin = Plugin::new(&socket);
 
     let deliveries = async {
-        claude.deliver("first").await;
-        claude.deliver("second").await;
+        agent.deliver("first").await;
+        agent.deliver("second").await;
     };
     let session = async {
         for text in ["first", "second"] {
@@ -119,10 +120,10 @@ async fn the_socket_is_private_and_removed_on_drop() {
     let folder = socket.parent().unwrap();
     std::fs::create_dir_all(folder).unwrap();
     std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let agent = PluginSocket::listen(socket.clone()).unwrap();
     let folder = std::fs::metadata(folder).unwrap();
     assert_eq!(folder.permissions().mode() & 0o777, 0o700);
-    drop(claude);
+    drop(agent);
     assert!(!socket.exists());
 }
 
@@ -131,13 +132,13 @@ async fn a_stale_socket_file_is_replaced() {
     let socket = new_socket();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     std::fs::write(&socket, "left by an earlier switchboard").unwrap();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
+    let agent = PluginSocket::listen(socket.clone()).unwrap();
     let plugin = Plugin::new(&socket);
     let session = async {
         let wake = plugin.next().await;
         plugin.ack(wake["id"].as_str().unwrap()).await;
     };
-    tokio::join!(claude.deliver("wake"), session);
+    tokio::join!(agent.deliver("wake"), session);
 }
 
 #[tokio::test(start_paused = true)]
@@ -148,8 +149,8 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let at = "2026-12-04T18:00:00Z".to_owned();
     joined.borrow_mut().insert("chat-123".to_owned(), at);
     let socket = new_socket();
-    let claude = ClaudeCode::listen(socket.clone()).unwrap();
-    let mut delivery = Delivery::new("linq", &service, &joined, &claude);
+    let agent = PluginSocket::listen(socket.clone()).unwrap();
+    let mut delivery = Delivery::new("linq", &service, &joined, &agent);
     let from_them = |id: &str| Message {
         sent: "2026-12-04T18:02:11Z".to_owned(),
         ..message(id, "hi")

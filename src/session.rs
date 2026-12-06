@@ -18,13 +18,13 @@ use tokio::task::{LocalSet, spawn_local};
 use crate::acp::Acp;
 use crate::agent::{self, AgentTool};
 use crate::chat::{Chat, ChatService, Inbound, Listing, Message, Page};
-use crate::claude::{self, ClaudeCode};
 use crate::codex::Codex;
 use crate::config::{self, Config};
 use crate::delivery::Delivery;
 use crate::error::{Code, ToolError};
 use crate::linq::LinqService;
 use crate::mcp::{self, Mode};
+use crate::plugin::PluginSocket;
 use crate::tools::Tools;
 
 /// The only chat service so far.
@@ -48,12 +48,12 @@ pub async fn bare(folder: &Path) -> Result<(), String> {
     until_signal(serve_tools(tools, Mode::Bare)).await
 }
 
-/// `switchboard mcp claude`: the session of the Claude Code process
-/// `claude_pid`, which started switchboard in `folder`.
-pub async fn claude(folder: &Path, home: &Path, claude_pid: u32) -> Result<(), String> {
-    let socket = claude::socket_path(home, claude_pid);
+/// `switchboard mcp claude|pi`: the session that started switchboard in
+/// `folder`, woken through switchboard's plugin in it, which asks on
+/// `socket`.
+pub async fn plugin(folder: &Path, socket: PathBuf) -> Result<(), String> {
     let agent = || {
-        ClaudeCode::listen(socket.clone())
+        PluginSocket::listen(socket.clone())
             .map_err(|e| format!("can't listen on {}: {e}", socket.display()))
     };
     serve_folder(folder, agent).await

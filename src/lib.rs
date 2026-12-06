@@ -4,7 +4,6 @@
 pub mod acp;
 pub mod agent;
 pub mod chat;
-pub mod claude;
 pub mod codex;
 pub mod config;
 pub mod delivery;
@@ -13,6 +12,7 @@ mod events;
 pub mod install;
 mod linq;
 pub mod mcp;
+pub mod plugin;
 pub mod session;
 pub mod tools;
 pub mod update;

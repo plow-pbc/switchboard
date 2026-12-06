@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use std::{fs, io};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use switchboard::{acp, install, session, update};
+use switchboard::{acp, install, plugin, session, update};
 
 static VERSION: LazyLock<String> = LazyLock::new(|| update::version(update::RELEASE_TAG));
 
@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the MCP server (bare for any polling client, or pass claude/codex to push incoming messages).
+    /// Run the MCP server (bare for any polling client, or pass claude/codex/pi to push incoming messages).
     Mcp { agent: Option<Agent> },
     /// Create switchboard.toml in this folder, turning switchboard on here.
     Init,
@@ -45,11 +45,13 @@ enum Command {
 enum Agent {
     Claude,
     Codex,
+    Pi,
 }
 
 fn main() -> ExitCode {
     let claude = Path::new("claude");
     let codex = Path::new("codex");
+    let pi = Path::new("pi");
     let done = match Cli::parse().command {
         Command::Init => init(),
         Command::Install {
@@ -68,6 +70,10 @@ fn main() -> ExitCode {
         Command::Uninstall {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
+        Command::Install { agent: Agent::Pi } => std::env::current_exe()
+            .and_then(|switchboard| install::install_pi(pi, &switchboard, &pi_extension()))
+            .and_then(|()| install::create_config(&std::env::current_dir()?).map(drop)),
+        Command::Uninstall { agent: Agent::Pi } => install::uninstall_pi(pi, &pi_extension()),
         Command::Update => self_update(),
         Command::Acp { prompt, command } => std::env::current_dir().and_then(|folder| {
             let home = std::env::home_dir().expect("a home folder");
@@ -80,10 +86,13 @@ fn main() -> ExitCode {
         Command::Mcp { agent: None } => mcp_bare(),
         Command::Mcp {
             agent: Some(Agent::Claude),
-        } => mcp_claude(),
+        } => mcp_plugin("claude"),
         Command::Mcp {
             agent: Some(Agent::Codex),
         } => mcp_codex(),
+        Command::Mcp {
+            agent: Some(Agent::Pi),
+        } => mcp_plugin("pi"),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -111,14 +120,16 @@ fn mcp_bare() -> io::Result<()> {
     run_session(session::bare(&folder))
 }
 
-/// Serve the Claude Code session that started switchboard, in its folder.
-fn mcp_claude() -> io::Result<()> {
+/// Serve the session of the agent tool `agent` (Claude Code or Pi) that
+/// started switchboard, in its folder, through switchboard's plugin in it.
+fn mcp_plugin(agent: &str) -> io::Result<()> {
     let folder = std::env::current_dir()?;
     let home = std::env::home_dir().expect("a home folder");
-    // Claude Code starts switchboard itself. Its CLAUDE_PID would be wrong
-    // here: a session started from inside another inherits the outer one's.
-    let claude_pid = std::os::unix::process::parent_id();
-    run_session(session::claude(&folder, &home, claude_pid))
+    // The agent tool starts switchboard itself. Claude Code's CLAUDE_PID
+    // would be wrong here: a session started from inside another inherits
+    // the outer one's.
+    let socket = plugin::socket_path(&home, agent, std::os::unix::process::parent_id());
+    run_session(session::plugin(&folder, socket))
 }
 
 /// Serve the Codex thread that started switchboard, in its folder.
@@ -158,6 +169,12 @@ fn self_update() -> io::Result<()> {
 fn claude_plugin() -> PathBuf {
     let home = std::env::home_dir().expect("a home folder");
     home.join(".switchboard").join("claude-plugin")
+}
+
+/// Where `install pi` writes switchboard's Pi extension.
+fn pi_extension() -> PathBuf {
+    let home = std::env::home_dir().expect("a home folder");
+    home.join(".switchboard").join("pi").join("switchboard.ts")
 }
 
 #[cfg(test)]

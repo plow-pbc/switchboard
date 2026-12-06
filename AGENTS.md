@@ -22,8 +22,9 @@ CI runs the same checks; all must pass (toolchain pinned in
 - `cargo test` — all tests pass.
 - `cargo deny check` — no advisories and only licences allowed in `deny.toml`
   (`cargo install cargo-deny`).
-- `node --test plugin/switchboard/hooks/deliver.test.ts` — the plugin's hook
-  against a stub Claude Code (Node 23.6 or later, which runs TypeScript).
+- `node --test plugin/switchboard/hooks/deliver.test.ts plugin/pi/switchboard.test.ts`
+  — the Claude Code plugin's hook and the Pi extension against stubs (Node 23.6
+  or later, which runs TypeScript).
 
 ## Review (maintainers)
 
