@@ -8,12 +8,12 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde_json::Value;
 use switchboard::agent::AgentTool;
-use switchboard::chat::Message;
+use switchboard::agent::plugin::{PluginSocket, socket_path};
 use switchboard::delivery::Delivery;
-use switchboard::plugin::{PluginSocket, socket_path};
+use switchboard::provider::Message;
 use switchboard::tools::Joined;
 
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 
 /// The plugin's side: HTTP over the session's socket.
 pub struct Plugin {
@@ -143,7 +143,7 @@ async fn a_stale_socket_file_is_replaced() {
 
 #[tokio::test(start_paused = true)]
 async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = Joined::default();
     let at = "2026-12-04T18:00:00Z".to_owned();

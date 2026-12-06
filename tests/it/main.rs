@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use switchboard::config::{self, Config};
 use switchboard::tools::Tools;
 
-use crate::fake::FakeService;
+use crate::fake::FakeProvider;
 
 /// A new, empty folder of its own.
 fn temp_dir() -> PathBuf {
@@ -43,7 +43,7 @@ fn config_file() -> PathBuf {
 }
 
 /// The tools over `service`, with a fresh config.
-fn linq_tools(service: FakeService) -> Tools<FakeService> {
+fn linq_tools(service: FakeProvider) -> Tools<FakeProvider> {
     let config = Config::load(&config_file()).unwrap();
     Tools::new("linq", service, config)
 }

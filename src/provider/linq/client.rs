@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use super::markdown;
 use super::message::{Handle, LinqMessage, RemoteFile};
-use crate::chat::{Chat, Listing, Message, Page};
 use crate::error::{Code, ToolError};
+use crate::provider::{Chat, Listing, Message, Page};
 
 const BASE_URL: &str = "https://api.linqapp.com/api/partner";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -527,7 +527,7 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::linq::webhook::tests::signing_secret;
+    use crate::provider::linq::webhook::tests::signing_secret;
 
     /// The webhook URL a leftover subscription on the fake server points at.
     pub(crate) const WEBHOOK_URL: &str = "https://hooks.example.com/linq";

@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 use std::{fs, io};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use switchboard::{acp, install, plugin, session, update};
+use switchboard::agent::{acp, plugin};
+use switchboard::{install, session, update};
 
 static VERSION: LazyLock<String> = LazyLock::new(|| update::version(update::RELEASE_TAG));
 

@@ -10,7 +10,7 @@ use switchboard::mcp::{
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
-use crate::fake::FakeService;
+use crate::fake::FakeProvider;
 use crate::linq_tools;
 
 /// The agent tool's ends of the server's stdin and stdout.
@@ -58,8 +58,8 @@ impl Agent {
 /// Run `test` as an agent talking to a server in `mode` over `service`.
 pub async fn with_server(
     mode: Mode,
-    service: FakeService,
-    test: impl AsyncFnOnce(Agent, Rc<Tools<FakeService>>),
+    service: FakeProvider,
+    test: impl AsyncFnOnce(Agent, Rc<Tools<FakeProvider>>),
 ) {
     let (agent, input, output) = connect();
     let tools = Rc::new(linq_tools(service));
@@ -78,8 +78,8 @@ pub fn modern(mut params: Value) -> Value {
     params
 }
 
-fn one_chat() -> FakeService {
-    let service = FakeService::new();
+fn one_chat() -> FakeProvider {
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     service
 }
@@ -92,7 +92,7 @@ fn history_call(id: &str) -> String {
 
 #[tokio::test]
 async fn initialize_gives_the_server_instructions() {
-    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
+    with_server(Mode::Agent, FakeProvider::new(), async |mut agent, _| {
         let params = json!({"protocolVersion": "2025-03-26", "capabilities": {}});
         let reply = agent.request("initialize", params).await;
         let result = &reply["result"];
@@ -107,11 +107,15 @@ async fn initialize_gives_the_server_instructions() {
 
 #[tokio::test]
 async fn tools_list_gives_the_six_definitions() {
-    with_server(Mode::Agent, FakeService::new(), async |mut agent, tools| {
-        let reply = agent.request("tools/list", json!({})).await;
-        assert_eq!(reply["result"]["tools"], json!(tools.definitions()));
-        assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 6);
-    })
+    with_server(
+        Mode::Agent,
+        FakeProvider::new(),
+        async |mut agent, tools| {
+            let reply = agent.request("tools/list", json!({})).await;
+            assert_eq!(reply["result"]["tools"], json!(tools.definitions()));
+            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 6);
+        },
+    )
     .await;
 }
 
@@ -142,7 +146,7 @@ async fn a_tool_result_or_failure_is_one_text_block_of_json() {
 
 #[tokio::test]
 async fn protocol_errors_are_json_rpc_errors() {
-    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
+    with_server(Mode::Agent, FakeProvider::new(), async |mut agent, _| {
         let unknown_tool = agent
             .request(
                 "tools/call",
@@ -238,7 +242,7 @@ async fn a_closed_output_stops_the_server() {
 
 #[tokio::test]
 async fn bare_mode_speaks_2026_07_28_beside_the_handshake() {
-    with_server(Mode::Bare, FakeService::new(), async |mut agent, tools| {
+    with_server(Mode::Bare, FakeProvider::new(), async |mut agent, tools| {
         let discover = agent.request("server/discover", modern(json!({}))).await;
         let result = &discover["result"];
         assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
@@ -279,7 +283,7 @@ async fn bare_mode_speaks_2026_07_28_beside_the_handshake() {
 
 #[tokio::test]
 async fn agent_modes_refuse_2026_07_28_and_events() {
-    with_server(Mode::Agent, FakeService::new(), async |mut agent, _| {
+    with_server(Mode::Agent, FakeProvider::new(), async |mut agent, _| {
         for method in ["server/discover", "events/list", "events/stream"] {
             let reply = agent.request(method, modern(json!({}))).await;
             assert_eq!(reply["error"]["code"], -32601, "{method}");
@@ -320,7 +324,7 @@ async fn the_end_of_input_ends_an_open_stream() {
         // No final reply: the output just ends.
         assert_eq!(agent.read().await, None);
     };
-    let tools = Rc::new(linq_tools(FakeService::new()));
+    let tools = Rc::new(linq_tools(FakeProvider::new()));
     let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_, _| {}), client);
     served.unwrap();
 }
@@ -330,7 +334,7 @@ async fn bare_mode_tells_a_board_session_that_history_takes_no_after() {
     let path = crate::config_file();
     std::fs::write(&path, "[board]\n").unwrap();
     let config = switchboard::config::Config::load(&path).unwrap();
-    let tools = Rc::new(Tools::new("board", FakeService::new(), config));
+    let tools = Rc::new(Tools::new("board", FakeProvider::new(), config));
     let (mut agent, input, output) = connect();
     tokio::select! {
         served = serve(input, output, tools, Mode::Bare, |_, _| {}) => panic!("{served:?}"),

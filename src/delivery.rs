@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::AgentTool;
-use crate::chat::{ChatService, Inbound, Message, Page, instant};
+use crate::provider::{Inbound, Message, Page, Provider, instant};
 use crate::tools::Joined;
 use crate::wake;
 
@@ -31,7 +31,7 @@ pub struct Delivery<'a, S, A> {
     delivered: BTreeMap<String, BTreeSet<String>>,
 }
 
-impl<'a, S: ChatService, A: AgentTool> Delivery<'a, S, A> {
+impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     pub fn new(
         provider: impl Into<String>,
         service: &'a S,

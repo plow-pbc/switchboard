@@ -8,15 +8,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use switchboard::chat::Message;
 use switchboard::config::{self, Config};
 use switchboard::mcp::INSTRUCTIONS;
+use switchboard::provider::Message;
 use switchboard::session::run_acp;
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, duplex};
 use tokio::process::Command;
 
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 use crate::plugin::new_socket;
 
 /// One end of a line-delimited JSON-RPC connection.
@@ -64,7 +64,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
 
 #[tokio::test]
 async fn an_acp_agent_gets_the_tools_and_one_prompt_per_text() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let path = crate::config_file();
     let tools = Rc::new(Tools::new("linq", service, Config::load(&path).unwrap()));

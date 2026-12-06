@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-use crate::chat::Message;
+use crate::provider::Message;
 
 /// An attachment still on Linq's servers.
 #[derive(Clone, Debug, PartialEq, Eq)]

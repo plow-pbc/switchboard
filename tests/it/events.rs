@@ -5,17 +5,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use switchboard::chat::Message;
 use switchboard::config::Config;
 use switchboard::mcp::{Mode, serve};
+use switchboard::provider::Message;
 use switchboard::tools::Tools;
 
 use crate::config_file;
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 use crate::mcp::{Agent, connect, modern, with_server};
 
-fn two_chats() -> FakeService {
-    let service = FakeService::new();
+fn two_chats() -> FakeProvider {
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     service.add_chat("chat-456", None, false);
     service
@@ -158,7 +158,7 @@ async fn one_stream_at_a_time_until_it_is_cancelled() {
 async fn board_offers_no_events_since_history_cant_poll_after_a_message() {
     let path = config_file();
     std::fs::write(&path, "[board]\n").unwrap();
-    let tools = Tools::new("board", FakeService::new(), Config::load(&path).unwrap());
+    let tools = Tools::new("board", FakeProvider::new(), Config::load(&path).unwrap());
     let (mut agent, input, output) = connect();
     tokio::select! {
         served = serve(input, output, Rc::new(tools), Mode::Bare, |_, _| {}) => panic!("{served:?}"),

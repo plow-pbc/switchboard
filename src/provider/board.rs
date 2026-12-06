@@ -14,11 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
-use crate::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant};
 use crate::config;
 use crate::error::{Code, ToolError};
+use crate::provider::{Attachment, Chat, Inbound, Listing, Message, Page, Provider, instant};
 
-pub struct BoardService {
+pub struct BoardProvider {
     /// The CLI and the arguments every run starts with.
     cli: Vec<String>,
     /// Whether joining starts `tail`.
@@ -33,11 +33,11 @@ pub struct BoardService {
     catch_up: Cell<bool>,
 }
 
-impl BoardService {
+impl BoardProvider {
     /// Board as the `[board]` table of the config at `path` sets it up. The
     /// profile (`as`) keeps the agent's posts apart from its person's, who
     /// has the same login.
-    pub fn new(path: &Path, receiving: bool) -> Result<BoardService, String> {
+    pub fn new(path: &Path, receiving: bool) -> Result<BoardProvider, String> {
         let mut cli = ["npx", "--yes", "@vercel/board"].map(String::from).to_vec();
         if let Some(scope) = config::setting(path, "board", "scope")? {
             cli.extend(["--scope".to_owned(), scope]);
@@ -45,11 +45,11 @@ impl BoardService {
         let profile = config::setting(path, "board", "as")?;
         let profile = profile.unwrap_or_else(|| "switchboard".to_owned());
         cli.extend(["--as".to_owned(), profile]);
-        Ok(BoardService::with(cli, receiving))
+        Ok(BoardProvider::with(cli, receiving))
     }
 
-    fn with(cli: Vec<String>, receiving: bool) -> BoardService {
-        BoardService {
+    fn with(cli: Vec<String>, receiving: bool) -> BoardProvider {
+        BoardProvider {
             cli,
             receiving,
             me: OnceCell::new(),
@@ -185,7 +185,7 @@ impl Tail {
     /// it prints that first, which only gives where it starts, so this
     /// returns once nothing new can be missed. On a board with no events it
     /// returns after `NEWEST_WAIT`, with no cursor.
-    async fn start(service: &BoardService, cursor: Option<String>) -> std::io::Result<Tail> {
+    async fn start(service: &BoardProvider, cursor: Option<String>) -> std::io::Result<Tail> {
         let mut args = vec!["tail"];
         match &cursor {
             Some(cursor) => args.extend(["--after", cursor]),
@@ -229,7 +229,7 @@ impl Drop for Tail {
     }
 }
 
-impl ChatService for BoardService {
+impl Provider for BoardProvider {
     /// The board's channels: everyone on the team can post in each.
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
         #[derive(Deserialize)]
@@ -415,7 +415,7 @@ mod tests {
     /// A fake Board CLI in a fresh folder: a shell script that saves each
     /// run's arguments to `args`, answers `whoami` as `user-123+bot`, and
     /// otherwise runs `rest`.
-    fn fake_board(name: &str, rest: &str) -> (BoardService, PathBuf) {
+    fn fake_board(name: &str, rest: &str) -> (BoardProvider, PathBuf) {
         let folder =
             std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -442,7 +442,7 @@ mod tests {
             "--as".into(),
             "bot".into(),
         ];
-        (BoardService::with(cli, true), folder)
+        (BoardProvider::with(cli, true), folder)
     }
 
     /// A message as the CLI prints it, posted by `by`.

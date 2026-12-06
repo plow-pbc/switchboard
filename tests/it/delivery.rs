@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use serde_json::json;
 use switchboard::agent::AgentTool;
-use switchboard::chat::{ChatService, Inbound, Message};
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
+use switchboard::provider::{Inbound, Message, Provider};
 use switchboard::tools::{Joined, Tools};
 
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 
 /// An agent tool that takes every wake at once.
 #[derive(Default)]
@@ -47,7 +47,10 @@ fn join(joined: &Joined, at: &str) {
         .insert("chat-123".to_owned(), at.to_owned());
 }
 
-fn start<'a>(service: &'a FakeService, joined: &'a Joined) -> Delivery<'a, FakeService, FakeAgent> {
+fn start<'a>(
+    service: &'a FakeProvider,
+    joined: &'a Joined,
+) -> Delivery<'a, FakeProvider, FakeAgent> {
     Delivery::new("linq", service, joined, FakeAgent::default())
 }
 
@@ -69,8 +72,8 @@ fn from_me(id: &str, sent: &str) -> Message {
 
 /// Push a message into the fake service and hand it to delivery as it arrives.
 async fn arrive(
-    delivery: &mut Delivery<'_, FakeService, FakeAgent>,
-    service: &FakeService,
+    delivery: &mut Delivery<'_, FakeProvider, FakeAgent>,
+    service: &FakeProvider,
     chat_id: &str,
     message: Message,
 ) {
@@ -79,7 +82,7 @@ async fn arrive(
 }
 
 /// Hand the next message out of the fake service to delivery.
-async fn receive(delivery: &mut Delivery<'_, FakeService, FakeAgent>, service: &FakeService) {
+async fn receive(delivery: &mut Delivery<'_, FakeProvider, FakeAgent>, service: &FakeProvider) {
     let Inbound::Message { chat_id, message } = service.receive().await else {
         panic!("expected a message");
     };
@@ -88,7 +91,7 @@ async fn receive(delivery: &mut Delivery<'_, FakeService, FakeAgent>, service: &
 
 #[tokio::test]
 async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = Joined::default();
     join(&joined, JOINED);
@@ -110,7 +113,7 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
 
 #[tokio::test]
 async fn an_unjoined_chat_is_skipped_and_a_joined_one_wakes() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, true);
     let joined = Joined::default();
     let mut delivery = start(&service, &joined);
@@ -133,7 +136,7 @@ async fn an_unjoined_chat_is_skipped_and_a_joined_one_wakes() {
 
 #[tokio::test]
 async fn catch_up_delivers_what_was_missed_oldest_first() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = Joined::default();
     join(&joined, JOINED);
@@ -178,7 +181,7 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
 
 #[tokio::test]
 async fn joining_again_skips_what_came_while_left() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = Joined::default();
     join(&joined, JOINED);
@@ -196,7 +199,7 @@ async fn joining_again_skips_what_came_while_left() {
 
 #[tokio::test]
 async fn a_chat_left_during_catch_up_does_not_wake() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = Joined::default();
     join(&joined, JOINED);
@@ -217,20 +220,20 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
 
 /// A session in the folder of `path`: its tools, each with a fake service of
 /// its own, as each session has its own Linq listener.
-fn session(path: &std::path::Path) -> Tools<FakeService> {
-    let service = FakeService::new();
+fn session(path: &std::path::Path) -> Tools<FakeProvider> {
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     Tools::new("linq", service, Config::load(path).unwrap())
 }
 
-async fn join_chat(tools: &Tools<FakeService>) {
+async fn join_chat(tools: &Tools<FakeProvider>) {
     let chat = json!({"provider": "linq", "chat_id": "chat-123"});
     tools.call("join", &chat).await.unwrap().unwrap();
 }
 
 /// A text sent now, reaching every session's listener.
 async fn text_all(
-    sessions: &mut [(&Tools<FakeService>, Delivery<'_, FakeService, FakeAgent>)],
+    sessions: &mut [(&Tools<FakeProvider>, Delivery<'_, FakeProvider, FakeAgent>)],
     id: &str,
 ) {
     let sent = config::now();
@@ -243,7 +246,7 @@ async fn text_all(
     }
 }
 
-fn delivery(tools: &Tools<FakeService>) -> Delivery<'_, FakeService, FakeAgent> {
+fn delivery(tools: &Tools<FakeProvider>) -> Delivery<'_, FakeProvider, FakeAgent> {
     start(tools.service(), tools.joined())
 }
 

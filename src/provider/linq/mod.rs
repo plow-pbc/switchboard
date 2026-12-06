@@ -9,4 +9,4 @@ mod service;
 mod tunnel;
 mod webhook;
 
-pub use service::LinqService;
+pub use service::LinqProvider;

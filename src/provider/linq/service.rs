@@ -19,11 +19,11 @@ use super::listener::Listener;
 use super::message::{Received, RemoteFile};
 use super::tunnel::Tunnel;
 use super::webhook::{self, Receiver};
-use crate::chat::{
-    Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant, newer_than,
-};
 use crate::config::{self, Webhook};
 use crate::error::{Code, ToolError};
+use crate::provider::{
+    Attachment, Chat, Inbound, Listing, Message, Page, Provider, instant, newer_than,
+};
 
 /// How long to wait before starting the listener again after it exits, so a
 /// CLI that fails at once doesn't spin.
@@ -104,7 +104,7 @@ struct Subscribed {
     key: Arc<[u8]>,
 }
 
-pub struct LinqService {
+pub struct LinqProvider {
     /// Made at first use, so a session starts even when the Linq CLI isn't
     /// logged in, and each Linq action then says so.
     client: Lazy<Client>,
@@ -139,21 +139,21 @@ pub struct LinqService {
     restart_at: Cell<Option<Instant>>,
 }
 
-impl LinqService {
+impl LinqProvider {
     /// Linq through the Linq CLI's API key; `listen` starts receiving as
     /// the config file at `config` says.
     /// The file's webhook settings are checked now, so a mistake shows at
     /// once.
-    pub fn receiving(downloads: PathBuf, config: &Path) -> Result<LinqService, String> {
+    pub fn receiving(downloads: PathBuf, config: &Path) -> Result<LinqProvider, String> {
         config::webhook(config)?;
         config::tunnel(config)?;
-        LinqService::with(Lazy::new(), Some("linq"), downloads, Some(config))
+        LinqProvider::with(Lazy::new(), Some("linq"), downloads, Some(config))
     }
 
     /// Linq through the Linq CLI's API key, never listening: actions and
     /// reads work, and `receive` never returns.
-    pub fn connect(downloads: PathBuf) -> Result<LinqService, String> {
-        LinqService::with(Lazy::new(), None, downloads, None)
+    pub fn connect(downloads: PathBuf) -> Result<LinqProvider, String> {
+        LinqProvider::with(Lazy::new(), None, downloads, None)
     }
 
     fn with(
@@ -161,9 +161,9 @@ impl LinqService {
         program: Option<&str>,
         downloads: PathBuf,
         config: Option<&Path>,
-    ) -> Result<LinqService, String> {
+    ) -> Result<LinqProvider, String> {
         std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
-        Ok(LinqService {
+        Ok(LinqProvider {
             client,
             program: program.map(str::to_owned),
             cloudflared: "cloudflared".to_owned(),
@@ -464,7 +464,7 @@ impl LinqService {
     }
 }
 
-impl ChatService for LinqService {
+impl Provider for LinqProvider {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
         self.client()?.list_chats(page).await
     }
@@ -657,24 +657,26 @@ mod tests {
     use crate::agent::AgentTool;
     use crate::config::{self, Config};
     use crate::delivery::Delivery;
-    use crate::linq::client::tests::{FakeLinq, client, fake_linq as fake_api};
-    use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder, write_script};
+    use crate::provider::linq::client::tests::{FakeLinq, client, fake_linq as fake_api};
+    use crate::provider::linq::listener::tests::{
+        LISTENING, fake_linq_running, test_folder, write_script,
+    };
     use crate::tools::{Joined, Tools};
 
     /// A service on the fake API whose fake CLI runs `rest` (`$4` is the
     /// address it forwards to), its listener not started.
-    fn idle_service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+    fn idle_service(name: &str, api_url: &str, rest: &str) -> (LinqProvider, PathBuf) {
         let folder = test_folder(name);
         let program = fake_linq_running(&folder, rest);
         let downloads = folder.join("downloads");
         let program = Some(program.to_str().unwrap());
         let client = Lazy::from(client(api_url));
-        let service = LinqService::with(client, program, downloads, None).unwrap();
+        let service = LinqProvider::with(client, program, downloads, None).unwrap();
         (service, folder)
     }
 
     /// The webhook URL the fake API has a leftover subscription to.
-    const URL: &str = crate::linq::client::tests::WEBHOOK_URL;
+    const URL: &str = crate::provider::linq::client::tests::WEBHOOK_URL;
 
     /// A socket on a free local port, and the port. Handed to a service
     /// as its `reserved` socket, it keeps the port the service's config
@@ -687,7 +689,7 @@ mod tests {
 
     /// A service on the fake API whose `switchboard.toml` sets `webhook_url`
     /// to `url` on a free port, and that port. Not yet listening.
-    fn webhook_service(name: &str, api_url: &str, url: &str) -> (LinqService, PathBuf, u16) {
+    fn webhook_service(name: &str, api_url: &str, url: &str) -> (LinqProvider, PathBuf, u16) {
         let (socket, port) = reserved_port();
         let (service, folder) = configured_service(name, api_url, &webhook_config(url, port));
         service.reserved.replace(Some(socket));
@@ -696,7 +698,7 @@ mod tests {
 
     /// A service on the fake API whose `switchboard.toml` holds `config`,
     /// and whose fake CLI notes each start in `runs`. Not yet listening.
-    fn configured_service(name: &str, api_url: &str, config: &str) -> (LinqService, PathBuf) {
+    fn configured_service(name: &str, api_url: &str, config: &str) -> (LinqProvider, PathBuf) {
         configured_service_running(name, api_url, config, "sleep 5")
     }
 
@@ -706,7 +708,7 @@ mod tests {
         api_url: &str,
         config: &str,
         rest: &str,
-    ) -> (LinqService, PathBuf) {
+    ) -> (LinqProvider, PathBuf) {
         let folder = test_folder(name);
         let rest = format!("echo started >> runs\n{LISTENING}\n{rest}");
         let program = fake_linq_running(&folder, &rest);
@@ -715,7 +717,7 @@ mod tests {
         let program = Some(program.to_str().unwrap());
         let client = Lazy::from(client(api_url));
         let downloads = folder.join("downloads");
-        let service = LinqService::with(client, program, downloads, Some(&path)).unwrap();
+        let service = LinqProvider::with(client, program, downloads, Some(&path)).unwrap();
         (service, folder)
     }
 
@@ -731,7 +733,7 @@ mod tests {
     }
 
     /// The same, listening, with the catch-up due once it starts taken.
-    async fn service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+    async fn service(name: &str, api_url: &str, rest: &str) -> (LinqProvider, PathBuf) {
         let (service, folder) = idle_service(name, api_url, rest);
         service.listen().await.unwrap();
         assert_eq!(service.receive().await, Inbound::CatchUp);
@@ -739,7 +741,7 @@ mod tests {
     }
 
     /// The tools of a session in `folder` over `service`.
-    fn tools(service: LinqService, folder: &std::path::Path) -> Tools<LinqService> {
+    fn tools(service: LinqProvider, folder: &std::path::Path) -> Tools<LinqProvider> {
         let path = folder.join(config::FILE_NAME);
         std::fs::write(&path, "[linq]\n").unwrap();
         Tools::new("linq", service, Config::load(&path).unwrap())
@@ -1016,7 +1018,7 @@ mod tests {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let now = now.unwrap().as_secs();
-        use crate::linq::webhook::tests::{key, signed as sign, wrong_key};
+        use crate::provider::linq::webhook::tests::{key, signed as sign, wrong_key};
         let key = &key();
         let mut unsigned = sign(key, &event("msg-unsigned"), now);
         unsigned.remove("webhook-signature");
@@ -1119,7 +1121,7 @@ mod tests {
     /// A service on the fake API whose `switchboard.toml` asks for a quick
     /// tunnel. Its stand-in cloudflared appends its arguments to `tunnels`,
     /// sets `$run` to the run's number, then runs `rest`. Not yet listening.
-    fn tunnel_service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+    fn tunnel_service(name: &str, api_url: &str, rest: &str) -> (LinqProvider, PathBuf) {
         let config = "[linq]\nlistener = \"tunnel\"\n";
         let (mut service, folder) = configured_service(name, api_url, config);
         let cloudflared = folder.join("cloudflared");
