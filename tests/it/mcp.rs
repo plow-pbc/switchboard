@@ -330,7 +330,7 @@ async fn the_end_of_input_ends_an_open_stream() {
 }
 
 #[tokio::test]
-async fn bare_mode_tells_a_board_session_that_history_takes_no_after() {
+async fn bare_mode_tells_a_board_session_how_board_s_history_reads() {
     let path = crate::config_file();
     std::fs::write(&path, "[board]\n").unwrap();
     let config = switchboard::config::Config::load(&path).unwrap();

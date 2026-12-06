@@ -33,9 +33,9 @@ pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat chan
 /// What a 2026-07-28 client is told: its client may wake it with events.
 pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Join only chats your instructions or the user name (list_chats and history read without joining); reply with send. A message.received event gives only ids for a new message in a joined chat: find its message_id via history (without after), paging next_cursor if needed. Without events, poll with history using after (your last message_id). Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
 
-/// Added to bare mode's instructions for Board, whose `history` takes no
-/// `after` and which has no `message.received`.
-pub const BOARD_INSTRUCTIONS: &str = "On Board, history doesn't take after: call it without after to see each thread's first message and latest reply. Board sends no polling events.";
+/// Added to bare mode's instructions for Board, whose `history` without
+/// `after` sums up threads and which has no `message.received`.
+pub const BOARD_INSTRUCTIONS: &str = "On Board, history without after shows each thread's first message and latest reply; with after it lists every message since, replies included. Board sends no polling events.";
 
 /// The versions with an `initialize` handshake, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
