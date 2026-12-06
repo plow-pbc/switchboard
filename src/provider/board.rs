@@ -612,30 +612,54 @@ esac",
 
     #[tokio::test]
     async fn history_after_leaves_replies_posted_after_the_listing_for_the_next_call() {
-        // The listing sees msg-1's thread up to msg-2; msg-4 is posted
-        // before the thread is read whole, and a thread started meanwhile
-        // (msg-3) isn't listed, so returning msg-4 would skip msg-3.
+        // The listing sees msg-1's thread up to msg-2 and msg-3's up to
+        // msg-5. msg-1's thread is read whole, then gets msg-6; msg-3's is
+        // read after that, with msg-7. Returning msg-7 would let the next
+        // call skip msg-6, as it would a thread started after the listing.
         let at = |minute: u32| format!("2026-12-04T18:{minute:02}:00Z");
         let post = |id: &str, minute| posted(id, "user-456", &at(minute));
+        let whole = |root: String, replies: &[String]| {
+            format!(r#"{{"message":{root},"replies":[{}]}}"#, replies.join(","))
+        };
+        let thread = |root: String, last: String| {
+            format!(r#"{{"message":{root},"replies":2,"last":{last}}}"#)
+        };
         let rest = format!(
             "case \"$*\" in\n\
-             *'read msg-0 '*) echo '{{\"message\":{},\"replies\":[]}}';;\n\
-             *'read msg-1 '*) echo '{{\"message\":{},\"replies\":[{},{},{}]}}';;\n\
-             *) echo '{{\"threads\":[{{\"message\":{},\"replies\":2,\"last\":{}}}]}}';;\nesac",
-            post("msg-0", 0),
-            post("msg-1", 1),
-            post("msg-1a", 1),
-            post("msg-2", 2),
-            post("msg-4", 4),
-            post("msg-1", 1),
-            post("msg-2", 2),
+             *'read msg-0 '*) echo '{}';;\n\
+             *'read msg-1 '*) echo '{}';;\n\
+             *'read msg-3 '*) echo '{}';;\n\
+             *) echo '{{\"threads\":[{},{}]}}';;\nesac",
+            whole(post("msg-0", 0), &[]),
+            whole(post("msg-1", 1), &[post("msg-1a", 1), post("msg-2", 2)]),
+            whole(
+                post("msg-3", 3),
+                &[post("msg-4", 4), post("msg-5", 5), post("msg-7", 7)]
+            ),
+            thread(post("msg-1", 1), post("msg-2", 2)),
+            thread(post("msg-3", 3), post("msg-5", 5)),
         );
         let (service, _) = fake_board("board-after-race", &rest);
 
         let newer = service.history_after("room", "msg-0", 20).await.unwrap();
 
         let ids: Vec<_> = newer.iter().map(|message| &*message.id).collect();
-        assert_eq!(ids, ["msg-1", "msg-1a", "msg-2"]);
+        assert_eq!(ids, ["msg-1", "msg-1a", "msg-2", "msg-3", "msg-4", "msg-5"]);
+    }
+
+    #[tokio::test]
+    async fn history_after_in_a_thread_too_long_to_read_whole_fails_rather_than_not_found() {
+        let post = |id: &str| posted(id, "user-456", "2026-12-04T18:00:00Z");
+        let replies = vec![post("msg-2"); MOST].join(",");
+        let rest = format!(
+            r#"echo '{{"message":{},"replies":[{replies}]}}'"#,
+            post("msg-1")
+        );
+        let (service, _) = fake_board("board-after-long", &rest);
+
+        let error = service.history_after("room", "msg-0", 20).await;
+
+        assert_eq!(error.unwrap_err().code, Code::OperationFailed);
     }
 
     #[tokio::test]
