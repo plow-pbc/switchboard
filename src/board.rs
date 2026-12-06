@@ -164,18 +164,27 @@ struct Event {
     message: Option<Posted>,
 }
 
+/// How long `tail` may take to print the board's newest event. A board
+/// with no events has none to print.
+const NEWEST_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+
 /// A running `tail --json`, and the last event's cursor, where a restart
 /// goes on from.
 struct Tail {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
-    cursor: String,
+    cursor: Option<String>,
 }
 
 impl Tail {
     /// Start `tail` after `cursor`, or else at the board's newest event:
     /// it prints that first, which only gives where it starts, so this
-    /// returns once nothing new can be missed.
+    /// returns once nothing new can be missed. On a board with no events it
+    /// returns after `NEWEST_WAIT`, with no cursor.
     async fn start(service: &BoardService, cursor: Option<String>) -> std::io::Result<Tail> {
         let mut args = vec!["tail"];
         match &cursor {
@@ -191,11 +200,14 @@ impl Tail {
             .spawn()?;
         let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
         let cursor = match cursor {
-            Some(cursor) => cursor,
-            None => {
-                let newest = lines.next_line().await?.unwrap_or_default();
-                serde_json::from_str::<Event>(&newest)?.cursor
-            }
+            Some(cursor) => Some(cursor),
+            None => match tokio::time::timeout(NEWEST_WAIT, lines.next_line()).await {
+                Ok(newest) => {
+                    let newest = newest?.unwrap_or_default();
+                    Some(serde_json::from_str::<Event>(&newest)?.cursor)
+                }
+                Err(_) => None,
+            },
         };
         Ok(Tail {
             child,
@@ -367,7 +379,7 @@ impl ChatService for BoardService {
             let Ok(Some(line)) = tail.lines.next_line().await else {
                 // A pause, so a CLI that fails at once doesn't spin.
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                match Tail::start(self, Some(tail.cursor.clone())).await {
+                match Tail::start(self, tail.cursor.clone()).await {
                     Ok(restarted) => *tail = restarted,
                     Err(error) => eprintln!("switchboard: couldn't restart Board's tail: {error}"),
                 }
@@ -376,7 +388,7 @@ impl ChatService for BoardService {
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
-            tail.cursor = event.cursor;
+            tail.cursor = Some(event.cursor);
             let Some(posted) = event.message.filter(|_| event.kind == "message.posted") else {
                 continue;
             };
@@ -522,7 +534,7 @@ mod tests {
         let at = "2026-12-04T18:00:00Z";
         let rest = format!(
             "if [ -e started ]; then echo '{}'; sleep 5; fi\n\
-             touch started\nsleep 0.2\ntouch positioned\necho '{}'\necho '{}'",
+             touch started\nsleep 0.1\ntouch positioned\necho '{}'\necho '{}'",
             event(
                 "cursor-2",
                 "message.posted",
@@ -559,5 +571,30 @@ mod tests {
         let args = std::fs::read_to_string(folder.join("args")).unwrap();
         assert!(args.contains("tail --last 1 --json"), "{args}");
         assert!(args.contains("tail --after cursor-1 --json"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn on_a_board_with_no_events_tail_starts_without_waiting_for_one() {
+        // `--last 1` prints nothing until the board's first post.
+        let at = "2026-12-04T18:00:00Z";
+        let first = event(
+            "cursor-1",
+            "message.posted",
+            &posted("msg-1", "user-456", at),
+        );
+        // A run after the first, which would resume after msg-1, prints nothing.
+        let rest = format!(
+            "if [ -e started ]; then sleep 5; fi\ntouch started\nsleep 1\necho '{first}'\nsleep 5"
+        );
+        let (service, _) = fake_board("board-empty", &rest);
+
+        service.listen().await.unwrap();
+
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        let received = tokio::time::timeout(Duration::from_secs(3), service.receive());
+        let Ok(Inbound::Message { message, .. }) = received.await else {
+            panic!("expected a message");
+        };
+        assert_eq!(message.id, "msg-1");
     }
 }
