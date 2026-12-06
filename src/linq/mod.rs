@@ -6,6 +6,7 @@ mod listener;
 mod markdown;
 mod message;
 mod service;
+mod tunnel;
 mod webhook;
 
 pub use service::LinqService;
