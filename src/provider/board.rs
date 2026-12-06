@@ -173,8 +173,9 @@ struct Whole {
     replies: Vec<Posted>,
 }
 
-/// The most replies `read <id>`, and threads `read <channel>`, list.
-const MOST: &str = "500";
+/// The most replies `read <id>` lists, the newest, and threads `read
+/// <channel> --after` lists, the oldest by latest activity.
+const MOST: usize = 500;
 
 #[derive(Deserialize)]
 struct Actor {
@@ -358,28 +359,44 @@ impl Provider for BoardProvider {
     ) -> Result<Vec<Message>, ToolError> {
         let key = |posted: &Posted| (instant(&posted.created_at), posted.id.clone());
         let failure = Code::OperationFailed;
+        let most = MOST.to_string();
+        // A full page may leave out messages after `after`, so it can't be
+        // used without a gap.
+        let too_many = || {
+            let message = format!("More than {MOST} threads or replies changed since {after}.");
+            ToolError::new(failure, message).with_next("Read history without after.")
+        };
         let whole = async |id: &str| {
             let read: Whole = self
-                .run(&["read", id, "--limit", MOST], "", failure)
+                .run(&["read", id, "--limit", &most], "", failure)
                 .await?;
-            Ok::<_, ToolError>((read.message, read.replies))
+            if read.replies.len() >= MOST {
+                return Err(too_many());
+            }
+            Ok((read.message, read.replies))
         };
         let (root, replies) = whole(after).await?;
         let anchor = std::iter::once(root)
             .chain(replies)
             .find(|posted| posted.id == after)
             .ok_or_else(|| ToolError::new(Code::NotFound, "Board has no such message."))?;
-        let args = ["read", chat_id, "--after", after, "--limit", MOST];
+        let args = ["read", chat_id, "--after", after, "--limit", &most];
         let read: Threads = self.run(&args, "", failure).await?;
+        if read.threads.len() >= MOST {
+            return Err(too_many());
+        }
         let mut newer = Vec::new();
         for thread in read.threads {
+            // What a thread got after the listing waits for the next call,
+            // since threads started meanwhile aren't in it.
+            let latest = key(thread.last.as_ref().unwrap_or(&thread.message));
             let (root, replies) = if thread.replies > 1 {
                 whole(&thread.message.id).await?
             } else {
                 (thread.message, thread.last.into_iter().collect())
             };
             let posts = std::iter::once(root).chain(replies);
-            newer.extend(posts.filter(|posted| key(posted) > key(&anchor)));
+            newer.extend(posts.filter(|p| key(p) > key(&anchor) && key(p) <= latest));
         }
         newer.sort_by_key(key);
         let mut items = Vec::new();
@@ -591,6 +608,58 @@ esac",
             !args.contains("read msg-3"),
             "a summary that shows every reply is enough"
         );
+    }
+
+    #[tokio::test]
+    async fn history_after_leaves_replies_posted_after_the_listing_for_the_next_call() {
+        // The listing sees msg-1's thread up to msg-2; msg-4 is posted
+        // before the thread is read whole, and a thread started meanwhile
+        // (msg-3) isn't listed, so returning msg-4 would skip msg-3.
+        let at = |minute: u32| format!("2026-12-04T18:{minute:02}:00Z");
+        let post = |id: &str, minute| posted(id, "user-456", &at(minute));
+        let rest = format!(
+            "case \"$*\" in\n\
+             *'read msg-0 '*) echo '{{\"message\":{},\"replies\":[]}}';;\n\
+             *'read msg-1 '*) echo '{{\"message\":{},\"replies\":[{},{},{}]}}';;\n\
+             *) echo '{{\"threads\":[{{\"message\":{},\"replies\":2,\"last\":{}}}]}}';;\nesac",
+            post("msg-0", 0),
+            post("msg-1", 1),
+            post("msg-1a", 1),
+            post("msg-2", 2),
+            post("msg-4", 4),
+            post("msg-1", 1),
+            post("msg-2", 2),
+        );
+        let (service, _) = fake_board("board-after-race", &rest);
+
+        let newer = service.history_after("room", "msg-0", 20).await.unwrap();
+
+        let ids: Vec<_> = newer.iter().map(|message| &*message.id).collect();
+        assert_eq!(ids, ["msg-1", "msg-1a", "msg-2"]);
+    }
+
+    #[tokio::test]
+    async fn history_after_fails_rather_than_skip_what_a_full_page_leaves_out() {
+        let at = "2026-12-04T18:00:00Z";
+        let thread = format!(
+            r#"{{"message":{},"replies":0,"last":null}}"#,
+            posted("msg-1", "user-456", at)
+        );
+        let threads = vec![thread; MOST].join(",");
+        let rest = format!(
+            "case \"$*\" in\n\
+             *'read msg-0 '*) echo '{{\"message\":{},\"replies\":[]}}';;\n\
+             *) echo '{{\"threads\":[{threads}]}}';;\nesac",
+            posted("msg-0", "user-456", at)
+        );
+        let (service, _) = fake_board("board-after-full", &rest);
+
+        let error = service
+            .history_after("room", "msg-0", 20)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, Code::OperationFailed);
     }
 
     #[tokio::test]
