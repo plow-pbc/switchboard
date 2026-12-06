@@ -28,8 +28,8 @@ pub struct BoardService {
     me: OnceCell<String>,
     tail: OnceCell<Mutex<Tail>>,
     started: Notify,
-    /// Set when `tail` starts, so the next `receive` catches up on what was
-    /// posted while it started.
+    /// Set once `tail` has started, so the next `receive` catches up on
+    /// what was posted before its starting point.
     catch_up: Cell<bool>,
 }
 
@@ -67,16 +67,26 @@ impl BoardService {
         command
     }
 
-    /// Run the CLI with `input` on stdin and read its answer; a failure is
-    /// `{ "message": … }` on stderr.
-    async fn run<T: DeserializeOwned>(&self, args: &[&str], input: &str) -> Result<T, ToolError> {
+    /// Run the CLI with `input` on stdin and read its answer. Once it has
+    /// started, a failure is `failure`: `OutcomeUnknown` for a write, which
+    /// may have happened anyway. The CLI explains one as `{ "message": … }`
+    /// on stderr.
+    async fn run<T: DeserializeOwned>(
+        &self,
+        args: &[&str],
+        input: &str,
+        failure: Code,
+    ) -> Result<T, ToolError> {
         #[derive(Deserialize)]
         struct Failure {
             message: String,
         }
-        let failed = |message| ToolError::new(Code::OperationFailed, message);
-        let broke = |e| failed(format!("Couldn't run the Board CLI: {e}."));
-        let mut child = self.command(args).spawn().map_err(broke)?;
+        let mut child = self.command(args).spawn().map_err(|e| {
+            let message = format!("Couldn't run the Board CLI: {e}.");
+            ToolError::new(Code::OperationFailed, message)
+        })?;
+        let failed = |message| ToolError::new(failure, message);
+        let broke = |e| failed(format!("The Board CLI failed: {e}."));
         let mut stdin = child.stdin.take().expect("stdin is piped");
         stdin.write_all(input.as_bytes()).await.map_err(broke)?;
         drop(stdin);
@@ -94,7 +104,7 @@ impl BoardService {
 
     async fn me(&self) -> Result<&str, ToolError> {
         let whoami = async || {
-            let whoami: Actor = self.run(&["whoami"], "").await?;
+            let whoami: Actor = self.run(&["whoami"], "", Code::OperationFailed).await?;
             Ok::<_, ToolError>(whoami.actor)
         };
         Ok(self.me.get_or_try_init(whoami).await?)
@@ -145,19 +155,32 @@ struct Handle {
     handle: String,
 }
 
+/// One event `tail` prints.
+#[derive(Deserialize)]
+struct Event {
+    cursor: String,
+    #[serde(rename = "type")]
+    kind: String,
+    message: Option<Posted>,
+}
+
 /// A running `tail --json`, and the last event's cursor, where a restart
 /// goes on from.
 struct Tail {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
-    cursor: Option<String>,
+    cursor: String,
 }
 
 impl Tail {
-    fn start(service: &BoardService, cursor: Option<String>) -> std::io::Result<Tail> {
+    /// Start `tail` after `cursor`, or else at the board's newest event:
+    /// it prints that first, which only gives where it starts, so this
+    /// returns once nothing new can be missed.
+    async fn start(service: &BoardService, cursor: Option<String>) -> std::io::Result<Tail> {
         let mut args = vec!["tail"];
-        if let Some(cursor) = &cursor {
-            args.extend(["--after", cursor]);
+        match &cursor {
+            Some(cursor) => args.extend(["--after", cursor]),
+            None => args.extend(["--last", "1"]),
         }
         // A process group of its own, so stopping it stops npx's child too.
         let mut child = service
@@ -166,7 +189,14 @@ impl Tail {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
-        let lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let cursor = match cursor {
+            Some(cursor) => cursor,
+            None => {
+                let newest = lines.next_line().await?.unwrap_or_default();
+                serde_json::from_str::<Event>(&newest)?.cursor
+            }
+        };
         Ok(Tail {
             child,
             lines,
@@ -202,7 +232,7 @@ impl ChatService for BoardService {
         let limit = page.limit.to_string();
         let mut args = vec!["channels", "--limit", &limit];
         args.extend(page.cursor.iter().flat_map(|c| ["--after", c.as_str()]));
-        let listed: Channels = self.run(&args, "").await?;
+        let listed: Channels = self.run(&args, "", Code::OperationFailed).await?;
         let chat = |channel: Channel| Chat {
             id: channel.path,
             title: None,
@@ -234,7 +264,8 @@ impl ChatService for BoardService {
         let mut args = vec!["post", reply_to.unwrap_or(chat_id), "--file", "-"];
         let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
         args.extend(files.iter().flat_map(|file| ["--attach", file]));
-        let sent: Sent = self.run(&args, text.unwrap_or_default()).await?;
+        let text = text.unwrap_or_default();
+        let sent: Sent = self.run(&args, text, Code::OutcomeUnknown).await?;
         Ok(sent.message.id)
     }
 
@@ -248,7 +279,8 @@ impl ChatService for BoardService {
     ) -> Result<(), ToolError> {
         let mut args = vec!["react", message_id, emoji];
         args.extend(remove.then_some("--remove"));
-        self.run::<Value>(&args, "").await.map(drop)
+        let reacted = self.run::<Value>(&args, "", Code::OutcomeUnknown).await;
+        reacted.map(drop)
     }
 
     /// The channel's latest `limit` threads, each as its root and latest
@@ -267,7 +299,7 @@ impl ChatService for BoardService {
         let limit = page.limit.to_string();
         let mut args = vec!["read", chat_id, "--limit", &limit];
         args.extend(page.cursor.iter().flat_map(|c| ["--before", c.as_str()]));
-        let read: Threads = self.run(&args, "").await?;
+        let read: Threads = self.run(&args, "", Code::OperationFailed).await?;
         let mut items = Vec::new();
         for thread in read.threads {
             for posted in std::iter::once(thread.message).chain(thread.last) {
@@ -306,7 +338,7 @@ impl ChatService for BoardService {
         }
         self.me().await?;
         let start = async || {
-            let tail = Tail::start(self, None).map_err(|e| {
+            let tail = Tail::start(self, None).await.map_err(|e| {
                 let message = format!("Couldn't start the Board CLI's tail: {e}.");
                 ToolError::new(Code::OperationFailed, message)
             })?;
@@ -319,16 +351,8 @@ impl ChatService for BoardService {
     }
 
     /// The next post `tail` prints. A `tail` that exits starts again after
-    /// the last event it printed; one that printed none starts at the
-    /// newest, and the caller catches up.
+    /// the last event it printed.
     async fn receive(&self) -> Inbound {
-        #[derive(Deserialize)]
-        struct Event {
-            cursor: String,
-            #[serde(rename = "type")]
-            kind: String,
-            message: Option<Posted>,
-        }
         let tail = loop {
             match self.tail.get() {
                 Some(tail) => break tail,
@@ -343,21 +367,16 @@ impl ChatService for BoardService {
             let Ok(Some(line)) = tail.lines.next_line().await else {
                 // A pause, so a CLI that fails at once doesn't spin.
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let cursor = tail.cursor.clone();
-                let resumes = cursor.is_some();
-                match Tail::start(self, cursor) {
+                match Tail::start(self, Some(tail.cursor.clone())).await {
                     Ok(restarted) => *tail = restarted,
                     Err(error) => eprintln!("switchboard: couldn't restart Board's tail: {error}"),
-                }
-                if !resumes {
-                    return Inbound::CatchUp;
                 }
                 continue;
             };
             let Ok(event) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
-            tail.cursor = Some(event.cursor);
+            tail.cursor = event.cursor;
             let Some(posted) = event.message.filter(|_| event.kind == "message.posted") else {
                 continue;
             };
@@ -482,32 +501,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tail_delivers_posts_and_resumes_after_the_last_event_when_it_exits() {
-        // The first run prints a reaction and a post by someone else, then
-        // exits; the run after it prints this session's own post.
+    async fn a_failed_post_may_have_been_posted() {
+        let failure = r#"{"message":"the board didn't answer"}"#;
+        let (service, _) = fake_board("board-post-fails", &format!("echo '{failure}' >&2\nexit 1"));
+
+        let error = service
+            .send("room", Some("hi"), None, &[], None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, Code::OutcomeUnknown);
+    }
+
+    #[tokio::test]
+    async fn tail_starts_from_the_newest_event_and_resumes_after_the_last_one() {
+        // The first run takes a moment to print the board's newest event,
+        // which sets where it starts; then a post by someone else, sent
+        // while the caller caught up; then it exits. The run after it
+        // prints this session's own post.
         let at = "2026-12-04T18:00:00Z";
         let rest = format!(
-            "if [ -e started ]; then echo '{}'; sleep 5; fi\ntouch started\necho '{}'\necho '{}'",
+            "if [ -e started ]; then echo '{}'; sleep 5; fi\n\
+             touch started\nsleep 0.2\ntouch positioned\necho '{}'\necho '{}'",
             event(
-                "cursor-3",
+                "cursor-2",
                 "message.posted",
                 &posted("msg-2", "user-123+bot", at)
             ),
             event(
-                "cursor-1",
-                "reaction.added",
+                "cursor-0",
+                "message.posted",
                 &posted("msg-0", "user-456", at)
             ),
             event(
-                "cursor-2",
+                "cursor-1",
                 "message.posted",
                 &posted("msg-1", "user-456", at)
             ),
         );
         let (service, folder) = fake_board("board-tail", &rest);
-        service.listen().await.unwrap();
-        assert_eq!(service.receive().await, Inbound::CatchUp);
 
+        service.listen().await.unwrap();
+
+        assert!(
+            folder.join("positioned").exists(),
+            "listen waits for the start"
+        );
+        assert_eq!(service.receive().await, Inbound::CatchUp);
         let mut received = Vec::new();
         for _ in 0..2 {
             let Inbound::Message { chat_id, message } = service.receive().await else {
@@ -515,9 +555,9 @@ mod tests {
             };
             received.push(format!("{chat_id} {} {}", message.id, message.from));
         }
-
         assert_eq!(received, ["room msg-1 user-456", "room msg-2 me"]);
         let args = std::fs::read_to_string(folder.join("args")).unwrap();
-        assert!(args.contains("tail --after cursor-2 --json"), "{args}");
+        assert!(args.contains("tail --last 1 --json"), "{args}");
+        assert!(args.contains("tail --after cursor-1 --json"), "{args}");
     }
 }
