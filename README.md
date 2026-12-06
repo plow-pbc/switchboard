@@ -174,14 +174,49 @@ Folders without `switchboard.toml` stay idle. Chats are joined per session in
 memory; a session that never joins runs no listener and receives no texts.
 Downloaded attachments are saved in `.switchboard` next to `switchboard.toml`.
 
+### Receiving through a real webhook (optional)
+
+By default, switchboard receives texts through the `linq webhooks listen`
+development relay. On an always-on machine, a real Linq webhook is more
+reliable: Linq delivers straight to your URL and retries if a delivery fails.
+
+Add `webhook_url` (and optionally `port`, default `8787`) under `[linq]` in
+`switchboard.toml`:
+
+```toml
+[linq]
+webhook_url = "https://switchboard.example.com/linq"
+port = 8787
+```
+
+You only need a public HTTPS URL that forwards `POST` requests to
+`127.0.0.1:8787` (or your chosen `port`). switchboard registers the Linq
+subscription itself, verifies every delivery's signature, and deletes the
+subscription on exit. If another session already holds the port, it falls back
+to the default relay.
+
+Ways to get a public HTTPS URL:
+
+- **Cloud VM:** put a reverse proxy (Caddy, nginx, etc.) in front of
+  `127.0.0.1:8787`.
+- **Cloudflare named tunnel or Tailscale Funnel** *(recommended for always-on
+  machines)*: gives you a fixed HTTPS address forwarding to `127.0.0.1:8787`.
+- **Quick tunnel (to try it):** run
+  `cloudflared tunnel --url http://127.0.0.1:8787` and put the printed
+  `https://…trycloudflare.com` URL in `webhook_url`. The URL changes each time
+  `cloudflared` restarts; update `switchboard.toml` and switchboard follows the
+  new URL automatically.
+
 ## Known limits
 
 - **No security model by design: it runs with your authority.** Anyone who can
   message a joined chat can instruct an agent with access to your machine. Who
   can reach a Linq line is controlled in Linq.
-- **Local trust only.** The local webhook receiver accepts any POST on its port
-  without verifying signatures, and any process run by your user can access the
-  Claude Code plugin socket.
+- **Local trust only (relay and plugin socket).** With the default `linq
+  webhooks listen` relay, the local receiver accepts any POST on its port
+  without verifying signatures (real webhooks configured with `webhook_url`
+  verify Linq's signature). Any process run by your user can access the Claude
+  Code plugin socket.
 - **Sessions and folders.** Only sessions that join a chat start a Linq listener
   and receive its texts; multiple sessions joined to the same chat all receive
   every text. Every active Linq listener sees all chats on the account. Codex

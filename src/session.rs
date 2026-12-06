@@ -69,22 +69,36 @@ pub async fn codex(folder: &Path) -> Result<(), String> {
 /// whose `switchboard.toml` doesn't set up Linq gets the tools but no
 /// listener and no delivery; otherwise the session's first join starts the
 /// Linq listener. Ends once the agent tool closes stdin, or on SIGINT or
-/// SIGTERM; ending stops the Linq listener, which deletes its webhook
+/// SIGTERM; ending stops the Linq listener and deletes its webhook
 /// subscription.
 async fn serve_folder<A: AgentTool + 'static>(
     folder: &Path,
     agent: impl FnOnce() -> Result<A, String>,
 ) -> Result<(), String> {
-    let config = Config::load(&folder.join(config::FILE_NAME))?;
+    let path = folder.join(config::FILE_NAME);
+    let config = Config::load(&path)?;
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
         return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    let service = LinqService::receiving(folder.join(STATE).join("downloads"))?;
+    let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
-    until_signal(run(tools, agent, stdin, stdout)).await
+    serve_linq(tools, agent, stdin, stdout).await
+}
+
+/// `run` over Linq until `input` ends or a signal comes, then delete the
+/// session's webhook subscription.
+pub(crate) async fn serve_linq<A: AgentTool + 'static>(
+    tools: Rc<Tools<LinqService>>,
+    agent: A,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<(), String> {
+    let ended = until_signal(run(tools.clone(), agent, input, output)).await;
+    tools.service().close().await;
+    ended
 }
 
 /// `switchboard acp [--prompt TEXT] -- COMMAND…`: start the ACP agent
@@ -96,11 +110,12 @@ pub async fn acp(
     command: &[String],
     prompt: Option<&str>,
 ) -> Result<(), String> {
-    let config = Config::load(&folder.join(config::FILE_NAME))?;
+    let path = folder.join(config::FILE_NAME);
+    let config = Config::load(&path)?;
     if !config.providers().contains(&PROVIDER) {
         return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
     }
-    let service = LinqService::receiving(folder.join(STATE).join("downloads"))?;
+    let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     let switchboard =
         std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
@@ -115,7 +130,7 @@ pub async fn acp(
         .map_err(|e| format!("can't start {}: {e}", command[0]))?;
     let (to_agent, from_agent) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let session = run_acp(
-        tools,
+        tools.clone(),
         from_agent,
         to_agent,
         folder,
@@ -130,6 +145,7 @@ pub async fn acp(
         }
     })
     .await;
+    tools.service().close().await;
     let _ = fs::remove_file(&socket);
     ended
 }
