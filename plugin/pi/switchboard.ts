@@ -42,7 +42,7 @@ export default function (pi: ExtensionAPI) {
     const waited = new AbortController()
     // Other extensions may add to the message: its tag's message id, which
     // the message's own text can't forge, still identifies it.
-    const id = text.match(/ message_id="[^"]*"/)?.[0] ?? text
+    const id = text.match(/ message_id="[^"]*"/)![0]
     const started = new Promise<boolean>(resolve => {
       handing = { id, started: () => (waited.abort(), resolve(true)) }
     })

@@ -158,28 +158,18 @@ test('a wake another extension rewrites is acknowledged once it starts', async t
   handlers.session_shutdown({ reason: 'quit' })
 })
 
-test('a wake Pi refuses is not acknowledged but handed over again', async t => {
+const failed = 'failed ack: wake-1'
+const retryCases: [string, Answer[], number, string[]][] = [
+  ['a refused wake is handed over again', ['refuse'], 0, [handed, handed, 'pi: message started', 'ack: wake-1']],
+  ['a failed ack is retried alone', [], 2, [handed, 'pi: message started', failed, failed, 'ack: wake-1']],
+]
+for (const [name, answers, failedAcks, expected] of retryCases) test(name, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const folder = project(t)
-  const { handlers, ctx } = loadPi(['refuse'])
-
+  const folder = project(t, failedAcks)
+  const { handlers, ctx } = loadPi(answers)
   handlers.session_start({ reason: 'startup' }, ctx(folder))
   await tickUntil(t, () => seen.includes('ack: wake-1'))
-  assert.deepEqual(seen, [handed, handed, 'pi: message started', 'ack: wake-1'])
-
-  handlers.session_shutdown({ reason: 'quit' })
-})
-
-test('a wake whose ack fails is acknowledged again, not handed over again', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const folder = project(t, 2)
-  const { handlers, ctx } = loadPi()
-
-  handlers.session_start({ reason: 'startup' }, ctx(folder))
-  await tickUntil(t, () => seen.includes('ack: wake-1'))
-  const failed = 'failed ack: wake-1'
-  assert.deepEqual(seen, [handed, 'pi: message started', failed, failed, 'ack: wake-1'])
-
+  assert.deepEqual(seen, expected)
   handlers.session_shutdown({ reason: 'quit' })
 })
 
