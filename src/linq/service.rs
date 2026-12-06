@@ -131,6 +131,8 @@ pub struct LinqService {
     catch_up_at: Cell<Instant>,
     /// How long to wait before the next restart.
     restart_delay: Cell<Duration>,
+    /// When to start the listener again, once it has ended.
+    restart_at: Cell<Option<Instant>>,
 }
 
 impl LinqService {
@@ -170,6 +172,7 @@ impl LinqService {
             downloads,
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
             restart_delay: Cell::new(RESTART_DELAY),
+            restart_at: Cell::new(None),
         })
     }
 
@@ -255,8 +258,9 @@ impl LinqService {
         Ok(Source::Relay(Box::new(listener)))
     }
 
-    /// Start a quick tunnel to a receiver on a free port, then subscribe its
-    /// URL, or point this session's subscription at it.
+    /// Start a quick tunnel to a receiver on a free port, and subscribe its
+    /// URL the first time. After that, `follow` points the subscription at
+    /// each new tunnel.
     async fn start_tunnel(&self) -> Result<Source, ToolError> {
         let socket = TcpListener::bind("127.0.0.1:0").await;
         let socket = socket.map_err(|error| failed(format!("can't listen locally: {error}")))?;
@@ -275,19 +279,10 @@ impl LinqService {
                 failed(format!("couldn't start a quick tunnel: {error}"))
             }
         })?;
-        let url = tunnel.url();
-        let subscribed = (self.subscription.borrow().as_ref())
-            .map(|subscribed| (subscribed.id.clone(), subscribed.key.clone()));
-        let key = match subscribed {
-            None => until_resolved(async || self.subscribe(url).await).await?,
-            Some((id, key)) => {
-                let target = marked(url)?;
-                until_resolved(async || self.client()?.point_webhook(&id, &target).await).await?;
-                if let Some(subscribed) = self.subscription.borrow_mut().as_mut() {
-                    subscribed.url = url.to_owned();
-                }
-                key
-            }
+        let key = self.subscription.borrow().as_ref().map(|s| s.key.clone());
+        let key = match key {
+            Some(key) => key,
+            None => until_resolved(async || self.subscribe(tunnel.url()).await).await?,
         };
         Ok(Source::Tunnel(
             Receiver::serve(socket, key),
@@ -318,21 +313,20 @@ impl LinqService {
         Ok(key)
     }
 
-    /// Point the subscription at the config file's `webhook_url` if it has
-    /// changed. A file that can't be read, or no longer sets one, keeps the
-    /// current URL and says so once.
-    async fn follow_webhook_url(&self) {
+    /// Point the subscription at `source`'s quick tunnel, or else at the
+    /// config file's `webhook_url`, if that has changed. A file that can't be
+    /// read, or no longer sets one, keeps the current URL and says so once.
+    /// One that fails is tried again on the next catch-up.
+    async fn follow(&self, source: &Source) {
         let Some((id, current)) = (self.subscription.borrow().as_ref())
             .map(|subscribed| (subscribed.id.clone(), subscribed.url.clone()))
         else {
             return;
         };
-        if matches!(self.mode.get(), Some(Mode::Tunnel)) {
-            return;
-        }
-        let url = match self.webhook() {
-            Ok(Some(webhook)) => webhook.url,
-            problem => {
+        let url = match (source, self.webhook()) {
+            (Source::Tunnel(_, tunnel), _) => tunnel.url().to_owned(),
+            (_, Ok(Some(webhook))) => webhook.url,
+            (_, problem) => {
                 if !self.warned.replace(true) {
                     let why = problem
                         .err()
@@ -354,7 +348,7 @@ impl LinqService {
                 }
             }
             Err(error) => eprintln!(
-                "switchboard: couldn't point the Linq webhook at the new webhook_url: {}",
+                "switchboard: couldn't point the Linq webhook at the new URL: {}",
                 error.message
             ),
         }
@@ -552,15 +546,22 @@ impl ChatService for LinqService {
         loop {
             // `next` only waits on a channel and the CLI, so the timer can
             // cut it short without losing a message. The timer goes first, so
-            // the catch-up due once the listener starts comes first.
+            // the catch-up due once the listener starts comes first, and
+            // catch-ups go on while an ended listener waits to restart.
+            let restart_at = self.restart_at.get();
             let received = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(self.catch_up_at.get()) => {
-                    self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
-                    self.follow_webhook_url().await;
-                    return Inbound::CatchUp;
+                () = tokio::time::sleep_until(self.catch_up_at.get()) => None,
+                () = tokio::time::sleep_until(restart_at.unwrap_or_else(Instant::now)),
+                    if restart_at.is_some() => None,
+                received = listener.next(), if restart_at.is_none() => {
+                    if received.is_none() {
+                        let at = Instant::now() + self.restart_delay.get();
+                        self.restart_at.set(Some(at));
+                        continue;
+                    }
+                    received
                 }
-                received = listener.next() => received,
             };
             if let Some(Received {
                 chat_id,
@@ -571,12 +572,18 @@ impl ChatService for LinqService {
                 message.files = self.attachments(&chat_id, &message.id, &files).await;
                 return Inbound::Message { chat_id, message };
             }
-            tokio::time::sleep(self.restart_delay.get()).await;
+            if Instant::now() >= self.catch_up_at.get() {
+                self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
+                self.follow(&listener).await;
+                return Inbound::CatchUp;
+            }
             let program = self.program.as_deref().expect("a listener has a program");
             match self.start(program).await {
                 Ok(restarted) => {
                     *listener = restarted;
+                    self.restart_at.set(None);
                     self.restart_delay.set(RESTART_DELAY);
+                    self.follow(&listener).await;
                     return Inbound::CatchUp;
                 }
                 Err(error) => {
@@ -588,6 +595,8 @@ impl ChatService for LinqService {
                         let longer = self.restart_delay.get() * 2;
                         self.restart_delay.set(longer.min(MAX_RESTART_DELAY));
                     }
+                    let at = Instant::now() + self.restart_delay.get();
+                    self.restart_at.set(Some(at));
                 }
             }
         }
@@ -1188,6 +1197,24 @@ mod tests {
         let runs = tunnel_runs(&folder).len();
         assert!((3..=8).contains(&runs), "{runs} runs");
         assert!(service.restart_delay.get() > RESTART_DELAY * 4);
+    }
+
+    #[tokio::test]
+    async fn catch_ups_go_on_while_a_restart_waits() {
+        let api = fake_api(StatusCode::OK).await;
+        // It exits after the restart delay is raised below.
+        let rest = format!("{TUNNEL_UP}\nsleep 0.2\nexit 0");
+        let (service, folder) = tunnel_service("tunnel-waiting", &api.url, &rest);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        service.restart_delay.set(CATCH_UP_EVERY * 10);
+
+        for _ in 0..2 {
+            let received = tokio::time::timeout(CATCH_UP_EVERY * 2, service.receive());
+            assert_eq!(received.await, Ok(Inbound::CatchUp));
+        }
+
+        assert_eq!(tunnel_runs(&folder).len(), 1, "the restart isn't due yet");
     }
 
     #[tokio::test]
