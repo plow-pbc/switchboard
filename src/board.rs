@@ -160,9 +160,12 @@ impl Tail {
             args.extend(["--after", cursor]);
         }
         // A process group of its own, so stopping it stops npx's child too.
-        let mut command = service.command(&args);
-        let child = command.stdin(Stdio::null()).stderr(Stdio::null());
-        let mut child = child.process_group(0).spawn()?;
+        let mut child = service
+            .command(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
         let lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
         Ok(Tail {
             child,
@@ -187,19 +190,27 @@ impl Drop for Tail {
 impl ChatService for BoardService {
     /// The board's channels: everyone on the team can post in each.
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
+        #[derive(Deserialize)]
+        struct Channels {
+            channels: Vec<Channel>,
+            next: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Channel {
+            path: String,
+        }
         let limit = page.limit.to_string();
         let mut args = vec!["channels", "--limit", &limit];
         args.extend(page.cursor.iter().flat_map(|c| ["--after", c.as_str()]));
-        let listed: Value = self.run(&args, "").await?;
-        let paths = listed["channels"].as_array().into_iter().flatten();
-        let chat = |path: &str| Chat {
-            id: path.to_owned(),
+        let listed: Channels = self.run(&args, "").await?;
+        let chat = |channel: Channel| Chat {
+            id: channel.path,
             title: None,
             group: true,
         };
         Ok(Listing {
-            items: paths.filter_map(|c| c["path"].as_str()).map(chat).collect(),
-            next_cursor: listed["next"].as_str().map(str::to_owned),
+            items: listed.channels.into_iter().map(chat).collect(),
+            next_cursor: listed.next,
         })
     }
 
@@ -213,17 +224,18 @@ impl ChatService for BoardService {
         files: &[PathBuf],
         effect: Option<&str>,
     ) -> Result<String, ToolError> {
+        #[derive(Deserialize)]
+        struct Sent {
+            message: Posted,
+        }
         if effect.is_some() {
             return Err(ToolError::new(Code::NotSupported, "Board has no effects."));
         }
         let mut args = vec!["post", reply_to.unwrap_or(chat_id), "--file", "-"];
         let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
         args.extend(files.iter().flat_map(|file| ["--attach", file]));
-        let sent: Value = self.run(&args, text.unwrap_or_default()).await?;
-        Ok(sent["message"]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let sent: Sent = self.run(&args, text.unwrap_or_default()).await?;
+        Ok(sent.message.id)
     }
 
     /// Board reacts by message ID alone, so `chat_id` is not used.
