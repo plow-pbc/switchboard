@@ -363,7 +363,7 @@ impl Provider for BoardProvider {
         // A full page may leave out messages after `after`, so it can't be
         // used without a gap.
         let too_many = || {
-            let message = format!("More than {MOST} threads or replies changed since {after}.");
+            let message = format!("Board history reached the {MOST}-item read limit.");
             ToolError::new(failure, message).with_next("Read history without after.")
         };
         let whole = async |id: &str| {
@@ -648,42 +648,33 @@ esac",
     }
 
     #[tokio::test]
-    async fn history_after_in_a_thread_too_long_to_read_whole_fails_rather_than_not_found() {
+    async fn history_after_rejects_full_pages() {
+        // At the CLI's limit, a thread read whole (here the one `after` is
+        // in) or the channel listing may leave out what came after.
         let post = |id: &str| posted(id, "user-456", "2026-12-04T18:00:00Z");
         let replies = vec![post("msg-2"); MOST].join(",");
-        let rest = format!(
-            r#"echo '{{"message":{},"replies":[{replies}]}}'"#,
-            post("msg-1")
-        );
-        let (service, _) = fake_board("board-after-long", &rest);
-
-        let error = service.history_after("room", "msg-0", 20).await;
-
-        assert_eq!(error.unwrap_err().code, Code::OperationFailed);
-    }
-
-    #[tokio::test]
-    async fn history_after_fails_rather_than_skip_what_a_full_page_leaves_out() {
-        let at = "2026-12-04T18:00:00Z";
-        let thread = format!(
-            r#"{{"message":{},"replies":0,"last":null}}"#,
-            posted("msg-1", "user-456", at)
-        );
-        let threads = vec![thread; MOST].join(",");
-        let rest = format!(
+        let long_thread = format!(r#"{{"message":{},"replies":[{replies}]}}"#, post("msg-1"));
+        let thread = format!(r#"{{"message":{},"replies":0,"last":null}}"#, post("msg-1"));
+        let full_listing = format!(
             "case \"$*\" in\n\
              *'read msg-0 '*) echo '{{\"message\":{},\"replies\":[]}}';;\n\
-             *) echo '{{\"threads\":[{threads}]}}';;\nesac",
-            posted("msg-0", "user-456", at)
+             *) echo '{{\"threads\":[{}]}}';;\nesac",
+            post("msg-0"),
+            vec![thread; MOST].join(",")
         );
-        let (service, _) = fake_board("board-after-full", &rest);
+        let cases = [
+            ("board-after-long", format!("echo '{long_thread}'")),
+            ("board-after-full", full_listing),
+        ];
+        for (name, rest) in cases {
+            let (service, _) = fake_board(name, &rest);
 
-        let error = service
-            .history_after("room", "msg-0", 20)
-            .await
-            .unwrap_err();
+            let error = service.history_after("room", "msg-0", 20).await;
 
-        assert_eq!(error.code, Code::OperationFailed);
+            let error = error.unwrap_err();
+            assert_eq!(error.code, Code::OperationFailed, "{name}");
+            assert!(error.message.contains("read limit"), "{name}");
+        }
     }
 
     #[tokio::test]
