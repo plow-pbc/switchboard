@@ -888,6 +888,7 @@ mod tests {
                 200,
             ),
         ];
+        let posted = std::cell::Cell::new(false);
         let post = async {
             let http = reqwest::Client::new();
             for (headers, body, status) in deliveries {
@@ -897,12 +898,14 @@ mod tests {
             }
             let get = http.get(format!("http://127.0.0.1:{port}/")).send().await;
             assert_eq!(get.unwrap().status(), 405, "POST only");
+            posted.set(true);
         };
 
         let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, async {
             tokio::join!(delivery.run(), post);
         });
         assert!(ran.await.is_err(), "delivery runs until stopped");
+        assert!(posted.get(), "every request was answered in time");
 
         let wakes = agent.0.borrow();
         assert_eq!(wakes.len(), 1, "{wakes:?}");

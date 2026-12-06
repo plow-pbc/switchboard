@@ -109,11 +109,6 @@ pub fn webhook(path: &Path) -> Result<Option<Webhook>, String> {
     let url = url
         .as_str()
         .ok_or_else(|| invalid("webhook_url must be a string"))?;
-    if linq.get("listener").and_then(toml::Value::as_str) == Some("tunnel") {
-        return Err(invalid(
-            "set webhook_url or listener = \"tunnel\", not both: pick one",
-        ));
-    }
     let port = match linq.get("port") {
         None => DEFAULT_PORT,
         Some(port) => port
@@ -197,17 +192,10 @@ mod tests {
             (format!("[linq]\n{url}"), Ok(Some(8787))),
             (format!("[linq]\n{url}port = 9000\n"), Ok(Some(9000))),
             // Without a webhook_url, the other keys aren't read.
-            (
-                "[linq]\nport = 70000\nlistener = \"tunnel\"\n".into(),
-                Ok(None),
-            ),
+            ("[linq]\nport = 70000\n".into(), Ok(None)),
             (
                 "[linq]\nwebhook_url = 7\n".into(),
                 Err("webhook_url must be"),
-            ),
-            (
-                format!("[linq]\n{url}listener = \"tunnel\"\n"),
-                Err("pick one"),
             ),
             (format!("[linq]\n{url}port = 70000\n"), Err("port must be")),
         ];
