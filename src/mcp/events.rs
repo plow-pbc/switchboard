@@ -48,7 +48,7 @@ pub fn list<S: Provider>(tools: &Tools<S>) -> Value {
     }]})
 }
 
-/// Board isn't polled: its `history` can't find what came after a message.
+/// Board isn't polled: each poll would run its CLI for every joined chat.
 fn has_service<S: Provider>(tools: &Tools<S>) -> bool {
     tools.provider() != "board" && tools.config().providers().contains(&tools.provider())
 }

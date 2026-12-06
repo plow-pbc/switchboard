@@ -80,6 +80,7 @@ impl BoardProvider {
         #[derive(Deserialize)]
         struct Failure {
             message: String,
+            reason: Option<String>,
         }
         let mut child = self.command(args).spawn().map_err(|e| {
             let message = format!("Couldn't run the Board CLI: {e}.");
@@ -92,11 +93,15 @@ impl BoardProvider {
         drop(stdin);
         let output = child.wait_with_output().await.map_err(broke)?;
         if !output.status.success() {
-            let message = serde_json::from_slice::<Failure>(&output.stderr).map_or_else(
-                |_| String::from_utf8_lossy(&output.stderr).into_owned(),
-                |failure| failure.message,
-            );
-            return Err(failed(format!("Board: {message}")));
+            let Ok(failure) = serde_json::from_slice::<Failure>(&output.stderr) else {
+                let message = String::from_utf8_lossy(&output.stderr);
+                return Err(failed(format!("Board: {message}")));
+            };
+            let message = format!("Board: {}", failure.message);
+            return Err(match failure.reason.as_deref() {
+                Some("message_not_found") => ToolError::new(Code::NotFound, message),
+                _ => failed(message),
+            });
         }
         let unreadable = |e| failed(format!("Couldn't read the Board CLI's answer: {e}."));
         serde_json::from_slice(&output.stdout).map_err(unreadable)
@@ -144,6 +149,32 @@ struct Posted {
     author: Handle,
     attachments: Vec<Value>,
 }
+
+/// A channel's threads as `read <channel>` prints them.
+#[derive(Deserialize)]
+struct Threads {
+    threads: Vec<Thread>,
+    older: Option<String>,
+}
+
+/// One thread as `read <channel>` sums it up: its root, how many replies it
+/// has, and the latest of them.
+#[derive(Deserialize)]
+struct Thread {
+    message: Posted,
+    replies: usize,
+    last: Option<Posted>,
+}
+
+/// One thread as `read <id>` prints it: its root and its replies.
+#[derive(Deserialize)]
+struct Whole {
+    message: Posted,
+    replies: Vec<Posted>,
+}
+
+/// The most replies `read <id>`, and threads `read <channel>`, list.
+const MOST: &str = "500";
 
 #[derive(Deserialize)]
 struct Actor {
@@ -298,16 +329,6 @@ impl Provider for BoardProvider {
     /// The channel's latest `limit` threads, each as its root and latest
     /// reply: the CLI lists a channel by thread, without earlier replies.
     async fn history(&self, chat_id: &str, page: Page) -> Result<Listing<Message>, ToolError> {
-        #[derive(Deserialize)]
-        struct Threads {
-            threads: Vec<Thread>,
-            older: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct Thread {
-            message: Posted,
-            last: Option<Posted>,
-        }
         let limit = page.limit.to_string();
         let mut args = vec!["read", chat_id, "--limit", &limit];
         args.extend(page.cursor.iter().flat_map(|c| ["--before", c.as_str()]));
@@ -325,17 +346,47 @@ impl Provider for BoardProvider {
         })
     }
 
-    /// Not supported: `history` leaves out a thread's earlier replies, so a
-    /// message can drop out of it and can't anchor what came after.
+    /// The oldest `limit` messages after `after`, replies included, in
+    /// `history`'s order: by time, then ID. `read <channel> --after` finds
+    /// the threads with activity since; one with replies its summary leaves
+    /// out is read whole.
     async fn history_after(
         &self,
-        _chat_id: &str,
-        _after: &str,
-        _limit: usize,
+        chat_id: &str,
+        after: &str,
+        limit: usize,
     ) -> Result<Vec<Message>, ToolError> {
-        let message = "Board can't list what came after a message.";
-        let error = ToolError::new(Code::NotSupported, message);
-        Err(error.with_next("Read history without after."))
+        let key = |posted: &Posted| (instant(&posted.created_at), posted.id.clone());
+        let failure = Code::OperationFailed;
+        let whole = async |id: &str| {
+            let read: Whole = self
+                .run(&["read", id, "--limit", MOST], "", failure)
+                .await?;
+            Ok::<_, ToolError>((read.message, read.replies))
+        };
+        let (root, replies) = whole(after).await?;
+        let anchor = std::iter::once(root)
+            .chain(replies)
+            .find(|posted| posted.id == after)
+            .ok_or_else(|| ToolError::new(Code::NotFound, "Board has no such message."))?;
+        let args = ["read", chat_id, "--after", after, "--limit", MOST];
+        let read: Threads = self.run(&args, "", failure).await?;
+        let mut newer = Vec::new();
+        for thread in read.threads {
+            let (root, replies) = if thread.replies > 1 {
+                whole(&thread.message.id).await?
+            } else {
+                (thread.message, thread.last.into_iter().collect())
+            };
+            let posts = std::iter::once(root).chain(replies);
+            newer.extend(posts.filter(|posted| key(posted) > key(&anchor)));
+        }
+        newer.sort_by_key(key);
+        let mut items = Vec::new();
+        for posted in newer.into_iter().take(limit) {
+            items.push(self.message(posted).await?);
+        }
+        Ok(items)
     }
 
     async fn start_typing(&self, _chat_id: &str) -> Result<(), ToolError> {
@@ -464,7 +515,10 @@ mod tests {
 
     #[tokio::test]
     async fn history_lists_each_thread_s_root_and_latest_reply_oldest_first() {
-        let thread = |root: &str, last: &str| format!(r#"{{"message":{root},"last":{last}}}"#);
+        let thread = |root: &str, last: &str| {
+            let replies = usize::from(last != "null");
+            format!(r#"{{"message":{root},"replies":{replies},"last":{last}}}"#)
+        };
         let threads = [
             thread(&posted("msg-2", "user-456", "2026-12-04T18:05:00Z"), "null"),
             thread(
@@ -497,15 +551,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_after_a_message_is_not_supported() {
-        let (service, _) = fake_board("board-after", "exit 1");
+    async fn history_after_lists_newer_messages_and_replies_across_threads_oldest_first() {
+        // msg-2 is a reply in msg-1's thread. Since then: a reply there
+        // (msg-4), a new thread (msg-3, with reply msg-5), and a reply
+        // (msg-6) in a thread older than all of them (msg-0).
+        let at = |minute: u32| format!("2026-12-04T18:{minute:02}:00Z");
+        let post = |id: &str, minute| posted(id, "user-456", &at(minute));
+        let whole = format!(
+            r#"{{"message":{},"replies":[{},{}]}}"#,
+            post("msg-1", 1),
+            post("msg-2", 2),
+            post("msg-4", 4)
+        );
+        let thread = |root: &str, replies, last: &str| {
+            format!(r#"{{"message":{root},"replies":{replies},"last":{last}}}"#)
+        };
+        let threads = [
+            thread(&post("msg-1", 1), 2, &post("msg-4", 4)),
+            thread(&post("msg-3", 3), 1, &post("msg-5", 5)),
+            thread(&post("msg-0", 0), 1, &post("msg-6", 6)),
+        ];
+        let rest = format!(
+            "case \"$*\" in
+             *'read msg-2 '*|*'read msg-1 '*) echo '{whole}';;
+             *'read room --after msg-2 '*) echo '{{\"threads\":[{}]}}';;
+             *) exit 1;;
+esac",
+            threads.join(",")
+        );
+        let (service, folder) = fake_board("board-after", &rest);
+
+        let newer = service.history_after("room", "msg-2", 3).await.unwrap();
+
+        let ids: Vec<_> = newer.iter().map(|message| &*message.id).collect();
+        assert_eq!(ids, ["msg-3", "msg-4", "msg-5"]);
+        let args = std::fs::read_to_string(folder.join("args")).unwrap();
+        assert!(args.contains("read msg-1 --limit 500"), "{args}");
+        assert!(
+            !args.contains("read msg-3"),
+            "a summary that shows every reply is enough"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_after_a_missing_message_is_not_found() {
+        let failure = r#"{"reason":"message_not_found","message":"no such message"}"#;
+        let (service, _) = fake_board(
+            "board-after-missing",
+            &format!("echo '{failure}' >&2\nexit 1"),
+        );
 
         let error = service
-            .history_after("room", "msg-1", 20)
+            .history_after("room", "msg-9", 20)
             .await
             .unwrap_err();
 
-        assert_eq!(error.code, Code::NotSupported);
+        assert_eq!(error.code, Code::NotFound);
     }
 
     #[tokio::test]
