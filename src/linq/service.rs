@@ -63,7 +63,7 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 enum Source {
     Relay(Box<Listener>),
     Webhook(Receiver),
-    Tunnel(Receiver, Tunnel),
+    Tunnel(Receiver, Box<Tunnel>),
 }
 
 impl Source {
@@ -289,7 +289,10 @@ impl LinqService {
                 key
             }
         };
-        Ok(Source::Tunnel(Receiver::serve(socket, key), tunnel))
+        Ok(Source::Tunnel(
+            Receiver::serve(socket, key),
+            Box::new(tunnel),
+        ))
     }
 
     /// Create this session's subscription to `url`, returning its signing
