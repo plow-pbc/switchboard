@@ -6,15 +6,28 @@
 //! only copies its stdio to the `switchboard acp` process's socket, so a
 //! chat the agent joins wakes it.
 
+use std::fs;
 use std::io;
 use std::path::Path;
+use std::process::Stdio;
+use std::rc::Rc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
+use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
+use tokio::task::{LocalSet, spawn_local};
 
-use crate::agent::AgentTool;
+use crate::agent::{self, AgentTool};
+use crate::config::{self, Config};
+use crate::delivery::Delivery;
+use crate::mcp::{self, Mode};
+use crate::provider::Provider;
+use crate::provider::linq::LinqProvider;
+use crate::session::{PROVIDER, STATE, until_signal};
+use crate::tools::Tools;
 
 const PROTOCOL_VERSION: u64 = 1;
 /// ACP's error code for an agent whose user must sign in first.
@@ -175,4 +188,119 @@ fn answer(id: &Value, method: &str, params: &Value) -> Value {
         params["toolCall"]["title"]
     );
     json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
+}
+
+/// `switchboard acp [--prompt TEXT] -- COMMAND…`: start the ACP agent
+/// `command` in `folder` and run its session until it exits, or until
+/// SIGINT or SIGTERM. Ending kills the agent and stops the Linq listener.
+pub async fn session(
+    folder: &Path,
+    home: &Path,
+    command: &[String],
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let path = folder.join(config::FILE_NAME);
+    let config = Config::load(&path)?;
+    if !config.providers().contains(&PROVIDER) {
+        return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
+    }
+    let service = LinqProvider::receiving(folder.join(STATE).join("downloads"), &path)?;
+    let tools = Rc::new(Tools::new(PROVIDER, service, config));
+    let switchboard =
+        std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
+    let socket = home.join(format!(".switchboard/run/acp-{}.sock", std::process::id()));
+    let mut child = Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("can't start {}: {e}", command[0]))?;
+    let (to_agent, from_agent) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let session = run(
+        tools.clone(),
+        from_agent,
+        to_agent,
+        folder,
+        &switchboard,
+        &socket,
+        prompt,
+    );
+    let ended = until_signal(async {
+        tokio::select! {
+            ended = session => ended,
+            exited = child.wait() => Err(format!("the agent exited: {exited:?}")),
+        }
+    })
+    .await;
+    tools.service().close().await;
+    let _ = fs::remove_file(&socket);
+    ended
+}
+
+/// An ACP agent's session in `folder`: serve the tools on `socket` to the
+/// agent's relay, open the session, wait for the agent to list the tools,
+/// run `prompt` if given (such as one telling it which chat to join), then
+/// deliver joined chats' messages one turn at a time. Ends if the agent
+/// closes the connection mid-turn.
+pub async fn run<S: Provider + 'static>(
+    tools: Rc<Tools<S>>,
+    from_agent: impl AsyncRead + Unpin + 'static,
+    to_agent: impl AsyncWrite + Unpin + 'static,
+    folder: &Path,
+    switchboard: &Path,
+    socket: &Path,
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let relay =
+        agent::listen(socket).map_err(|e| format!("can't listen on {}: {e}", socket.display()))?;
+    let listed = Rc::new(Notify::new());
+    let serve_relay = async {
+        while let Ok((stream, _)) = relay.accept().await {
+            let (input, output) = stream.into_split();
+            let listed = listed.clone();
+            let saw_request = move |method: &str, _: &Value| {
+                if method == "tools/list" {
+                    listed.notify_one();
+                }
+            };
+            spawn_local(mcp::serve(
+                input,
+                output,
+                tools.clone(),
+                Mode::Agent,
+                saw_request,
+            ));
+        }
+        "can't accept the agent's relay".to_owned()
+    };
+    let session = async {
+        let agent = Acp::start(from_agent, to_agent, folder, switchboard, socket).await?;
+        let listing = tokio::time::timeout(Duration::from_secs(10), listed.notified());
+        if listing.await.is_err() {
+            return Err(
+                "can't use the agent: it didn't list switchboard's tools in 10s".to_owned(),
+            );
+        }
+        if let Some(prompt) = prompt {
+            agent.deliver(prompt).await;
+        }
+        let (service, joined) = (tools.service(), tools.joined());
+        let mut delivery = Delivery::new(tools.provider(), service, joined, &agent);
+        tokio::select! {
+            () = delivery.run() => Ok(()),
+            () = agent.closed.notified() => Err("can't reach the agent: it closed its connection".to_owned()),
+        }
+    };
+    // Relay connections are served on tasks of this thread, which end with
+    // the session.
+    LocalSet::new()
+        .run_until(async {
+            tokio::select! {
+                ended = session => ended,
+                error = serve_relay => Err(error),
+            }
+        })
+        .await
 }

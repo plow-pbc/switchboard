@@ -17,9 +17,9 @@ use tokio::time::Instant;
 use super::client::{self, Client};
 use super::listener::Listener;
 use super::message::{Received, RemoteFile};
+use super::settings::{self, Webhook};
 use super::tunnel::Tunnel;
 use super::webhook::{self, Receiver};
-use crate::config::{self, Webhook};
 use crate::error::{Code, ToolError};
 use crate::provider::{
     Attachment, Chat, Inbound, Listing, Message, Page, Provider, instant, newer_than,
@@ -145,8 +145,8 @@ impl LinqProvider {
     /// The file's webhook settings are checked now, so a mistake shows at
     /// once.
     pub fn receiving(downloads: PathBuf, config: &Path) -> Result<LinqProvider, String> {
-        config::webhook(config)?;
-        config::tunnel(config)?;
+        settings::webhook(config)?;
+        settings::tunnel(config)?;
         LinqProvider::with(Lazy::new(), Some("linq"), downloads, Some(config))
     }
 
@@ -197,7 +197,7 @@ impl LinqProvider {
         let Some(path) = &self.config else {
             return Ok(None);
         };
-        config::webhook(path)
+        settings::webhook(path)
     }
 
     /// Start receiving the way this session does. The first time, that is
@@ -207,7 +207,7 @@ impl LinqProvider {
     async fn start(&self, program: &str) -> Result<Source, ToolError> {
         let tunnel = match (self.mode.get(), &self.config) {
             (Some(mode), _) => matches!(mode, Mode::Tunnel),
-            (None, Some(path)) => config::tunnel(path).map_err(failed)?,
+            (None, Some(path)) => settings::tunnel(path).map_err(failed)?,
             (None, None) => false,
         };
         if tunnel {
@@ -658,9 +658,8 @@ mod tests {
     use crate::config::{self, Config};
     use crate::delivery::Delivery;
     use crate::provider::linq::client::tests::{FakeLinq, client, fake_linq as fake_api};
-    use crate::provider::linq::listener::tests::{
-        LISTENING, fake_linq_running, test_folder, write_script,
-    };
+    use crate::provider::linq::listener::tests::{LISTENING, fake_linq_running};
+    use crate::provider::tests::{test_folder, write_script};
     use crate::tools::{Joined, Tools};
 
     /// A service on the fake API whose fake CLI runs `rest` (`$4` is the

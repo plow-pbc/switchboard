@@ -8,10 +8,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use switchboard::agent::acp;
 use switchboard::config::{self, Config};
 use switchboard::mcp::INSTRUCTIONS;
 use switchboard::provider::Message;
-use switchboard::session::run_acp;
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, duplex};
 use tokio::process::Command;
@@ -78,7 +78,7 @@ async fn an_acp_agent_gets_the_tools_and_one_prompt_per_text() {
     let switchboard = Path::new(env!("CARGO_BIN_EXE_switchboard"));
     let socket = new_socket();
     let first = Some("Join chat-123.");
-    let session = run_acp(
+    let session = acp::run(
         tools.clone(),
         from_agent,
         to_agent,

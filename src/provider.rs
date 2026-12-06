@@ -168,3 +168,31 @@ pub trait Provider {
     /// connection and reconnects on its own.
     async fn receive(&self) -> Inbound;
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// Write an executable script.
+    pub(crate) fn write_script(script: &Path, body: &str) {
+        // Written from a child shell, so this process never holds the script
+        // open for writing. On Linux, another test's process started meanwhile
+        // would inherit that handle until it runs, and running the script then
+        // fails with "Text file busy".
+        let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+        let status = std::process::Command::new("sh")
+            .args(["-c", write, "sh", body])
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(status.success(), "couldn't write {}", script.display());
+    }
+
+    /// A fresh, not yet created folder for test `name`.
+    pub(crate) fn test_folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    }
+}
