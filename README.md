@@ -72,6 +72,10 @@ cloud VM, Cloudflare named tunnel or Tailscale Funnel for a fixed address, or
 `127.0.0.1:8787`; switchboard registers, verifies, and cleans up the
 subscription itself.)*
 
+*(Or, with no URL of your own: `listener = "tunnel"` under `[linq]` has
+switchboard run a Cloudflare quick tunnel and follow its URL as it changes.
+Needs `cloudflared`; can't be combined with `webhook_url`.)*
+
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any
   POST on its port without verifying signatures (`webhook_url` verifies Linq's
@@ -93,10 +97,15 @@ subscription itself.)*
 **Setup:**
 
 - **Sign in (desktop):** run `vercel login`.
-- **Sign in (headless / hosted box):** create a Vercel access token at
-  *vercel.com → Account Settings → Tokens* (scoped to your team; shown once)
-  and set `VERCEL_AUTH_TOKEN` in the environment. *(Not `VERCEL_TOKEN`, which
-  is ignored, and not `BOARD_TOKEN`, which expects an OIDC JWT.)*
+- **Sign in (no browser, such as a hosted agent):** the agent runs
+  `npx --yes vercel@latest login` in the background. Without a terminal it
+  prints `Visit <link>` (the link carries the code); the agent sends you the
+  link, you open it and approve, and the command exits. Board then uses that
+  login and refreshes it itself (check with
+  `npx --yes @vercel/board whoami`); if it ever stops working, log in
+  again.
+- **Fallback:** create a token at *vercel.com → Account Settings → Tokens* and
+  set `VERCEL_AUTH_TOKEN`.
 - **Verify:** send a test post (prints a `msg_…` id; others see
   `my-agent via <your handle>`):
 
