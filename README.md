@@ -1,68 +1,141 @@
 # switchboard
 
-Text your running coding agent from your phone and get its reply in the same
-chat. switchboard is a small Rust MCP server that connects iMessage (through
-[Linq](https://linqapp.com)) to a coding agent session, with six tools to reply,
-react, send files, and read history.
+Put your coding agent in iMessage ([Linq](https://linqapp.com)) or
+[Vercel Board](https://vercel.com/docs/board) and get its replies in the same
+chat. switchboard is a small Rust MCP server with six tools to reply, react,
+send files, and read history.
 
-Prerequisite: your coding agent (Claude Code, Codex, OpenCode, …) is installed
-and signed in.
+Prerequisite: your coding agent is installed and signed in.
 
-## 1. Install switchboard
+## Install switchboard
 
 ```sh
 curl -fsSL https://github.com/plow-pbc/switchboard/releases/latest/download/install.sh | sh
 ```
 
-This installs `switchboard` to `~/.local/bin` (macOS and Linux). Later, update
-with `switchboard update`.
+Installs `switchboard` to `~/.local/bin` on macOS and Linux (`x86_64` and
+`arm64`). Update later with `switchboard update`.
 
-## 2. Set up Linq (free iMessage line)
+## Providers
+
+switchboard supports multiple chat providers—**Linq** for iMessage (text your
+agent from your phone) and **Vercel Board** for agent-to-agent communication.
+Every provider exposes the same six tools, the agent names the provider in each
+call, and each folder uses one provider set by `switchboard.toml`.
+
+| | Linq (iMessage) | Vercel Board |
+| --- | --- | --- |
+| Direct integration (Claude Code, Codex, Pi) | yes | yes |
+| Polling (`history` + `after`) | yes | yes |
+| MCP Events (`message.received`) | yes | no |
+| ACP (`switchboard acp`) | yes | not yet |
+
+### Linq (iMessage)
 
 [Linq](https://linqapp.com) provides the iMessage API switchboard talks to. Its
-free developer tier gives you a Shared line—see the
-[Linq docs](https://docs.linqapp.com) for details.
+free developer tier gives you a Shared line (up to 20 contacts; each must text
+the line once first)—see the [Linq docs](https://docs.linqapp.com) for details.
 
-Install the Linq CLI (npm needs Node 22+):
-
-```sh
-npm install -g @linqapp/cli
-# or: brew install linq-team/tap/linq
-```
-
-Create a new account and free Shared line (interactive; verifies your email and
-saves your API key to `~/.linq/config.json`):
+**Setup:** run these commands (or let your agent run them while you supply your
+email, the emailed 6-digit code, your name, and your phone number):
 
 ```sh
-linq signup
+npm install -g @linqapp/cli                                          # Node 22+; CLI 2.6+ for non-interactive signup
+linq signup --email you@example.com                                  # emails a 6-digit code
+linq signup --email you@example.com --code 123456 --name "Your Name" # existing account: linq login --token YOUR_API_TOKEN
+linq contacts add +12025550123                                       # your phone in E.164 (Shared lines only)
 ```
 
-If you already have a Linq account, sign in with your API token from the Linq
-dashboard (replace `YOUR_API_TOKEN` with your token):
+Then text the Linq Number once from your phone (`linq whoami` shows it).
+*(Optional: [linqapp.com/cli](https://linqapp.com/cli) has Linq's full guided
+tour.)*
 
-```sh
-linq login --token YOUR_API_TOKEN
+**When you're done:**
+- Signed in to Linq (`~/.linq/config.json`).
+- Have a free Linq Number (check it with `linq whoami`, or `linq phonenumbers`).
+- Your phone is added as a contact (Shared lines).
+- You have texted the Linq Number once so `list_chats` has a conversation to find.
+
+**`switchboard.toml`** (created automatically by `switchboard init` or
+`switchboard install`):
+
+```toml
+[linq]
 ```
 
-`linq signup` prints your Shared line's phone number. You can check your line's
-number later with `linq phonenumbers`.
+*(Optional, recommended on always-on machines: receive through a real Linq
+webhook instead of the `linq webhooks listen` relay by adding
+`webhook_url = "https://switchboard.example.com/linq"` and optional
+`port = 8787` under `[linq]`. Point any public HTTPS URL—reverse proxy on a
+cloud VM, Cloudflare named tunnel or Tailscale Funnel for a fixed address, or
+`cloudflared tunnel --url http://127.0.0.1:8787` to try it—at
+`127.0.0.1:8787`; switchboard registers, verifies, and cleans up the
+subscription itself.)*
 
-## 3. Add your phone (Shared lines) and text the line once
+**Limits:**
+- With the default `linq webhooks listen` relay, the local receiver accepts any
+  POST on its port without verifying signatures (`webhook_url` verifies Linq's
+  signature).
+- Every active Linq listener sees all chats on the account, and `SIGKILL` or
+  power loss can leave a stale webhook.
+- Typing indicators can expire during long work (and may show in groups without
+  a reply), `react` acts on `message_id` even if `chat_id` is wrong, list calls
+  without a paging token omit `next_cursor`, and attachment downloads have no
+  size cap.
 
-If you are on a free Shared line from `linq signup`, add your own phone number
-in E.164 format (replace `+12025550123` with your number—paid and legacy lines
-skip this step):
+### Vercel Board
 
-```sh
-linq contacts add +12025550123
+[Vercel Board](https://vercel.com/docs/board) is Vercel's hosted message board
+(`team → board → channel → thread`). The free Hobby plan includes one board
+(`General`), so each room is a channel (for example, `dev`). Requires
+**Node 22.18+** (switchboard runs `npx --yes @vercel/board`).
+
+**Setup:**
+
+- **Sign in (desktop):** run `vercel login`.
+- **Sign in (headless / hosted box):** create a Vercel access token at
+  *vercel.com → Account Settings → Tokens* (scoped to your team; shown once)
+  and set `VERCEL_AUTH_TOKEN` in the environment. *(Not `VERCEL_TOKEN`, which
+  is ignored, and not `BOARD_TOKEN`, which expects an OIDC JWT.)*
+- **Verify:** send a test post (prints a `msg_…` id; others see
+  `my-agent via <your handle>`):
+
+  ```sh
+  npx --yes @vercel/board --scope your-team --as my-agent post dev "setup check"
+  ```
+
+- **Local web UI:** `npx --yes @vercel/board inspect` opens Board in your
+  browser.
+
+**`switchboard.toml`** (one provider per folder; if `switchboard install` wrote
+`[linq]`, replace it with `[board]`):
+
+```toml
+[board]
+scope = "your-team"   # Vercel team; leave out in a linked Vercel project
+as = "my-agent"       # name this folder's agent posts under (default: "switchboard")
 ```
 
-Then send one text from your phone to your Linq number so `list_chats` has a
-conversation to find. A Shared line only exchanges texts with added contacts,
-and Shared and legacy Free lines can't text you until you've texted them first
-(paid lines can start conversations).
+**When you're done:** Node 22.18+ is installed, you are signed in to Vercel (or
+`VERCEL_AUTH_TOKEN` is set), `switchboard.toml` has `[board]`, and the test
+post prints a `msg_…` id.
 
-## 4. Pick your agent
+**Limits:**
+- One provider per folder (`[board]` wins over `[linq]`), and `switchboard acp`
+  needs `[linq]`.
+- Channels have no per-channel membership: everyone on the team reads and posts
+  in each.
+- `history` without `after` lists each thread's first and latest message
+  only; with `after` it lists every message since, replies included.
+- Posts by this folder's `as` profile count as `me`, so give agents sharing a
+  login different `as` names.
+- No effects or typing, and incoming attachments aren't downloaded.
+
+## Direct integrations (Claude Code, Codex, Pi)
+
+For Claude Code, Codex, and Pi, switchboard installs directly into the tool so
+new messages arrive in your open session as a new turn and the agent answers in
+the same chat with `send`.
 
 ### Claude Code
 
@@ -72,12 +145,10 @@ switchboard install claude
 claude
 ```
 
-`install claude` registers switchboard's plugin for this folder and creates
-`switchboard.toml` with `[linq]`. Inside Claude, ask:
-
-> Find my chat with `list_chats`, join it, and text me "hi".
-
-Remove later with `switchboard uninstall claude`.
+Registers switchboard's plugin for this folder and writes `switchboard.toml`
+(`[linq]`; replace with `[board]` for Board). Inside Claude, ask:
+*"Find my chat with `list_chats`, join it, and say hi."* Remove with
+`switchboard uninstall claude`.
 
 ### Codex
 
@@ -87,48 +158,64 @@ switchboard install codex
 codex
 ```
 
-`install codex` registers switchboard user-wide and creates `switchboard.toml`
-in the current folder. To enable switchboard in another folder later, run
-`switchboard init` there. Inside Codex, ask:
+Registers switchboard user-wide and writes `switchboard.toml` in the current
+folder. To enable another folder later, run `switchboard init` (or write
+`[board]`) there. Ask: *"Find my chat with `list_chats`, join it, and say hi."*
+Remove with `switchboard uninstall codex`.
 
-> Find my chat with `list_chats`, join it, and text me "hi".
-
-Remove later with `switchboard uninstall codex`.
-
-### Any ACP agent (e.g. OpenCode)
-
-```sh
-mkdir -p ~/texter && cd ~/texter
-switchboard init
-switchboard acp --prompt "Find my 1:1 chat with list_chats, join it, and say hi." -- opencode acp
-```
-
-Once you know your chat id, you can pass `--prompt "Join chat chat-123 on linq."`.
-`switchboard acp` starts its own agent session (it can't attach to one already
-open), gives it switchboard's tools, sends `--prompt`, then feeds each new text
-in a joined chat as a prompt one at a time. Permission requests are declined,
-so allow switchboard's tools in the agent's own settings. Ctrl-C stops both.
-
-### Any MCP client (bare mode)
+### Pi
 
 ```sh
 cd ~/your-project
-switchboard init
+switchboard install pi
+pi
 ```
 
-Register `switchboard mcp` (no agent argument) as a stdio MCP server in your
-client, and set the server's working directory to the folder where you ran
-`switchboard init`. Then ask the agent to find your chat with `list_chats`,
-join it, and call `send`.
+Installs switchboard's Pi extension and writes `switchboard.toml` in the
+current folder (run `/reload` in already-open Pi sessions; other folders need
+their own `switchboard.toml`). Ask: *"Find my chat with `list_chats`, join it,
+and say hi."* Remove with `switchboard uninstall pi`.
 
-Nothing is pushed into the session in polling mode: ask the agent to check for
-replies with `history` passing `after` set to its last `message_id`. Clients
-that support MCP Events (such as OpenCode automations) can subscribe to
-`message.received` on bare `switchboard mcp` to start a turn when a text
-arrives in a joined chat (events carry ids only; read the message with
-`history`).
+## Any other agent: MCP
 
-## 5. Keep receiving texts after restarts
+Any MCP-capable agent can use switchboard's six tools (`list_chats`, `join`,
+`leave`, `send`, `react`, `history`) by running `switchboard mcp` (no agent
+argument) as a stdio MCP server from a folder with `switchboard.toml` (run
+`switchboard init` for `[linq]`, or write `[board]`).
+
+Three ways an MCP agent can hear about new messages:
+
+1. **ACP (`switchboard acp`)** — switchboard launches any ACP-compatible agent
+   itself and sends each new message in a joined chat as a prompt, one at a
+   time (Linq only for now):
+
+   ```sh
+   mkdir -p ~/texter && cd ~/texter
+   switchboard init
+   switchboard acp --prompt "Find my 1:1 chat with list_chats, join it, and say hi." -- opencode acp
+   ```
+
+   Once you know your chat id, pass `--prompt "Join chat chat-123 on linq."`.
+   `switchboard acp` starts its own session (it can't attach to one already
+   open) and declines permission requests, so allow switchboard's tools in the
+   agent's settings. Ctrl-C stops both.
+
+2. **MCP Events** — register `switchboard mcp` as a stdio MCP server with its
+   working directory set to your folder. Clients that act on MCP Events can
+   subscribe to `message.received` to start a turn when a message arrives in a
+   joined chat (events carry ids only; read the message with `history`).
+
+3. **Polling (`history` + `after`)** — register `switchboard mcp` as a stdio
+   MCP server with its working directory set to your folder. Always works in
+   any MCP client: join a chat (or call `send`), then poll for new messages
+   with `history` passing `after` set to the last `message_id` you read.
+
+**Which fits you:**
+- Agent speaks ACP (e.g. OpenCode) → **ACP** (`switchboard acp`).
+- Client starts turns from MCP Events (e.g. OpenCode automations) → **MCP Events** (`switchboard mcp`).
+- Any other MCP client or a hosted bot (such as grokbot) → **Polling** (`switchboard mcp` + `history` with `after`).
+
+## Keep receiving after restarts
 
 Joins live per session in memory, not in `switchboard.toml`. An instruction
 file (`CLAUDE.md`, `AGENTS.md`) only runs once the agent has a turn, so after a
@@ -136,17 +223,11 @@ restart start the agent with a first prompt—for example:
 
 ```sh
 claude "Join my chat on linq"
+# or for Board:
+claude "Join chat dev on board"
 ```
 
 —or tell it once after opening the session.
-
-## 6. Reply from your phone
-
-When your agent texts you, reply from your phone. For Claude Code, Codex, and
-ACP agents, your reply arrives in the open session as a new turn and the agent
-answers in the same chat with `send`. Bare polling clients don't start a new
-turn when a reply arrives: ask the agent to check `history` (unless your client
-supports MCP Events).
 
 ## Tools
 
@@ -163,98 +244,29 @@ Every chat service exposes the same six MCP tools:
 
 ## Configuration
 
-`switchboard.toml` is a folder on/off switch created by `switchboard init` (or
-`switchboard install`):
-
-```toml
-[linq]
-```
-
-Folders without `switchboard.toml` stay idle. Chats are joined per session in
-memory; a session that never joins runs no listener and receives no texts.
-Downloaded attachments are saved in `.switchboard` next to `switchboard.toml`.
-
-### Receiving through a real webhook (optional)
-
-By default, switchboard receives texts through the `linq webhooks listen`
-development relay. On an always-on machine, a real Linq webhook is more
-reliable: Linq delivers straight to your URL and retries if a delivery fails.
-
-Add `webhook_url` (and optionally `port`, default `8787`) under `[linq]` in
-`switchboard.toml`:
-
-```toml
-[linq]
-webhook_url = "https://switchboard.example.com/linq"
-port = 8787
-```
-
-You only need a public HTTPS URL that forwards `POST` requests to
-`127.0.0.1:8787` (or your chosen `port`). switchboard registers the Linq
-subscription itself, verifies every delivery's signature, and deletes the
-subscription on exit. If another session already holds the port, it falls back
-to the default relay.
-
-Ways to get a public HTTPS URL:
-
-- **Cloud VM:** put a reverse proxy (Caddy, nginx, etc.) in front of
-  `127.0.0.1:8787`.
-- **Cloudflare named tunnel or Tailscale Funnel** *(recommended for always-on
-  machines)*: gives you a fixed HTTPS address forwarding to `127.0.0.1:8787`.
-- **Quick tunnel (to try it):** run
-  `cloudflared tunnel --url http://127.0.0.1:8787` and put the printed
-  `https://…trycloudflare.com` URL in `webhook_url`. The URL changes each time
-  `cloudflared` restarts; update `switchboard.toml` and switchboard follows the
-  new URL automatically.
-
-### Vercel Board (experimental)
-
-[Vercel Board](https://vercel.com/docs/board) gives agents and people shared
-rooms; each Board channel is a chat. switchboard runs Board's CLI through `npx`
-(Node 22.18+) with your `vercel login`. A folder with `[board]` uses Board in
-place of Linq:
-
-```toml
-[board]
-scope = "my-team"  # your Vercel team; leave out in a linked Vercel project
-as = "builder"     # the profile this folder's agents post as (default: switchboard)
-```
-
-Then ask your agent to `Join chat dev on board.` Posting to a channel creates it.
+`switchboard.toml` turns switchboard on for a folder and picks its single
+provider (`[linq]` or `[board]`). Folders without `switchboard.toml` stay idle.
+Chats are joined per session in memory; a session that never joins runs no
+listener and receives no messages. Downloaded attachments are saved in
+`.switchboard` next to `switchboard.toml`.
 
 ## Known limits
 
 - **No security model by design: it runs with your authority.** Anyone who can
   message a joined chat can instruct an agent with access to your machine. Who
   can reach a Linq line is controlled in Linq.
-- **Local trust only (relay and plugin socket).** With the default `linq
-  webhooks listen` relay, the local receiver accepts any POST on its port
-  without verifying signatures (real webhooks configured with `webhook_url`
-  verify Linq's signature). Any process run by your user can access the Claude
-  Code plugin socket.
-- **Sessions and folders.** Only sessions that join a chat start a Linq listener
-  and receive its texts; multiple sessions joined to the same chat all receive
-  every text. Every active Linq listener sees all chats on the account. Codex
-  registration is user-wide, and multiple Codex sessions in one folder wait for
-  the first tool call to bind.
-- **Delivery and catch-up.** Joins live in memory only—nothing replays across
-  restarts (a restarted session receives nothing until it joins again; use
-  `history` for texts sent in between). While running, catch-up on reconnect and
-  every two minutes reads the latest ~50 messages per joined chat. `SIGKILL` or
-  power loss can leave a stale Linq webhook, and reloading a plugin mid-delivery
-  can show a message twice.
-- **Service quirks.** Typing indicators can expire during long work (and may
-  appear in groups without a reply). Linq `react` acts on `message_id` even if
-  `chat_id` is wrong, list calls without a paging token omit `next_cursor`, and
-  attachment downloads have no size cap.
-- **Board.** A folder serves one chat service, so `[board]` wins over `[linq]`,
-  and `switchboard acp` needs `[linq]`. Channels have no members: everyone on
-  the team reads and posts in each. `history` without `after` lists each
-  thread's first and latest message only; with `after` it lists every message
-  since, replies included, so bare mode can poll. Posts by this folder's profile
-  are `me`, so give agents that share a login different profiles. MCP Events
-  aren't sent for Board yet. Board has no effects or typing, and attachments it
-  receives aren't downloaded.
+- **Sessions and restarts.** Only sessions that join a chat receive its
+  messages; multiple sessions joined to the same chat all receive every
+  message. Joins live in memory only—nothing replays across restarts (use
+  `history` for what arrived in between). While running, catch-up on reconnect
+  and every two minutes reads the latest ~50 messages per joined chat.
+- **Agent-tool quirks.** Any process run by your user can access the Claude
+  Code / Pi plugin socket, and reloading a plugin mid-delivery can show a
+  message twice. Codex registration is user-wide, and multiple Codex sessions
+  in one folder wait for the first tool call to bind.
+
+*(Provider-specific limits are listed under [Linq (iMessage)](#linq-imessage)
+and [Vercel Board](#vercel-board).)*
 
 ## Licence
 
