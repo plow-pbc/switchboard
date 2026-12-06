@@ -379,8 +379,15 @@ impl ChatService for BoardService {
             let Ok(Some(line)) = tail.lines.next_line().await else {
                 // A pause, so a CLI that fails at once doesn't spin.
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                // Without a cursor, the restart may take a new post as where it
+                // starts, so the caller catches up.
+                let resumes = tail.cursor.is_some();
                 match Tail::start(self, tail.cursor.clone()).await {
-                    Ok(restarted) => *tail = restarted,
+                    Ok(restarted) if resumes => *tail = restarted,
+                    Ok(restarted) => {
+                        *tail = restarted;
+                        return Inbound::CatchUp;
+                    }
                     Err(error) => eprintln!("switchboard: couldn't restart Board's tail: {error}"),
                 }
                 continue;
@@ -596,5 +603,26 @@ mod tests {
             panic!("expected a message");
         };
         assert_eq!(message.id, "msg-1");
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_a_cursor_catches_up() {
+        // The first run prints nothing and exits; the restart prints a post
+        // at once, which it takes as where it starts.
+        let at = "2026-12-04T18:00:00Z";
+        let post = event(
+            "cursor-1",
+            "message.posted",
+            &posted("msg-1", "user-456", at),
+        );
+        let rest =
+            format!("if [ -e started ]; then echo '{post}'; sleep 5; fi\ntouch started\nsleep 0.5");
+        let (service, _) = fake_board("board-restart-catch-up", &rest);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+
+        let received = tokio::time::timeout(Duration::from_secs(3), service.receive());
+
+        assert_eq!(received.await, Ok(Inbound::CatchUp));
     }
 }

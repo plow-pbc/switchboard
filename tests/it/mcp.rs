@@ -4,7 +4,9 @@
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use switchboard::mcp::{EVENTS_INSTRUCTIONS, Mode, POLLING_INSTRUCTIONS, serve};
+use switchboard::mcp::{
+    BOARD_INSTRUCTIONS, EVENTS_INSTRUCTIONS, Mode, POLLING_INSTRUCTIONS, serve,
+};
 use switchboard::tools::Tools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
 
@@ -321,4 +323,24 @@ async fn the_end_of_input_ends_an_open_stream() {
     let tools = Rc::new(linq_tools(FakeService::new()));
     let (served, ()) = tokio::join!(serve(input, output, tools, Mode::Bare, |_, _| {}), client);
     served.unwrap();
+}
+
+#[tokio::test]
+async fn bare_mode_tells_a_board_session_that_history_takes_no_after() {
+    let path = crate::config_file();
+    std::fs::write(&path, "[board]\n").unwrap();
+    let config = switchboard::config::Config::load(&path).unwrap();
+    let tools = Rc::new(Tools::new("board", FakeService::new(), config));
+    let (mut agent, input, output) = connect();
+    tokio::select! {
+        served = serve(input, output, tools, Mode::Bare, |_, _| {}) => panic!("{served:?}"),
+        () = async {
+            let initialized = agent.request("initialize", json!({"protocolVersion": "2025-06-18"})).await;
+            let discovered = agent.request("server/discover", modern(json!({}))).await;
+            for reply in [initialized, discovered] {
+                let instructions = reply["result"]["instructions"].as_str().unwrap();
+                assert!(instructions.ends_with(BOARD_INSTRUCTIONS), "{reply}");
+            }
+        } => {}
+    }
 }

@@ -32,6 +32,10 @@ pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat chan
 /// What a 2026-07-28 client is told: its client may wake it with events.
 pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (provider \"linq\" = iMessage). Join only chats your instructions or the user name (list_chats and history read without joining); reply with send. A message.received event gives only ids for a new message in a joined chat: find its message_id via history (without after), paging next_cursor if needed. Without events, poll with history using after (your last message_id). Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
 
+/// Added to bare mode's instructions for Board, whose `history` takes no
+/// `after` and which has no `message.received`.
+pub const BOARD_INSTRUCTIONS: &str = "On Board, history doesn't take after: call it without after to see each thread's first message and latest reply. Board sends no polling events.";
+
 /// The versions with an `initialize` handshake, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -213,7 +217,7 @@ impl<S: ChatService> Server<S> {
             "server/discover" => cacheable(json!({
                 "supportedVersions": [MODERN_VERSION],
                 "capabilities": {"tools": {}, "extensions": {events::EXTENSION: {}}},
-                "instructions": EVENTS_INSTRUCTIONS,
+                "instructions": self.bare_instructions(EVENTS_INSTRUCTIONS),
             })),
             "tools/list" => cacheable(json!({"tools": self.tools.definitions()})),
             "tools/call" => self.call_tool(params).await?,
@@ -231,6 +235,16 @@ impl<S: ChatService> Server<S> {
         Ok(result)
     }
 
+    /// Bare mode's instructions `base`, with Board's own when the session
+    /// serves Board.
+    fn bare_instructions(&self, base: &str) -> String {
+        if self.tools.provider() == "board" {
+            format!("{base} {BOARD_INSTRUCTIONS}")
+        } else {
+            base.to_owned()
+        }
+    }
+
     fn initialize(&self, params: &Value) -> Value {
         let asked = params["protocolVersion"].as_str();
         let version = PROTOCOL_VERSIONS
@@ -239,7 +253,7 @@ impl<S: ChatService> Server<S> {
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         let instructions = match self.mode {
             Mode::Agent => INSTRUCTIONS,
-            Mode::Bare => POLLING_INSTRUCTIONS,
+            Mode::Bare => &self.bare_instructions(POLLING_INSTRUCTIONS),
         };
         json!({
             "protocolVersion": version,
