@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { existsSync } from 'node:fs'
 import { request } from 'node:http'
 import { homedir } from 'node:os'
@@ -8,8 +8,10 @@ import timers from 'node:timers/promises'
 // Hands this Pi session the chat messages switchboard wakes it with, in a
 // folder with a switchboard.toml. switchboard, the MCP server this extension
 // starts, offers one wake at a time on a Unix socket. This extension asks for
-// it, hands it to Pi as a user message, and acknowledges it once Pi has
-// started that message. A reload or new session starts switchboard afresh.
+// it, hands it to Pi as a user message, and acknowledges it. A reload or new
+// session starts switchboard afresh.
+// - A wake Pi refuses (no model selected, say) is lost.
+// - A wake whose ack fails is offered again, so Pi may get it twice.
 
 // The switchboard binary; `switchboard install pi` writes its path here.
 const SWITCHBOARD = 'switchboard'
@@ -22,46 +24,14 @@ const GUIDANCE =
 // switchboard holds a request for the next wake for 20 seconds.
 const ASK_MS = 30_000
 const RETRY_MS = 5_000
-// How often to check on a wake Pi hasn't started yet.
-const TAKE_MS = 30_000
 
 type Wake = { id: string; text: string }
 
 export default function (pi: ExtensionAPI) {
   let session: AbortController | undefined
-  let ctx: ExtensionContext
-  // How to recognise the wake handed to Pi, and what to call once Pi starts
-  // it.
-  let handing: { id: string; started: () => void } | undefined
 
-  // Hand `text` to Pi: true once Pi starts it as a user message, which it
-  // does at once when idle and after its current work otherwise. Pi tells
-  // only the person when it can't (no model selected, say), so a wake not
-  // started while Pi sits idle with nothing queued was refused: false.
-  async function hand(text: string, stopped: AbortSignal) {
-    const waited = new AbortController()
-    // Other extensions may add to the message: its tag's message id, which
-    // the message's own text can't forge, still identifies it.
-    const id = text.match(/ message_id="[^"]*"/)![0]
-    const started = new Promise<boolean>(resolve => {
-      handing = { id, started: () => (waited.abort(), resolve(true)) }
-    })
-    const signal = AbortSignal.any([stopped, waited.signal])
-    const refused = (async () => {
-      for (;;) {
-        await timers.setTimeout(TAKE_MS, undefined, { signal })
-        if (ctx.isIdle() && !ctx.hasPendingMessages()) return false
-      }
-    })().catch(() => false)
-    pi.sendUserMessage(text, { deliverAs: 'followUp' })
-    const result = await Promise.race([started, refused])
-    handing = undefined
-    return result
-  }
-
-  pi.on('session_start', (_event, context) => {
-    if (!existsSync(join(context.cwd, 'switchboard.toml'))) return
-    ctx = context
+  pi.on('session_start', (_event, ctx) => {
+    if (!existsSync(join(ctx.cwd, 'switchboard.toml'))) return
     pi.registerMcpServer('switchboard', {
       command: SWITCHBOARD,
       args: ['mcp', 'pi'],
@@ -71,18 +41,11 @@ export default function (pi: ExtensionAPI) {
     // Pi can start a session twice (it does after /new): keep one loop.
     session?.abort()
     session = new AbortController()
-    void take(hand, session.signal)
+    void take(pi, session.signal)
   })
 
   pi.on('before_agent_start', event => {
     if (session) event.systemPromptOptions.sections.switchboard = GUIDANCE
-  })
-
-  pi.on('message_start', ({ message }) => {
-    if (message.role !== 'user' || !handing) return
-    const { content } = message
-    const parts = typeof content === 'string' ? [content] : content.map(part => (part.type === 'text' ? part.text : ''))
-    if (parts.join('').includes(handing.id)) handing.started()
   })
 
   pi.on('session_shutdown', () => {
@@ -91,31 +54,22 @@ export default function (pi: ExtensionAPI) {
   })
 }
 
-type Hand = (text: string, stopped: AbortSignal) => Promise<boolean>
-
-async function take(hand: Hand, stopped: AbortSignal) {
+async function take(pi: ExtensionAPI, stopped: AbortSignal) {
   // switchboard serves the Pi process that started it.
   const socketPath = join(homedir(), '.switchboard', 'run', `pi-${process.pid}.sock`)
-  // The id of a wake Pi has started but switchboard hasn't had the ack for:
-  // only its ack is retried, so Pi never gets it twice.
-  let handedId: string | undefined
   while (!stopped.aborted) {
     try {
-      if (handedId === undefined) {
-        const asked = await call(socketPath, 'GET', '/next', stopped)
-        if (asked.status === 204) continue
-        if (asked.status !== 200) throw new Error(`switchboard answered ${asked.status}`)
-        const wake: Wake = JSON.parse(asked.body)
-        if (!(await hand(wake.text, stopped))) throw new Error('Pi refused the wake')
-        handedId = wake.id
-      }
-      const acked = await call(socketPath, 'POST', '/ack', stopped, handedId)
+      const asked = await call(socketPath, 'GET', '/next', stopped)
+      if (asked.status === 204) continue
+      if (asked.status !== 200) throw new Error(`switchboard answered ${asked.status}`)
+      const wake: Wake = JSON.parse(asked.body)
+      // A new turn when Pi is idle, otherwise once its current work is done.
+      pi.sendUserMessage(wake.text, { deliverAs: 'followUp' })
+      const acked = await call(socketPath, 'POST', '/ack', stopped, wake.id)
       if (acked.status !== 204) throw new Error(`switchboard answered ${acked.status}`)
-      handedId = undefined
     } catch {
-      // switchboard isn't running yet, Pi refused the wake, or
-      // switchboard didn't take the ack: try again in a while, unless the
-      // session has ended.
+      // switchboard isn't running yet, or didn't take the ack: try again in
+      // a while, unless the session has ended.
       await timers.setTimeout(RETRY_MS, undefined, { signal: stopped }).catch(() => undefined)
     }
   }
