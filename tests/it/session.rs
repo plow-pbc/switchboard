@@ -287,7 +287,9 @@ fn signed_out_the_session_starts_and_join_says_so() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let error = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        error.contains("operation_failed") && error.contains("linq login"),
+        error.contains("operation_failed")
+            && error.contains("`linq signup`")
+            && error.contains("`linq login`"),
         "{error}"
     );
 

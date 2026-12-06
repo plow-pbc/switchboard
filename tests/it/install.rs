@@ -136,33 +136,60 @@ fn uninstall_fails_when_the_agent_cli_cannot_run() {
     }
 }
 
+/// Run this binary with `args` in `work`, finding fake agent CLIs in
+/// `folder`, and return what it printed. It must succeed.
+fn switchboard(args: &[&str], work: &Path, folder: &Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .args(args)
+        .current_dir(work)
+        .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+        .env("HOME", folder)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!format!("{stdout}{stderr}").contains("not installed"));
+    stdout
+}
+
+const KEPT: &str = "[linq]\njoined = [\"chat-123\"]\n";
+
 #[test]
 fn install_creates_switchboard_toml_once_and_quietly() {
-    let (_, folder) = fake_claude("config");
+    for agent in ["claude", "codex"] {
+        let (claude, folder) = fake_claude(&format!("config-{agent}"));
+        fs::copy(&claude, folder.join("codex")).unwrap();
+        let work = folder.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let config = work.join("switchboard.toml");
+
+        let created = switchboard(&["install", agent], &work, &folder);
+        assert!(created.contains("Created"), "{agent}: {created}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "[linq]\n");
+
+        fs::write(&config, KEPT).unwrap();
+        let quiet = switchboard(&["install", agent], &work, &folder);
+        assert!(!quiet.contains("switchboard.toml"), "{agent}: {quiet}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), KEPT);
+    }
+}
+
+#[test]
+fn init_creates_switchboard_toml_or_says_it_is_there() {
+    let (_, folder) = fake_claude("init");
     let work = folder.join("work");
     fs::create_dir_all(&work).unwrap();
-    let install = || {
-        let path = format!("{}:/usr/bin:/bin", folder.display());
-        let output = Command::new(env!("CARGO_BIN_EXE_switchboard"))
-            .args(["install", "claude"])
-            .current_dir(&work)
-            .env("PATH", path)
-            .env("HOME", &folder)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(!format!("{stdout}{stderr}").contains("not installed"));
-        stdout
-    };
     let config = work.join("switchboard.toml");
 
-    assert!(install().contains("Created"));
+    let created = switchboard(&["init"], &work, &folder);
+    assert!(created.contains("Created"), "{created}");
     assert_eq!(fs::read_to_string(&config).unwrap(), "[linq]\n");
 
-    fs::write(&config, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
-    assert!(!install().contains("Created"));
-    let kept = fs::read_to_string(&config).unwrap();
-    assert_eq!(kept, "[linq]\njoined = [\"chat-123\"]\n");
+    fs::write(&config, KEPT).unwrap();
+    let kept = switchboard(&["init"], &work, &folder);
+    assert!(kept.contains("already there"), "{kept}");
+    assert!(!kept.contains("Created"), "{kept}");
+    assert_eq!(fs::read(&config).unwrap(), KEPT.as_bytes());
+    assert!(!folder.join("calls.log").exists(), "no agent CLI ran");
 }
