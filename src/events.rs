@@ -48,8 +48,9 @@ pub fn list<S: ChatService>(tools: &Tools<S>) -> Value {
     }]})
 }
 
+/// Board isn't polled: its `history` can't find what came after a message.
 fn has_service<S: ChatService>(tools: &Tools<S>) -> bool {
-    tools.config().providers().contains(&tools.provider())
+    tools.provider() != "board" && tools.config().providers().contains(&tools.provider())
 }
 
 /// Run the push stream that the `events/stream` request `id` opened,

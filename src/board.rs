@@ -94,8 +94,8 @@ impl BoardService {
 
     async fn me(&self) -> Result<&str, ToolError> {
         let whoami = async || {
-            let whoami: Value = self.run(&["whoami"], "").await?;
-            Ok::<_, ToolError>(whoami["actor"].as_str().unwrap_or_default().to_owned())
+            let whoami: Actor = self.run(&["whoami"], "").await?;
+            Ok::<_, ToolError>(whoami.actor)
         };
         Ok(self.me.get_or_try_init(whoami).await?)
     }
@@ -281,6 +281,19 @@ impl ChatService for BoardService {
         })
     }
 
+    /// Not supported: `history` leaves out a thread's earlier replies, so a
+    /// message can drop out of it and can't anchor what came after.
+    async fn history_after(
+        &self,
+        _chat_id: &str,
+        _after: &str,
+        _limit: usize,
+    ) -> Result<Vec<Message>, ToolError> {
+        let message = "Board can't list what came after a message.";
+        let error = ToolError::new(Code::NotSupported, message);
+        Err(error.with_next("Read history without after."))
+    }
+
     async fn start_typing(&self, _chat_id: &str) -> Result<(), ToolError> {
         Err(ToolError::new(Code::NotSupported, "Board has no typing."))
     }
@@ -375,9 +388,17 @@ mod tests {
              case \"$*\" in *whoami*) echo '{{\"actor\":\"user-123+bot\"}}'; exit 0;; esac\n{rest}\n",
             folder.display()
         );
-        std::fs::write(&script, body).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&script, mode).unwrap();
+        // Written from a child shell, so this process never holds the script
+        // open for writing: on Linux, a process another test starts meanwhile
+        // would inherit that handle, and running the script would fail with
+        // "Text file busy".
+        let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+        let written = std::process::Command::new("sh")
+            .args(["-c", write, "sh", &body])
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(written.success());
         let cli = vec![
             script.to_string_lossy().into_owned(),
             "--as".into(),
@@ -446,6 +467,18 @@ mod tests {
             ]
         );
         assert_eq!(history.next_cursor.as_deref(), Some("page-2"));
+    }
+
+    #[tokio::test]
+    async fn history_after_a_message_is_not_supported() {
+        let (service, _) = fake_board("board-after", "exit 1");
+
+        let error = service
+            .history_after("room", "msg-1", 20)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, Code::NotSupported);
     }
 
     #[tokio::test]

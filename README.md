@@ -251,8 +251,9 @@ Then ask your agent to `Join chat dev on board.` Posting to a channel creates it
   and `switchboard acp` needs `[linq]`. Channels have no members: everyone on
   the team reads and posts in each. `history` lists each thread's first and
   latest message only. Posts by this folder's profile are `me`, so give agents
-  that share a login different profiles. Board has no effects or typing, and
-  attachments it receives aren't downloaded.
+  that share a login different profiles. `history` with `after`, and with it
+  bare mode's polling and MCP Events, isn't supported on Board yet. Board has no
+  effects or typing, and attachments it receives aren't downloaded.
 
 ## Licence
 

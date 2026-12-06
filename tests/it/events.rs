@@ -1,14 +1,18 @@
 //! `message.received` on a bare-mode push stream, against the fake chat
 //! service, with tokio's clock paused so polls and heartbeats come at once.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use switchboard::chat::Message;
-use switchboard::mcp::Mode;
+use switchboard::config::Config;
+use switchboard::mcp::{Mode, serve};
+use switchboard::tools::Tools;
 
+use crate::config_file;
 use crate::fake::{FakeService, message};
-use crate::mcp::{Agent, modern, with_server};
+use crate::mcp::{Agent, connect, modern, with_server};
 
 fn two_chats() -> FakeService {
     let service = FakeService::new();
@@ -148,4 +152,19 @@ async fn one_stream_at_a_time_until_it_is_cancelled() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn board_offers_no_events_since_history_cant_poll_after_a_message() {
+    let path = config_file();
+    std::fs::write(&path, "[board]\n").unwrap();
+    let tools = Tools::new("board", FakeService::new(), Config::load(&path).unwrap());
+    let (mut agent, input, output) = connect();
+    tokio::select! {
+        served = serve(input, output, Rc::new(tools), Mode::Bare, |_, _| {}) => panic!("{served:?}"),
+        () = async {
+            let listed = agent.request("events/list", modern(json!({}))).await;
+            assert_eq!(listed["result"]["events"], json!([]), "{listed}");
+        } => {}
+    }
 }
