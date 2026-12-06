@@ -15,17 +15,17 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 use tokio::task::{LocalSet, spawn_local};
 
-use crate::acp::Acp;
+use crate::agent::acp::Acp;
+use crate::agent::codex::Codex;
+use crate::agent::plugin::PluginSocket;
 use crate::agent::{self, AgentTool};
-use crate::board::BoardService;
-use crate::chat::{Chat, ChatService, Inbound, Listing, Message, Page};
-use crate::codex::Codex;
 use crate::config::{self, Config};
 use crate::delivery::Delivery;
 use crate::error::{Code, ToolError};
-use crate::linq::LinqService;
 use crate::mcp::{self, Mode};
-use crate::plugin::PluginSocket;
+use crate::provider::board::BoardProvider;
+use crate::provider::linq::LinqProvider;
+use crate::provider::{Chat, Inbound, Listing, Message, Page, Provider};
 use crate::tools::Tools;
 
 /// The chat service a session serves, unless its folder sets up Board.
@@ -46,14 +46,14 @@ pub async fn bare(folder: &Path) -> Result<(), String> {
     let path = folder.join(config::FILE_NAME);
     let config = Config::load(&path)?;
     if config.providers().contains(&BOARD) {
-        let tools = Rc::new(Tools::new(BOARD, BoardService::new(&path, false)?, config));
+        let tools = Rc::new(Tools::new(BOARD, BoardProvider::new(&path, false)?, config));
         return until_signal(serve_tools(tools, Mode::Bare)).await;
     }
     if !config.providers().contains(&PROVIDER) {
-        let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
+        let tools = Rc::new(Tools::new(PROVIDER, NoProvider, config));
         return until_signal(serve_tools(tools, Mode::Bare)).await;
     }
-    let service = LinqService::connect(folder.join(STATE).join("downloads"))?;
+    let service = LinqProvider::connect(folder.join(STATE).join("downloads"))?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     until_signal(serve_tools(tools, Mode::Bare)).await
 }
@@ -89,16 +89,16 @@ async fn serve_folder<A: AgentTool + 'static>(
     let config = Config::load(&path)?;
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     if config.providers().contains(&BOARD) {
-        let service = BoardService::new(&path, true)?;
+        let service = BoardProvider::new(&path, true)?;
         let agent = agent()?;
         let tools = Rc::new(Tools::new(BOARD, service, config));
         return until_signal(run(tools, agent, stdin, stdout)).await;
     }
     if !config.providers().contains(&PROVIDER) {
-        let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
+        let tools = Rc::new(Tools::new(PROVIDER, NoProvider, config));
         return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
-    let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
+    let service = LinqProvider::receiving(folder.join(STATE).join("downloads"), &path)?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     serve_linq(tools, agent, stdin, stdout).await
@@ -107,7 +107,7 @@ async fn serve_folder<A: AgentTool + 'static>(
 /// `run` over Linq until `input` ends or a signal comes, then delete the
 /// session's webhook subscription.
 pub(crate) async fn serve_linq<A: AgentTool + 'static>(
-    tools: Rc<Tools<LinqService>>,
+    tools: Rc<Tools<LinqProvider>>,
     agent: A,
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
@@ -131,7 +131,7 @@ pub async fn acp(
     if !config.providers().contains(&PROVIDER) {
         return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
     }
-    let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
+    let service = LinqProvider::receiving(folder.join(STATE).join("downloads"), &path)?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     let switchboard =
         std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
@@ -171,7 +171,7 @@ pub async fn acp(
 /// run `prompt` if given (such as one telling it which chat to join), then
 /// deliver joined chats' messages one turn at a time. Ends if the agent
 /// closes the connection mid-turn.
-pub async fn run_acp<S: ChatService + 'static>(
+pub async fn run_acp<S: Provider + 'static>(
     tools: Rc<Tools<S>>,
     from_agent: impl AsyncRead + Unpin + 'static,
     to_agent: impl AsyncWrite + Unpin + 'static,
@@ -235,7 +235,7 @@ pub async fn run_acp<S: ChatService + 'static>(
 /// Answer the agent's requests from `input` on `output`, and deliver joined
 /// chats' messages to `agent`, until `input` ends. `agent` sees each tool
 /// call too.
-pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
+pub async fn run<S: Provider + 'static, A: AgentTool + 'static>(
     tools: Rc<Tools<S>>,
     agent: A,
     input: impl AsyncRead + Unpin,
@@ -259,10 +259,7 @@ pub async fn run<S: ChatService + 'static, A: AgentTool + 'static>(
 
 /// Answer the agent's requests on stdin and stdout with `tools` alone, until
 /// stdin ends.
-async fn serve_tools<S: ChatService + 'static>(
-    tools: Rc<Tools<S>>,
-    mode: Mode,
-) -> Result<(), String> {
+async fn serve_tools<S: Provider + 'static>(tools: Rc<Tools<S>>, mode: Mode) -> Result<(), String> {
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     let served = mcp::serve(stdin, stdout, tools, mode, |_, _| {});
     served.await.map_err(io_failed)
@@ -285,7 +282,7 @@ fn io_failed(error: std::io::Error) -> String {
 
 /// The chat service of a folder without one: every action is refused and
 /// no message ever arrives.
-struct NoService;
+struct NoProvider;
 
 fn no_service() -> ToolError {
     let message = format!(
@@ -295,7 +292,7 @@ fn no_service() -> ToolError {
     ToolError::new(Code::NotSupported, message)
 }
 
-impl ChatService for NoService {
+impl Provider for NoProvider {
     async fn list_chats(&self, _: Page) -> Result<Listing<Chat>, ToolError> {
         Err(no_service())
     }

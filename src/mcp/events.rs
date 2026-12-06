@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::chat::{ChatService, Message, Page, instant};
 use crate::error::Code;
 use crate::mcp::{INVALID_PARAMS, RpcError, rpc_error};
+use crate::provider::{Message, Page, Provider, instant};
 use crate::tools::Tools;
 
 pub const EXTENSION: &str = "io.modelcontextprotocol/events";
@@ -31,7 +31,7 @@ const NOT_FOUND: i64 = -32023;
 const RESOURCE_EXHAUSTED: i64 = -32025;
 
 /// The `events/list` result: no events without a chat service.
-pub fn list<S: ChatService>(tools: &Tools<S>) -> Value {
+pub fn list<S: Provider>(tools: &Tools<S>) -> Value {
     if !has_service(tools) {
         return json!({"events": []});
     }
@@ -49,7 +49,7 @@ pub fn list<S: ChatService>(tools: &Tools<S>) -> Value {
 }
 
 /// Board isn't polled: its `history` can't find what came after a message.
-fn has_service<S: ChatService>(tools: &Tools<S>) -> bool {
+fn has_service<S: Provider>(tools: &Tools<S>) -> bool {
     tools.provider() != "board" && tools.config().providers().contains(&tools.provider())
 }
 
@@ -57,7 +57,7 @@ fn has_service<S: ChatService>(tools: &Tools<S>) -> bool {
 /// sending its notifications on `replies`, until the server drops it. Only
 /// one stream is open at a time, tracked by `streaming`. Returns only the
 /// error that refuses a stream.
-pub async fn stream<S: ChatService>(
+pub async fn stream<S: Provider>(
     tools: &Tools<S>,
     streaming: &Cell<bool>,
     id: &Value,
@@ -138,7 +138,7 @@ impl Drop for Open<'_> {
 
 /// The messages that arrived in joined chats since the newest one seen in
 /// each (by chat id in `newest`), oldest first.
-async fn new_messages<S: ChatService>(
+async fn new_messages<S: Provider>(
     tools: &Tools<S>,
     newest: &mut HashMap<String, String>,
 ) -> Vec<(String, Message)> {

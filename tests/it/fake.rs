@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use tokio::sync::{Mutex, Notify, mpsc};
 
-use switchboard::chat::{Attachment, Chat, ChatService, Inbound, Listing, Message, Page};
 use switchboard::error::{Code, ToolError};
+use switchboard::provider::{Attachment, Chat, Inbound, Listing, Message, Page, Provider};
 
-pub struct FakeService {
+pub struct FakeProvider {
     chats: RefCell<Vec<FakeChat>>,
     /// Returned by the next call of an action, instead of carrying it out.
     failure: RefCell<Option<ToolError>>,
@@ -29,10 +29,10 @@ struct FakeChat {
     messages: Vec<Message>,
 }
 
-impl Default for FakeService {
-    fn default() -> FakeService {
+impl Default for FakeProvider {
+    fn default() -> FakeProvider {
         let (inbound, received) = mpsc::unbounded_channel();
-        FakeService {
+        FakeProvider {
             chats: RefCell::default(),
             failure: RefCell::default(),
             hold: RefCell::default(),
@@ -44,9 +44,9 @@ impl Default for FakeService {
     }
 }
 
-impl FakeService {
-    pub fn new() -> FakeService {
-        FakeService::default()
+impl FakeProvider {
+    pub fn new() -> FakeProvider {
+        FakeProvider::default()
     }
 
     pub fn add_chat(&self, id: &str, title: Option<&str>, group: bool) {
@@ -155,7 +155,7 @@ fn history_page(messages: &[Message], page: &Page) -> Listing<Message> {
     }
 }
 
-impl ChatService for FakeService {
+impl Provider for FakeProvider {
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError> {
         self.start_call().await?;
         // The cursor is the number of chats already listed.

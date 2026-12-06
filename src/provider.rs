@@ -1,8 +1,11 @@
-//! The chat-service plug point: everything switchboard needs from a chat
+//! The provider plug point: everything switchboard needs from a chat
 //! service such as iMessage (through Linq) or, later, Slack.
 //!
 //! Ids and paging cursors are the service's own opaque strings, passed
 //! through unchanged.
+
+pub(crate) mod board;
+pub(crate) mod linq;
 
 use std::path::PathBuf;
 
@@ -110,7 +113,7 @@ pub enum Inbound {
     async_fn_in_trait,
     reason = "switchboard runs on one thread, so these futures never move between threads"
 )]
-pub trait ChatService {
+pub trait Provider {
     /// The chats this account can see, in the service's own order.
     async fn list_chats(&self, page: Page) -> Result<Listing<Chat>, ToolError>;
 

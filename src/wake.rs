@@ -1,6 +1,6 @@
 //! The wake: how an incoming message is shown to the agent.
 
-use crate::chat::{Attachment, Message};
+use crate::provider::{Attachment, Message};
 
 /// Render one incoming message as a `<switchboard>` tag. Attribute values
 /// and text are XML-escaped, so a message can't forge or close a tag. A

@@ -8,6 +8,8 @@
 //! Bare mode also speaks 2026-07-28, which has no `initialize` handshake,
 //! and offers MCP Events there.
 
+mod events;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
@@ -18,8 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::{AbortHandle, LocalSet, spawn_local};
 
-use crate::chat::ChatService;
-use crate::events;
+use crate::provider::Provider;
 use crate::tools::Tools;
 
 /// What the agent is told about switchboard when it connects, when messages
@@ -84,7 +85,7 @@ struct Server<S> {
 /// `saw_request` first.
 /// An events stream ends when `input` does. Fails if `output` can't be
 /// written, which also stops reading requests.
-pub async fn serve<S: ChatService + 'static>(
+pub async fn serve<S: Provider + 'static>(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     tools: Rc<Tools<S>>,
@@ -156,7 +157,7 @@ pub async fn serve<S: ChatService + 'static>(
         .await
 }
 
-impl<S: ChatService> Server<S> {
+impl<S: Provider> Server<S> {
     /// The reply to one request, or `None` for a notification, which gets
     /// none. An events stream sends its notifications on `replies`.
     async fn answer(&self, request: &Value, replies: &UnboundedSender<Value>) -> Option<Value> {

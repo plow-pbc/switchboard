@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::chat::{Attachment, ChatService, Message, Page};
 use crate::config::{self, Config};
 use crate::error::{Code, ToolError};
+use crate::provider::{Attachment, Message, Page, Provider};
 
 /// The most items one page of a list may ask for.
 const MAX_LIMIT: usize = 100;
@@ -97,7 +97,7 @@ struct HistoryArgs {
     after: Option<String>,
 }
 
-impl<S: ChatService> Tools<S> {
+impl<S: Provider> Tools<S> {
     pub fn new(provider: impl Into<String>, service: S, config: Config) -> Tools<S> {
         Tools {
             provider: provider.into(),

@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use switchboard::agent::AgentTool;
-use switchboard::chat::Message;
+use switchboard::agent::plugin::{PluginSocket, socket_path};
 use switchboard::config::{self, Config};
 use switchboard::mcp::POLLING_INSTRUCTIONS;
-use switchboard::plugin::{PluginSocket, socket_path};
+use switchboard::provider::Message;
 use switchboard::session::run;
 use switchboard::tools::Tools;
 
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 use crate::mcp::{Agent, connect};
 use crate::plugin::{Plugin, new_socket};
 
@@ -45,7 +45,7 @@ fn from_them(id: &str) -> Message {
 
 #[tokio::test]
 async fn a_message_reaches_the_plugin_and_the_tools_show_joins() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     service.add_chat("chat-456", None, false);
     let path = crate::config_file();
@@ -111,7 +111,7 @@ async fn the_agent_tool_sees_each_tool_call() {
     let path = crate::config_file();
     let tools = Rc::new(Tools::new(
         "linq",
-        FakeService::new(),
+        FakeProvider::new(),
         Config::load(&path).unwrap(),
     ));
     let calls = Rc::default();

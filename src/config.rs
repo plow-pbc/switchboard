@@ -311,7 +311,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         let second = now();
         assert!(first.ends_with('Z'), "{first}");
-        let (first, second) = (crate::chat::instant(&first), crate::chat::instant(&second));
+        let (first, second) = (
+            crate::provider::instant(&first),
+            crate::provider::instant(&second),
+        );
         assert!(first < second, "{first} then {second}");
     }
 }

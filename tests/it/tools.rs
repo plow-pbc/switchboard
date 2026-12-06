@@ -3,44 +3,44 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use switchboard::chat::{Attachment, Message};
 use switchboard::config::Config;
 use switchboard::error::{Code, ToolError};
+use switchboard::provider::{Attachment, Message};
 use switchboard::tools::Tools;
 
-use crate::fake::{FakeService, message};
+use crate::fake::{FakeProvider, message};
 use crate::{config_file, linq_tools};
 
 /// Call a tool; return its JSON body (the error's, when it fails) and
 /// whether it failed.
-async fn call(tools: &Tools<FakeService>, name: &str, arguments: Value) -> (Value, bool) {
+async fn call(tools: &Tools<FakeProvider>, name: &str, arguments: Value) -> (Value, bool) {
     match tools.call(name, &arguments).await.expect("a known tool") {
         Ok(body) => (body, false),
         Err(error) => (error.to_json(), true),
     }
 }
 
-async fn ok(tools: &Tools<FakeService>, name: &str, arguments: Value) -> Value {
+async fn ok(tools: &Tools<FakeProvider>, name: &str, arguments: Value) -> Value {
     let (body, failed) = call(tools, name, arguments).await;
     assert!(!failed, "{name} failed: {body}");
     body
 }
 
-async fn error_code(tools: &Tools<FakeService>, name: &str, arguments: Value) -> Value {
+async fn error_code(tools: &Tools<FakeProvider>, name: &str, arguments: Value) -> Value {
     let (body, failed) = call(tools, name, arguments).await;
     assert!(failed, "{name} succeeded: {body}");
     body["error"]["code"].clone()
 }
 
-fn one_chat() -> FakeService {
-    let service = FakeService::new();
+fn one_chat() -> FakeProvider {
+    let service = FakeProvider::new();
     service.add_chat("chat-123", Some("Slides"), false);
     service
 }
 
 #[tokio::test]
 async fn definitions_are_exactly_the_six_tools() {
-    let tools = linq_tools(FakeService::new()).definitions();
+    let tools = linq_tools(FakeProvider::new()).definitions();
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -106,7 +106,7 @@ async fn definitions_are_exactly_the_six_tools() {
 
 #[tokio::test]
 async fn list_chats_pages_and_shows_joined_chats() {
-    let service = FakeService::new();
+    let service = FakeProvider::new();
     service.add_chat("chat-1", Some("Slides"), false);
     service.add_chat("chat-2", None, true);
     service.add_chat("chat-3", None, false);
@@ -184,7 +184,7 @@ async fn joins_belong_to_the_session_and_old_saved_chats_are_ignored() {
 fn the_provider_enum_lists_only_the_provider_the_session_serves() {
     let path = config_file();
     std::fs::write(&path, "[linq]\n\n[board]\n").unwrap();
-    let tools = Tools::new("board", FakeService::new(), Config::load(&path).unwrap());
+    let tools = Tools::new("board", FakeProvider::new(), Config::load(&path).unwrap());
     let join = &tools.definitions()[1];
     assert_eq!(
         join["inputSchema"]["properties"]["provider"]["enum"],
@@ -196,7 +196,7 @@ fn the_provider_enum_lists_only_the_provider_the_session_serves() {
 fn the_provider_enum_comes_from_the_config() {
     let path = config_file();
     std::fs::write(&path, "").unwrap();
-    let tools = Tools::new("linq", FakeService::new(), Config::load(&path).unwrap());
+    let tools = Tools::new("linq", FakeProvider::new(), Config::load(&path).unwrap());
     let join = &tools.definitions()[1];
     assert_eq!(join["name"], "join");
     assert_eq!(
@@ -450,6 +450,6 @@ async fn a_service_failure_keeps_its_code() {
 
 #[tokio::test]
 async fn an_unknown_tool_is_none() {
-    let tools = linq_tools(FakeService::new());
+    let tools = linq_tools(FakeProvider::new());
     assert!(tools.call("delete_chat", &json!({})).await.is_none());
 }

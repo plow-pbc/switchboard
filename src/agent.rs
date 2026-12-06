@@ -1,6 +1,10 @@
 //! The agent-tool plug point: how switchboard puts a message in front of a
 //! live agent session, such as Claude Code or Codex.
 
+pub mod acp;
+pub mod codex;
+pub mod plugin;
+
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
