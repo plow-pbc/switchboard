@@ -156,40 +156,34 @@ fn switchboard(args: &[&str], work: &Path, folder: &Path) -> String {
 const KEPT: &str = "[linq]\njoined = [\"chat-123\"]\n";
 
 #[test]
-fn install_creates_switchboard_toml_once_and_quietly() {
-    for agent in ["claude", "codex"] {
-        let (claude, folder) = fake_claude(&format!("config-{agent}"));
+fn config_creation_by_command() {
+    // On a repeat, init says the file exists; install stays quiet about it.
+    let rows: [(&[&str], Option<&str>); 3] = [
+        (&["install", "claude"], None),
+        (&["install", "codex"], None),
+        (&["init"], Some("already exists")),
+    ];
+    for (args, repeat_says) in rows {
+        let name = args.join("-");
+        let (claude, folder) = fake_claude(&format!("config-{name}"));
         fs::copy(&claude, folder.join("codex")).unwrap();
         let work = folder.join("work");
         fs::create_dir_all(&work).unwrap();
         let config = work.join("switchboard.toml");
 
-        let created = switchboard(&["install", agent], &work, &folder);
-        assert!(created.contains("Created"), "{agent}: {created}");
+        let created = switchboard(args, &work, &folder);
+        assert!(created.contains("Created"), "{name}: {created}");
         assert_eq!(fs::read_to_string(&config).unwrap(), "[linq]\n");
 
         fs::write(&config, KEPT).unwrap();
-        let quiet = switchboard(&["install", agent], &work, &folder);
-        assert!(!quiet.contains("switchboard.toml"), "{agent}: {quiet}");
-        assert_eq!(fs::read_to_string(&config).unwrap(), KEPT);
+        let again = switchboard(args, &work, &folder);
+        assert!(!again.contains("Created"), "{name}: {again}");
+        match repeat_says {
+            Some(message) => assert!(again.contains(message), "{name}: {again}"),
+            None => assert!(!again.contains("switchboard.toml"), "{name}: {again}"),
+        }
+        assert_eq!(fs::read(&config).unwrap(), KEPT.as_bytes(), "{name}");
+        let agent_ran = folder.join("calls.log").exists();
+        assert_eq!(agent_ran, args[0] == "install", "{name}: agent CLI ran");
     }
-}
-
-#[test]
-fn init_creates_switchboard_toml_or_says_it_is_there() {
-    let (_, folder) = fake_claude("init");
-    let work = folder.join("work");
-    fs::create_dir_all(&work).unwrap();
-    let config = work.join("switchboard.toml");
-
-    let created = switchboard(&["init"], &work, &folder);
-    assert!(created.contains("Created"), "{created}");
-    assert_eq!(fs::read_to_string(&config).unwrap(), "[linq]\n");
-
-    fs::write(&config, KEPT).unwrap();
-    let kept = switchboard(&["init"], &work, &folder);
-    assert!(kept.contains("already exists"), "{kept}");
-    assert!(!kept.contains("Created"), "{kept}");
-    assert_eq!(fs::read(&config).unwrap(), KEPT.as_bytes());
-    assert!(!folder.join("calls.log").exists(), "no agent CLI ran");
 }
