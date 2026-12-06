@@ -57,9 +57,10 @@ skip this step):
 linq contacts add +12025550123
 ```
 
-Then send one text from your phone to your Linq number. A Shared line only
-exchanges texts with added contacts, and everyone needs to text the line once
-first before it can text back.
+Then send one text from your phone to your Linq number so `list_chats` has a
+conversation to find. A Shared line only exchanges texts with added contacts,
+and Shared and legacy Free lines can't text you until you've texted them first
+(paid lines can start conversations).
 
 ## 4. Pick your agent
 
