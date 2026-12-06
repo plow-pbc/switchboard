@@ -1,19 +1,25 @@
 //! The `linq` chat service: the REST client for actions and reads, and, from
-//! the session's first join, the CLI's webhook listener for new messages.
+//! the session's first join, a source of new messages: the session's own
+//! webhook subscription when `switchboard.toml` sets a `webhook_url` and its
+//! port is free, otherwise the CLI's webhook listener.
 
-use std::cell::{Cell, OnceCell as Lazy};
-use std::path::PathBuf;
+use std::cell::{Cell, OnceCell as Lazy, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, OnceCell};
 use tokio::time::Instant;
 
 use super::client::Client;
 use super::listener::Listener;
 use super::message::{Received, RemoteFile};
+use super::webhook::{self, Receiver};
 use crate::chat::{
     Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant, newer_than,
 };
+use crate::config::{Config, Webhook};
 use crate::error::{Code, ToolError};
 
 /// How long to wait before starting the listener again after it exits, so a
@@ -33,6 +39,32 @@ const CATCH_UP_EVERY: Duration = if cfg!(test) {
     Duration::from_secs(120)
 };
 
+/// How long deleting the webhook subscription may hold up the session's end.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where new messages come from.
+enum Source {
+    Relay(Listener),
+    Webhook(Receiver),
+}
+
+impl Source {
+    async fn next(&mut self) -> Option<Received> {
+        match self {
+            Source::Relay(listener) => listener.next().await,
+            Source::Webhook(receiver) => receiver.next().await,
+        }
+    }
+}
+
+/// The webhook subscription this session created. It lasts as long as the
+/// service, whatever happens to the receiver, and is deleted by `close`.
+struct Subscribed {
+    id: String,
+    url: String,
+    key: Arc<[u8]>,
+}
+
 pub struct LinqService {
     /// Made at first use, so a session starts even when the Linq CLI isn't
     /// logged in, and each Linq action then says so.
@@ -40,8 +72,15 @@ pub struct LinqService {
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
     /// None when only the REST API is used: then nothing is received.
     program: Option<String>,
+    /// `switchboard.toml`, read for the webhook settings at each start and
+    /// on each catch-up. None in tests that don't need one.
+    config: Option<PathBuf>,
     /// Set once `listen` has started it.
-    listener: OnceCell<Mutex<Listener>>,
+    listener: OnceCell<Mutex<Source>>,
+    subscription: RefCell<Option<Subscribed>>,
+    /// Whether a problem with the webhook settings has been shown, so it is
+    /// shown once rather than on every catch-up.
+    warned: Cell<bool>,
     /// Notified when the listener starts.
     started: Notify,
     /// Where incoming attachments are saved.
@@ -51,28 +90,32 @@ pub struct LinqService {
 }
 
 impl LinqService {
-    /// Linq through the Linq CLI's API key; `listen` starts its webhook
-    /// listener.
-    pub fn receiving(downloads: PathBuf) -> Result<LinqService, String> {
-        LinqService::with(Lazy::new(), Some("linq"), downloads)
+    /// Linq through the Linq CLI's API key; `listen` starts receiving as
+    /// the config file at `config` says.
+    pub fn receiving(downloads: PathBuf, config: &Path) -> Result<LinqService, String> {
+        LinqService::with(Lazy::new(), Some("linq"), downloads, Some(config))
     }
 
     /// Linq through the Linq CLI's API key, never listening: actions and
     /// reads work, and `receive` never returns.
     pub fn connect(downloads: PathBuf) -> Result<LinqService, String> {
-        LinqService::with(Lazy::new(), None, downloads)
+        LinqService::with(Lazy::new(), None, downloads, None)
     }
 
     fn with(
         client: Lazy<Client>,
         program: Option<&str>,
         downloads: PathBuf,
+        config: Option<&Path>,
     ) -> Result<LinqService, String> {
         std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
         Ok(LinqService {
             client,
             program: program.map(str::to_owned),
+            config: config.map(Path::to_owned),
             listener: OnceCell::new(),
+            subscription: RefCell::new(None),
+            warned: Cell::new(false),
             started: Notify::new(),
             downloads,
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
@@ -87,6 +130,100 @@ impl LinqService {
         }
         let client = Client::from_cli_config()?;
         Ok(self.client.get_or_init(|| client))
+    }
+
+    /// The webhook settings in the config file, if it sets any.
+    fn webhook(&self) -> Result<Option<Webhook>, String> {
+        let Some(path) = &self.config else {
+            return Ok(None);
+        };
+        Ok(Config::load(path)?.webhook().cloned())
+    }
+
+    /// Start receiving: through a webhook subscription to the configured
+    /// URL if its port is free, otherwise through the CLI `program`'s relay.
+    async fn start(&self, program: &str) -> Result<Source, String> {
+        if let Some(Webhook { url, port }) = self.webhook()? {
+            match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(socket) => {
+                    let key = self.subscribe(&url).await.map_err(|e| e.message)?;
+                    return Ok(Source::Webhook(Receiver::serve(socket, key)));
+                }
+                // Most likely another session on this machine has it.
+                Err(error) => eprintln!(
+                    "switchboard: can't listen on port {port} ({error}), so this session \
+                     receives through the Linq CLI instead of webhook_url"
+                ),
+            }
+        }
+        let listener = Listener::start(program).await;
+        let listener = listener.map_err(|e| format!("`{program} webhooks listen`: {e}"))?;
+        Ok(Source::Relay(listener))
+    }
+
+    /// The signing key of this session's subscription to `url`, creating it
+    /// the first time. Linq accepts several subscriptions to one URL, so one
+    /// left there by a session that crashed is deleted first: it would
+    /// otherwise deliver every event a second time.
+    async fn subscribe(&self, url: &str) -> Result<Arc<[u8]>, ToolError> {
+        if let Some(subscribed) = &*self.subscription.borrow() {
+            return Ok(subscribed.key.clone());
+        }
+        let client = self.client()?;
+        for (id, target_url) in client.webhooks().await? {
+            if target_url == url {
+                client.delete_webhook(&id).await?;
+            }
+        }
+        let created = client.create_webhook(url).await?;
+        let key = webhook::signing_key(&created.secret).ok_or_else(|| {
+            let message = "Linq's signing secret isn't in the whsec_ form";
+            ToolError::new(Code::OperationFailed, message)
+        })?;
+        *self.subscription.borrow_mut() = Some(Subscribed {
+            id: created.id,
+            url: url.to_owned(),
+            key: key.clone(),
+        });
+        Ok(key)
+    }
+
+    /// Point the subscription at the config file's `webhook_url` if it has
+    /// changed. A file that can't be read, or no longer sets one, keeps the
+    /// current URL and says so once.
+    async fn follow_webhook_url(&self) {
+        let Some((id, current)) = (self.subscription.borrow().as_ref())
+            .map(|subscribed| (subscribed.id.clone(), subscribed.url.clone()))
+        else {
+            return;
+        };
+        let url = match self.webhook() {
+            Ok(Some(webhook)) => webhook.url,
+            problem => {
+                if !self.warned.replace(true) {
+                    let why = problem
+                        .err()
+                        .unwrap_or("it no longer sets webhook_url".into());
+                    eprintln!("switchboard: keeping the current Linq webhook: {why}");
+                }
+                return;
+            }
+        };
+        self.warned.set(false);
+        if url == current {
+            return;
+        }
+        match async { self.client()?.point_webhook(&id, &url).await }.await {
+            Ok(()) => {
+                if let Some(subscribed) = self.subscription.borrow_mut().as_mut() {
+                    subscribed.url = url;
+                }
+            }
+            Err(error) => eprintln!(
+                "switchboard: couldn't point the Linq webhook at the new webhook_url: {}",
+                error.message
+            ),
+        }
     }
 
     /// Where an attachment of a message is saved: one folder per chat, since
@@ -232,8 +369,8 @@ impl ChatService for LinqService {
         self.client()?.start_typing(chat_id).await
     }
 
-    /// Returns once the CLI says its subscription is live. Two calls at once
-    /// start one listener; a failed start is tried again by the next call.
+    /// Returns once the subscription is live. Two calls at once start one
+    /// source; a failed start is tried again by the next call.
     async fn listen(&self) -> Result<(), ToolError> {
         let Some(program) = &self.program else {
             return Ok(());
@@ -243,10 +380,10 @@ impl ChatService for LinqService {
         }
         // Signed out, the listener would start but nothing could be read.
         self.client()?;
-        let start = async || match Listener::start(program).await {
-            Ok(listener) => Ok(Mutex::new(listener)),
+        let start = async || match self.start(program).await {
+            Ok(source) => Ok(Mutex::new(source)),
             Err(error) => {
-                let message = format!("Couldn't start `{program} webhooks listen`: {error}.");
+                let message = format!("Couldn't start receiving from Linq: {error}.");
                 let error = ToolError::new(Code::OperationFailed, message);
                 Err(error.with_next(
                     "Check that the Linq CLI is installed, then run `linq signup` for a new \
@@ -282,6 +419,7 @@ impl ChatService for LinqService {
                 biased;
                 () = tokio::time::sleep_until(self.catch_up_at.get()) => {
                     self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
+                    self.follow_webhook_url().await;
                     return Inbound::CatchUp;
                 }
                 received = listener.next() => received,
@@ -297,13 +435,28 @@ impl ChatService for LinqService {
             }
             tokio::time::sleep(RESTART_DELAY).await;
             let program = self.program.as_deref().expect("a listener has a program");
-            match Listener::start(program).await {
+            match self.start(program).await {
                 Ok(restarted) => {
                     *listener = restarted;
                     return Inbound::CatchUp;
                 }
                 Err(error) => eprintln!("switchboard: couldn't restart the Linq listener: {error}"),
             }
+        }
+    }
+
+    /// Delete this session's webhook subscription, if it made one, giving up
+    /// after `DELETE_TIMEOUT`.
+    async fn close(&self) {
+        let Some(subscribed) = self.subscription.take() else {
+            return;
+        };
+        let delete = async { self.client()?.delete_webhook(&subscribed.id).await };
+        if !matches!(
+            tokio::time::timeout(DELETE_TIMEOUT, delete).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("switchboard: couldn't delete the Linq webhook subscription");
         }
     }
 }
@@ -319,7 +472,7 @@ mod tests {
     use crate::agent::AgentTool;
     use crate::config::{self, Config};
     use crate::delivery::Delivery;
-    use crate::linq::client::tests::{client, fake_linq as fake_api};
+    use crate::linq::client::tests::{FakeLinq, client, fake_linq as fake_api};
     use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder};
     use crate::tools::{Joined, Tools};
 
@@ -331,8 +484,43 @@ mod tests {
         let downloads = folder.join("downloads");
         let program = Some(program.to_str().unwrap());
         let client = Lazy::from(client(api_url));
-        let service = LinqService::with(client, program, downloads).unwrap();
+        let service = LinqService::with(client, program, downloads, None).unwrap();
         (service, folder)
+    }
+
+    /// The webhook URL the fake API has a leftover subscription to.
+    const URL: &str = crate::linq::client::tests::WEBHOOK_URL;
+
+    /// A free local port.
+    fn free_port() -> u16 {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
+    }
+
+    /// A service on the fake API whose `switchboard.toml` holds `config`,
+    /// and whose fake CLI notes each start in `runs`. Not yet listening.
+    fn configured_service(name: &str, api_url: &str, config: &str) -> (LinqService, PathBuf) {
+        let folder = test_folder(name);
+        let rest = format!("echo started >> runs\n{LISTENING}\nsleep 5");
+        let program = fake_linq_running(&folder, &rest);
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, config).unwrap();
+        let program = Some(program.to_str().unwrap());
+        let client = Lazy::from(client(api_url));
+        let downloads = folder.join("downloads");
+        let service = LinqService::with(client, program, downloads, Some(&path)).unwrap();
+        (service, folder)
+    }
+
+    fn webhook_config(url: &str, port: u16) -> String {
+        format!("[linq]\nwebhook_url = \"{url}\"\nport = {port}\n")
+    }
+
+    /// The fake API's webhook subscription calls so far, as "METHOD path".
+    fn webhook_calls(api: &FakeLinq) -> Vec<String> {
+        let seen = api.seen.lock().unwrap();
+        let calls = seen.iter().filter(|s| s.path.starts_with("/v3/webhook"));
+        calls.map(|s| format!("{} {}", s.method, s.path)).collect()
     }
 
     /// The same, listening, with the catch-up due once it starts taken.
@@ -516,6 +704,152 @@ mod tests {
         let seen = api.seen.lock().unwrap();
         let chat_lists = seen.iter().filter(|r| r.path.starts_with("/v3/chats?"));
         assert_eq!(chat_lists.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn webhook_url_and_a_free_port_replace_the_relay() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let subscribed = [
+            "GET /v3/webhook-subscriptions",
+            // The leftover on the same URL, not the other one.
+            "DELETE /v3/webhook-subscriptions/sub-leftover",
+            "POST /v3/webhook-subscriptions",
+        ];
+        let rows: [(&str, String, &[&str], bool); 3] = [
+            (
+                "webhook",
+                webhook_config(URL, free_port()),
+                &subscribed,
+                false,
+            ),
+            ("port-taken", webhook_config(URL, taken_port), &[], true),
+            ("no-webhook-url", "[linq]\n".into(), &[], true),
+        ];
+        for (name, config, calls, relay) in rows {
+            let api = fake_api(StatusCode::OK).await;
+            let (service, folder) = configured_service(name, &api.url, &config);
+
+            service.listen().await.unwrap();
+
+            assert_eq!(webhook_calls(&api), calls, "{name}");
+            assert_eq!(folder.join("runs").exists(), relay, "{name}: relay");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_signed_delivery_wakes_a_joined_session() {
+        let api = fake_api(StatusCode::OK).await;
+        let port = free_port();
+        let (service, _) = configured_service("signed", &api.url, &webhook_config(URL, port));
+        service.listen().await.unwrap();
+        let joined = Joined::default();
+        let at = "2026-12-05T09:00:00Z".to_owned();
+        joined.borrow_mut().insert("chat-123".to_owned(), at);
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+
+        let event = |id: &str| {
+            json!({
+                "event_type": "message.received",
+                "data": {
+                    "id": id,
+                    "chat": {"id": "chat-123"},
+                    "sender_handle": {"handle": "+15555550100"},
+                    "parts": [{"type": "text", "value": "hello"}],
+                    "sent_at": "2026-12-05T10:00:00Z",
+                },
+            })
+            .to_string()
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        let key = crate::linq::webhook::tests::KEY;
+        let sign = crate::linq::webhook::tests::signed;
+        let mut unsigned = sign(key, &event("msg-unsigned"), now);
+        unsigned.remove("webhook-signature");
+        let deliveries = [
+            (
+                sign(b"wrong-key", &event("msg-forged"), now),
+                event("msg-forged"),
+                401,
+            ),
+            (unsigned, event("msg-unsigned"), 401),
+            (
+                sign(key, &event("msg-stale"), now - 600),
+                event("msg-stale"),
+                401,
+            ),
+            (
+                sign(key, &event("msg-signed"), now),
+                event("msg-signed"),
+                200,
+            ),
+        ];
+        let post = async {
+            let http = reqwest::Client::new();
+            for (headers, body, status) in deliveries {
+                let url = format!("http://127.0.0.1:{port}/any/path?line=1");
+                let sent = http.post(url).headers(headers).body(body).send().await;
+                assert_eq!(sent.unwrap().status(), status);
+            }
+        };
+
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, async {
+            tokio::join!(delivery.run(), post);
+        });
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        let wakes = agent.0.borrow();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(
+            wakes[0].contains("message_id=\"msg-signed\""),
+            "{}",
+            wakes[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_webhook_url_is_followed_and_a_broken_file_is_not() {
+        let api = fake_api(StatusCode::OK).await;
+        let port = free_port();
+        let config = webhook_config(URL, port);
+        let (service, folder) = configured_service("follow", &api.url, &config);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        let path = folder.join(config::FILE_NAME);
+        let pointed = |api: &FakeLinq| {
+            let seen = api.seen.lock().unwrap();
+            let puts = seen.iter().filter(|s| s.method == "PUT");
+            puts.map(|s| (s.path.clone(), s.json())).collect::<Vec<_>>()
+        };
+
+        std::fs::write(&path, webhook_config("https://new.example.com/linq", port)).unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        let target = json!({"target_url": "https://new.example.com/linq"});
+        let put = ("/v3/webhook-subscriptions/sub-new".to_owned(), target);
+        assert_eq!(pointed(&api), std::slice::from_ref(&put));
+
+        for broken in ["[linq\n", "[linq]\n"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(service.receive().await, Inbound::CatchUp);
+        }
+        assert_eq!(pointed(&api), [put], "kept");
+
+        // Deleted at the end, once.
+        service.close().await;
+        service.close().await;
+        let deletes = webhook_calls(&api)
+            .into_iter()
+            .filter(|c| c.starts_with("DELETE"));
+        let deletes: Vec<String> = deletes.collect();
+        assert_eq!(
+            deletes,
+            [
+                "DELETE /v3/webhook-subscriptions/sub-leftover",
+                "DELETE /v3/webhook-subscriptions/sub-new",
+            ]
+        );
     }
 
     #[tokio::test]

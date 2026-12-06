@@ -34,6 +34,17 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
     ToolError::new(Code::OutcomeUnknown, message)
 }
 
+const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
+
+/// A webhook subscription switchboard created. Holds its signing secret, so
+/// it deliberately doesn't implement `Debug`.
+#[derive(Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    #[serde(rename = "signing_secret")]
+    pub secret: String,
+}
+
 /// Holds the API key, so it deliberately doesn't implement `Debug`.
 pub struct Client {
     http: reqwest::Client,
@@ -154,6 +165,45 @@ impl Client {
             .http
             .post(self.url(&["v3", "chats", chat_id, "typing"])?);
         self.call(request).await?;
+        Ok(())
+    }
+
+    /// The account's webhook subscriptions, as `(id, target_url)` pairs.
+    pub async fn webhooks(&self) -> Result<Vec<(String, String)>, ToolError> {
+        #[derive(Deserialize)]
+        struct List {
+            subscriptions: Vec<Listed>,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            id: String,
+            target_url: String,
+        }
+        let request = self.http.get(self.url(&WEBHOOKS)?);
+        let list: List = read_json(self.call(request).await?).await?;
+        let pairs = list.subscriptions.into_iter();
+        Ok(pairs.map(|w| (w.id, w.target_url)).collect())
+    }
+
+    /// Subscribe `target_url` to new messages. Linq gives the signing secret
+    /// only now.
+    pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
+        let body = json!({"target_url": target_url, "subscribed_events": ["message.received"]});
+        let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
+        read_json(self.call(request).await?).await
+    }
+
+    /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
+    pub async fn point_webhook(&self, id: &str, target_url: &str) -> Result<(), ToolError> {
+        let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
+        let request = self.http.put(url).json(&json!({"target_url": target_url}));
+        self.call(request).await?;
+        Ok(())
+    }
+
+    pub async fn delete_webhook(&self, id: &str) -> Result<(), ToolError> {
+        let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
+        self.call(self.http.delete(url)).await?;
         Ok(())
     }
 
@@ -441,6 +491,11 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// The webhook URL a leftover subscription on the fake server points at.
+    pub(crate) const WEBHOOK_URL: &str = "https://hooks.example.com/linq";
+    /// The signing secret the fake server gives a new subscription.
+    pub(crate) const SIGNING_SECRET: &str = "whsec_ZmFrZS1zaWduaW5nLWtleQ==";
+
     /// One request the fake Linq server received.
     pub(crate) struct Seen {
         pub(crate) method: Method,
@@ -450,7 +505,7 @@ pub(crate) mod tests {
     }
 
     impl Seen {
-        fn json(&self) -> Value {
+        pub(crate) fn json(&self) -> Value {
             serde_json::from_slice(&self.body).unwrap()
         }
 
@@ -512,6 +567,17 @@ pub(crate) mod tests {
                 (fake.send_status, sent)
             }
             ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
+            ("GET", "/v3/webhook-subscriptions") => {
+                let subscriptions = json!({"subscriptions": [
+                    {"id": "sub-leftover", "target_url": WEBHOOK_URL},
+                    {"id": "sub-other", "target_url": "https://other.example.com/linq"},
+                ]});
+                (StatusCode::OK, subscriptions)
+            }
+            ("POST", "/v3/webhook-subscriptions") => {
+                let created = json!({"id": "sub-new", "signing_secret": SIGNING_SECRET});
+                (StatusCode::CREATED, created)
+            }
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             ("GET", "/v3/chats/chat-odd/messages") => (StatusCode::OK, json!(["not a page"])),
@@ -810,6 +876,46 @@ pub(crate) mod tests {
             assert_eq!(&request.json(), body, "{emoji}");
         }
         assert_eq!(seen.len(), cases.len());
+    }
+
+    #[tokio::test]
+    async fn webhook_subscriptions_are_listed_created_pointed_and_deleted() {
+        let linq = fake_linq(StatusCode::OK).await;
+        let client = client(&linq.url);
+
+        let listed = client.webhooks().await.unwrap();
+        let created = client.create_webhook(WEBHOOK_URL).await.unwrap();
+        client
+            .point_webhook("sub-new", "https://new.example.com/")
+            .await
+            .unwrap();
+        client.delete_webhook("sub-new").await.unwrap();
+
+        assert_eq!(listed[0], ("sub-leftover".into(), WEBHOOK_URL.into()));
+        assert_eq!(
+            (created.id.as_str(), created.secret.as_str()),
+            ("sub-new", SIGNING_SECRET)
+        );
+        let seen = linq.seen.lock().unwrap();
+        let calls: Vec<String> = seen
+            .iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "GET /v3/webhook-subscriptions",
+                "POST /v3/webhook-subscriptions",
+                "PUT /v3/webhook-subscriptions/sub-new",
+                "DELETE /v3/webhook-subscriptions/sub-new",
+            ]
+        );
+        let events = json!({"target_url": WEBHOOK_URL, "subscribed_events": ["message.received"]});
+        assert_eq!(seen[1].json(), events);
+        assert_eq!(
+            seen[2].json(),
+            json!({"target_url": "https://new.example.com/"})
+        );
     }
 
     #[tokio::test]
