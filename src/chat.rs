@@ -164,8 +164,4 @@ pub trait ChatService {
     /// Wait for the next message or catch-up. The adapter owns its
     /// connection and reconnects on its own.
     async fn receive(&self) -> Inbound;
-
-    /// Release what receiving holds outside this process, before the
-    /// session ends.
-    async fn close(&self) {}
 }

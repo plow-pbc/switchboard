@@ -9,6 +9,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
@@ -36,7 +37,7 @@ impl Receiver {
     /// Serve on `socket`, passing on events signed with `key`.
     pub fn serve(socket: TcpListener, key: Arc<[u8]>) -> Receiver {
         let (sender, messages) = mpsc::unbounded_channel();
-        let app = Router::new().fallback(receive).with_state((sender, key));
+        let app = Router::new().fallback_service(post(receive).with_state((sender, key)));
         let server = tokio::spawn(async move {
             let _ = axum::serve(socket, app).await;
         });
@@ -55,10 +56,11 @@ impl Drop for Receiver {
     }
 }
 
-/// The HMAC key in a `whsec_…` signing secret.
+/// The HMAC key in a `whsec_…` signing secret: 24 to 64 bytes, as Standard
+/// Webhooks has it, so a short or empty key can't make forgery easy.
 pub fn signing_key(secret: &str) -> Option<Arc<[u8]>> {
-    let encoded = secret.strip_prefix("whsec_")?;
-    STANDARD.decode(encoded).ok().map(Arc::from)
+    let key = STANDARD.decode(secret.strip_prefix("whsec_")?).ok()?;
+    (24..=64).contains(&key.len()).then(|| Arc::from(key))
 }
 
 /// An unverified event gets 401, which Linq doesn't retry. A verified one
@@ -114,7 +116,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) const KEY: &[u8] = b"fake-signing-key";
+    pub(crate) const KEY: &[u8] = b"fake-signing-key-of-thirty-two-b";
     const NOW: u64 = 1_796_000_000;
 
     /// Standard Webhooks headers signing `body` under `key` at `timestamp`.
@@ -134,9 +136,18 @@ pub(crate) mod tests {
 
     #[test]
     fn the_signing_key_is_the_secret_decoded() {
-        let key = signing_key("whsec_ZmFrZS1zaWduaW5nLWtleQ==").unwrap();
-        assert_eq!(&*key, KEY);
-        assert!(signing_key("ZmFrZS1zaWduaW5nLWtleQ==").is_none());
+        let secret = |key: &[u8]| format!("whsec_{}", STANDARD.encode(key));
+        assert_eq!(&*signing_key(&secret(KEY)).unwrap(), KEY);
+        let refused = [
+            STANDARD.encode(KEY),
+            secret(b""),
+            secret(&[7; 23]),
+            secret(&[7; 65]),
+            "whsec_not base64".into(),
+        ];
+        for secret in refused {
+            assert!(signing_key(&secret).is_none(), "{secret}");
+        }
     }
 
     #[test]

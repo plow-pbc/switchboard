@@ -30,7 +30,6 @@ const SUPPORTED_PROVIDERS: &[&str] = &["linq"];
 pub struct Config {
     /// Provider names, such as `"linq"`, in order.
     providers: Vec<String>,
-    webhook: Option<Webhook>,
 }
 
 /// A public URL that reaches `port` on this machine, for Linq to deliver
@@ -44,13 +43,7 @@ pub struct Webhook {
 impl Config {
     /// Read the config file at `path`. No file means no chat services.
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("can't read {}: {e}", path.display())),
-        };
-        let table: toml::Table =
-            toml::from_str(&text).map_err(|e| format!("can't parse {}: {e}", path.display()))?;
+        let table = read(path)?;
         if let Some(name) = table
             .keys()
             .find(|name| !SUPPORTED_PROVIDERS.contains(&name.as_str()))
@@ -70,19 +63,9 @@ impl Config {
                 path.display()
             ));
         }
-        let webhook = match table.get("linq") {
-            Some(linq) => webhook(linq).map_err(|e| format!("{}: {e}", path.display()))?,
-            None => None,
-        };
         Ok(Config {
             providers: table.into_iter().map(|(name, _)| name).collect(),
-            webhook,
         })
-    }
-
-    /// Where Linq delivers texts, if the file sets a webhook URL.
-    pub fn webhook(&self) -> Option<&Webhook> {
-        self.webhook.as_ref()
     }
 
     /// The configured providers, which are the values the tools' `provider`
@@ -92,20 +75,55 @@ impl Config {
     }
 }
 
-/// The webhook settings in the `[linq]` table, if it has a `webhook_url`.
-fn webhook(linq: &toml::Value) -> Result<Option<Webhook>, String> {
-    #[derive(serde::Deserialize)]
-    struct Linq {
-        webhook_url: Option<String>,
-        port: Option<u16>,
-        listener: Option<String>,
+/// The file at `path` as a table; no file is an empty one. A file that
+/// doesn't parse is reported by line, without quoting it.
+fn read(path: &Path) -> Result<toml::Table, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+    };
+    toml::from_str(&text).map_err(|e| {
+        let line = e
+            .span()
+            .map_or(1, |span| text[..span.start].matches('\n').count() + 1);
+        format!(
+            "can't parse {} (line {line}): {}",
+            path.display(),
+            e.message()
+        )
+    })
+}
+
+/// Where Linq should deliver texts, if the `[linq]` table of the file at
+/// `path` sets a `webhook_url`. Only sessions that receive read this.
+pub fn webhook(path: &Path) -> Result<Option<Webhook>, String> {
+    let table = read(path)?;
+    let invalid = |reason: &str| format!("{}: {reason}", path.display());
+    let Some(linq) = table.get("linq") else {
+        return Ok(None);
+    };
+    let Some(url) = linq.get("webhook_url") else {
+        return Ok(None);
+    };
+    let url = url
+        .as_str()
+        .ok_or_else(|| invalid("webhook_url must be a string"))?;
+    if linq.get("listener").and_then(toml::Value::as_str) == Some("tunnel") {
+        return Err(invalid(
+            "set webhook_url or listener = \"tunnel\", not both: pick one",
+        ));
     }
-    let linq: Linq = linq.clone().try_into().map_err(|e| e.to_string())?;
-    if linq.webhook_url.is_some() && linq.listener.as_deref() == Some("tunnel") {
-        return Err("set webhook_url or listener = \"tunnel\", not both: pick one".into());
-    }
-    let port = linq.port.unwrap_or(DEFAULT_PORT);
-    Ok(linq.webhook_url.map(|url| Webhook { url, port }))
+    let port = match linq.get("port") {
+        None => DEFAULT_PORT,
+        Some(port) => port
+            .as_integer()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid("port must be a number from 1 to 65535"))?,
+    };
+    let url = url.to_owned();
+    Ok(Some(Webhook { url, port }))
 }
 
 /// The current time as an RFC 3339 timestamp in UTC, such as
@@ -173,44 +191,51 @@ mod tests {
 
     #[test]
     fn a_webhook_url_and_port_are_read_from_the_linq_table() {
+        let url = "webhook_url = \"https://hooks.example.com/linq\"\n";
         let cases = [
-            ("[linq]\n", Ok(None)),
+            ("[linq]\n".to_owned(), Ok(None)),
+            (format!("[linq]\n{url}"), Ok(Some(8787))),
+            (format!("[linq]\n{url}port = 9000\n"), Ok(Some(9000))),
+            // Without a webhook_url, the other keys aren't read.
             (
-                "[linq]\nwebhook_url = \"https://hooks.example.com/linq\"\n",
-                Ok(Some(8787)),
+                "[linq]\nport = 70000\nlistener = \"tunnel\"\n".into(),
+                Ok(None),
             ),
             (
-                "[linq]\nwebhook_url = \"https://hooks.example.com/linq\"\nport = 9000\n",
-                Ok(Some(9000)),
+                "[linq]\nwebhook_url = 7\n".into(),
+                Err("webhook_url must be"),
             ),
-            ("[linq]\nwebhook_url = 7\n", Err("webhook_url")),
             (
-                "[linq]\nwebhook_url = \"https://hooks.example.com/linq\"\nlistener = \"tunnel\"\n",
+                format!("[linq]\n{url}listener = \"tunnel\"\n"),
                 Err("pick one"),
             ),
-            (
-                "[linq]\nwebhook_url = \"https://hooks.example.com/linq\"\nport = 70000\n",
-                Err("port"),
-            ),
+            (format!("[linq]\n{url}port = 70000\n"), Err("port must be")),
         ];
         for (text, expected) in cases {
-            let path = config_file("webhook", text);
-            let loaded = Config::load(&path);
-            match expected {
-                Ok(port) => {
-                    let config = loaded.unwrap();
-                    assert_eq!(config.webhook().map(|w| w.port), port, "{text}");
-                    if port.is_some() {
-                        let url = &config.webhook().unwrap().url;
-                        assert_eq!(url, "https://hooks.example.com/linq");
-                    }
+            let path = config_file("webhook", &text);
+            // Sessions that don't receive never read these keys.
+            assert_eq!(Config::load(&path).unwrap().providers(), ["linq"]);
+            match (webhook(&path), expected) {
+                (Ok(webhook), Ok(port)) => {
+                    assert_eq!(webhook.as_ref().map(|w| w.port), port, "{text}");
+                    let url = webhook.map(|w| w.url);
+                    assert!(url.is_none_or(|url| url == "https://hooks.example.com/linq"));
                 }
-                Err(message) => {
-                    let error = loaded.unwrap_err();
-                    assert!(error.contains(message), "{text}: {error}");
-                }
+                (Err(error), Err(message)) => assert!(error.contains(message), "{text}: {error}"),
+                (got, _) => panic!("{text}: {got:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_parse_error_gives_its_line_but_not_the_file() {
+        let path = config_file(
+            "unparsable",
+            "[linq]\nwebhook_url = \"https://secret.example.com\n",
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("(line 2)"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]

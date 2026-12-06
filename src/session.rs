@@ -85,7 +85,18 @@ async fn serve_folder<A: AgentTool + 'static>(
     let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
-    let ended = until_signal(run(tools.clone(), agent, stdin, stdout)).await;
+    serve_linq(tools, agent, stdin, stdout).await
+}
+
+/// `run` over Linq until `input` ends or a signal comes, then delete the
+/// session's webhook subscription.
+pub(crate) async fn serve_linq<A: AgentTool + 'static>(
+    tools: Rc<Tools<LinqService>>,
+    agent: A,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<(), String> {
+    let ended = until_signal(run(tools.clone(), agent, input, output)).await;
     tools.service().close().await;
     ended
 }

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::{RequestBuilder, Response, Url};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -190,7 +190,19 @@ impl Client {
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
         let body = json!({"target_url": target_url, "subscribed_events": ["message.received"]});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
-        read_json(self.call(request).await?).await
+        let response = self.answer(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if body.contains("failed to resolve host") {
+                let error = failed("Linq can't resolve the host in webhook_url yet.");
+                return Err(error.with_next(
+                    "Retry join once the host resolves; a new tunnel's can take a minute or two.",
+                ));
+            }
+            return Err(refused(status, &body));
+        }
+        read_json(response).await
     }
 
     /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
@@ -358,6 +370,17 @@ impl Client {
 
     /// Make one API request and sort out what its failure means.
     async fn call(&self, request: RequestBuilder) -> Result<Response, ToolError> {
+        let response = self.answer(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(refused(status, &response.text().await.unwrap_or_default()));
+        }
+        Ok(response)
+    }
+
+    /// Make one API request, failing if Linq gave no clear answer. A 4xx
+    /// answer is returned for the caller to read.
+    async fn answer(&self, request: RequestBuilder) -> Result<Response, ToolError> {
         let response = request
             .bearer_auth(&self.api_key)
             .send()
@@ -373,11 +396,17 @@ impl Client {
         if status.is_server_error() {
             return Err(outcome_unknown(format!("Linq answered {status}")));
         }
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(failed(format!("Linq answered {status}: {body}")));
-        }
         Ok(response)
+    }
+}
+
+/// Linq refused a request. Its answer can quote what was sent, so only its
+/// error code is passed on.
+fn refused(status: StatusCode, body: &str) -> ToolError {
+    let answer: Option<Value> = serde_json::from_str(body).ok();
+    match answer.and_then(|answer| answer["error"]["code"].as_i64()) {
+        Some(code) => failed(format!("Linq answered {status} (Linq error {code})")),
+        None => failed(format!("Linq answered {status}")),
     }
 }
 
@@ -494,7 +523,7 @@ pub(crate) mod tests {
     /// The webhook URL a leftover subscription on the fake server points at.
     pub(crate) const WEBHOOK_URL: &str = "https://hooks.example.com/linq";
     /// The signing secret the fake server gives a new subscription.
-    pub(crate) const SIGNING_SECRET: &str = "whsec_ZmFrZS1zaWduaW5nLWtleQ==";
+    pub(crate) const SIGNING_SECRET: &str = "whsec_ZmFrZS1zaWduaW5nLWtleS1vZi10aGlydHktdHdvLWI=";
 
     /// One request the fake Linq server received.
     pub(crate) struct Seen {
@@ -569,10 +598,17 @@ pub(crate) mod tests {
             ("GET", "/v3/chats") => (StatusCode::OK, chats_page()),
             ("GET", "/v3/webhook-subscriptions") => {
                 let subscriptions = json!({"subscriptions": [
-                    {"id": "sub-leftover", "target_url": WEBHOOK_URL},
-                    {"id": "sub-other", "target_url": "https://other.example.com/linq"},
+                    {"id": "sub-leftover", "target_url": format!("{WEBHOOK_URL}?switchboard=1")},
+                    // Another integration's, on the same URL.
+                    {"id": "sub-other", "target_url": WEBHOOK_URL},
                 ]});
                 (StatusCode::OK, subscriptions)
+            }
+            ("POST", "/v3/webhook-subscriptions")
+                if body.windows(10).any(|w| w == b"unresolved") =>
+            {
+                let error = json!({"error": {"code": 1005, "message": "invalid target_url: failed to resolve host"}});
+                (StatusCode::BAD_REQUEST, error)
             }
             ("POST", "/v3/webhook-subscriptions") => {
                 let created = json!({"id": "sub-new", "signing_secret": SIGNING_SECRET});
@@ -811,6 +847,8 @@ pub(crate) mod tests {
 
             let unknown = error.code == Code::OutcomeUnknown;
             assert_eq!(unknown, outcome_unknown, "{status}: {error:?}");
+            // Linq's answer isn't quoted: it can repeat what was sent.
+            assert!(!error.message.contains("msg-456"), "{error:?}");
             let seen = linq.seen.lock().unwrap();
             assert_eq!(
                 seen.iter().filter(|s| s.is_message_post()).count(),
@@ -876,46 +914,6 @@ pub(crate) mod tests {
             assert_eq!(&request.json(), body, "{emoji}");
         }
         assert_eq!(seen.len(), cases.len());
-    }
-
-    #[tokio::test]
-    async fn webhook_subscriptions_are_listed_created_pointed_and_deleted() {
-        let linq = fake_linq(StatusCode::OK).await;
-        let client = client(&linq.url);
-
-        let listed = client.webhooks().await.unwrap();
-        let created = client.create_webhook(WEBHOOK_URL).await.unwrap();
-        client
-            .point_webhook("sub-new", "https://new.example.com/")
-            .await
-            .unwrap();
-        client.delete_webhook("sub-new").await.unwrap();
-
-        assert_eq!(listed[0], ("sub-leftover".into(), WEBHOOK_URL.into()));
-        assert_eq!(
-            (created.id.as_str(), created.secret.as_str()),
-            ("sub-new", SIGNING_SECRET)
-        );
-        let seen = linq.seen.lock().unwrap();
-        let calls: Vec<String> = seen
-            .iter()
-            .map(|s| format!("{} {}", s.method, s.path))
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                "GET /v3/webhook-subscriptions",
-                "POST /v3/webhook-subscriptions",
-                "PUT /v3/webhook-subscriptions/sub-new",
-                "DELETE /v3/webhook-subscriptions/sub-new",
-            ]
-        );
-        let events = json!({"target_url": WEBHOOK_URL, "subscribed_events": ["message.received"]});
-        assert_eq!(seen[1].json(), events);
-        assert_eq!(
-            seen[2].json(),
-            json!({"target_url": "https://new.example.com/"})
-        );
     }
 
     #[tokio::test]
