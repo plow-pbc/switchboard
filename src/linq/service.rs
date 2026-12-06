@@ -127,6 +127,10 @@ pub struct LinqService {
     started: Notify,
     /// Where incoming attachments are saved.
     downloads: PathBuf,
+    /// A socket a test bound to the webhook port, listened on in place of
+    /// binding the port, so that nothing else can take the port first.
+    #[cfg(test)]
+    reserved: RefCell<Option<std::net::TcpListener>>,
     /// When `receive` next says to catch up, if no message comes first.
     catch_up_at: Cell<Instant>,
     /// How long to wait before the next restart.
@@ -170,6 +174,8 @@ impl LinqService {
             warned: Cell::new(false),
             started: Notify::new(),
             downloads,
+            #[cfg(test)]
+            reserved: RefCell::new(None),
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
             restart_delay: Cell::new(RESTART_DELAY),
             restart_at: Cell::new(None),
@@ -218,7 +224,7 @@ impl LinqService {
             }
         };
         if let Some((port, url)) = webhook {
-            match TcpListener::bind(("127.0.0.1", port)).await {
+            match self.bind(port).await {
                 Ok(socket) => {
                     let key = match url {
                         Some(url) => self.subscribe(&url).await?,
@@ -256,6 +262,16 @@ impl LinqService {
         })?;
         self.mode.set(Some(Mode::Relay));
         Ok(Source::Relay(Box::new(listener)))
+    }
+
+    /// Listen on `port` on this machine.
+    async fn bind(&self, port: u16) -> std::io::Result<TcpListener> {
+        #[cfg(test)]
+        if let Some(socket) = self.reserved.take() {
+            socket.set_nonblocking(true)?;
+            return TcpListener::from_std(socket);
+        }
+        TcpListener::bind(("127.0.0.1", port)).await
     }
 
     /// Start a quick tunnel to a receiver on a free port, and subscribe its
@@ -660,10 +676,22 @@ mod tests {
     /// The webhook URL the fake API has a leftover subscription to.
     const URL: &str = crate::linq::client::tests::WEBHOOK_URL;
 
-    /// A free local port.
-    fn free_port() -> u16 {
+    /// A socket on a free local port, and the port. Handed to a service
+    /// as its `reserved` socket, it keeps the port the service's config
+    /// names from being taken before the service listens on it.
+    fn reserved_port() -> (std::net::TcpListener, u16) {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        socket.local_addr().unwrap().port()
+        let port = socket.local_addr().unwrap().port();
+        (socket, port)
+    }
+
+    /// A service on the fake API whose `switchboard.toml` sets `webhook_url`
+    /// to `url` on a free port, and that port. Not yet listening.
+    fn webhook_service(name: &str, api_url: &str, url: &str) -> (LinqService, PathBuf, u16) {
+        let (socket, port) = reserved_port();
+        let (service, folder) = configured_service(name, api_url, &webhook_config(url, port));
+        service.reserved.replace(Some(socket));
+        (service, folder, port)
     }
 
     /// A service on the fake API whose `switchboard.toml` holds `config`,
@@ -889,6 +917,9 @@ mod tests {
     async fn webhook_url_and_a_free_port_replace_the_relay() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken_port = taken.local_addr().unwrap().port();
+        // Reserved for the first row's service only.
+        let (free, free_port) = reserved_port();
+        let mut free = Some(free);
         let subscribed = [
             "GET /v3/webhook-subscriptions",
             // switchboard's leftover on the URL, not another integration's.
@@ -898,7 +929,7 @@ mod tests {
         let rows: [(&str, String, &[&str], bool); 3] = [
             (
                 "webhook",
-                webhook_config(URL, free_port()),
+                webhook_config(URL, free_port),
                 &subscribed,
                 false,
             ),
@@ -908,6 +939,7 @@ mod tests {
         for (name, config, calls, relay) in rows {
             let api = fake_api(StatusCode::OK).await;
             let (service, folder) = configured_service(name, &api.url, &config);
+            service.reserved.replace(free.take());
 
             service.listen().await.unwrap();
 
@@ -926,8 +958,8 @@ mod tests {
     #[tokio::test]
     async fn a_host_linq_cant_resolve_yet_says_to_retry_the_join() {
         let api = fake_api(StatusCode::OK).await;
-        let config = webhook_config("https://unresolved.example.com/linq", free_port());
-        let (service, folder) = configured_service("unresolved", &api.url, &config);
+        let url = "https://unresolved.example.com/linq";
+        let (service, folder, _) = webhook_service("unresolved", &api.url, url);
 
         let error = service.listen().await.unwrap_err();
 
@@ -959,8 +991,9 @@ mod tests {
     #[tokio::test]
     async fn only_a_signed_delivery_wakes_a_joined_session() {
         let api = fake_api(StatusCode::OK).await;
-        let port = free_port();
-        let (service, _) = configured_service("signed", &api.url, &webhook_config(URL, port));
+        let (service, _, port) = webhook_service("signed", &api.url, URL);
+        let other = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(other.is_err(), "nothing else can take the port first");
         service.listen().await.unwrap();
         let joined = Joined::default();
         let at = "2026-12-05T09:00:00Z".to_owned();
@@ -1036,9 +1069,7 @@ mod tests {
     #[tokio::test]
     async fn a_changed_webhook_url_is_followed_and_a_broken_file_is_not() {
         let api = fake_api(StatusCode::OK).await;
-        let port = free_port();
-        let config = webhook_config(URL, port);
-        let (service, folder) = configured_service("follow", &api.url, &config);
+        let (service, folder, port) = webhook_service("follow", &api.url, URL);
         service.listen().await.unwrap();
         assert_eq!(service.receive().await, Inbound::CatchUp);
         let path = folder.join(config::FILE_NAME);
@@ -1064,8 +1095,7 @@ mod tests {
     #[tokio::test]
     async fn the_subscription_is_deleted_when_the_session_ends() {
         let api = fake_api(StatusCode::OK).await;
-        let config = webhook_config(URL, free_port());
-        let (service, folder) = configured_service("session-end", &api.url, &config);
+        let (service, folder, _) = webhook_service("session-end", &api.url, URL);
         service.listen().await.unwrap();
         let tools = std::rc::Rc::new(tools(service, &folder));
 

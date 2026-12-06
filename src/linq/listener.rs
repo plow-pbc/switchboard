@@ -348,12 +348,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cancelling_start_before_the_cli_is_listening_still_cleans_up() {
         let folder = test_folder("cancel");
-        let never_listening = fake_linq_running(&folder, "while true; do sleep 0.05; done");
+        let rest = "echo yes > subscribed\nwhile true; do sleep 0.05; done";
+        let never_listening = fake_linq_running(&folder, rest);
 
-        // Long enough for start to read the subscription's id.
+        // `subscribed` is written once the CLI has set its SIGINT trap and
+        // printed the subscription's id, so the id is already on start's
+        // stdout. A yield lets the runtime see that, and start, polled
+        // first, reads it before the cancel.
+        let subscribed = async {
+            read_when_written(folder.join("subscribed")).await;
+            tokio::task::yield_now().await;
+        };
         tokio::select! {
+            biased;
             _ = Listener::start(never_listening.to_str().unwrap()) => panic!("started without listening"),
-            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+            () = subscribed => {}
         }
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
