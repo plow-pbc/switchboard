@@ -369,8 +369,8 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ToolErr
         .map_err(|error| outcome_unknown(format!("unreadable answer from Linq: {error}")))
 }
 
-const SIGNED_OUT: &str = "no Linq API key found: run `linq signup` to create an account, \
-     or `linq login` to sign in with an existing account's API token";
+const SIGNED_OUT: &str = "no Linq API key found: run `linq signup` for a new account, \
+     or `linq login --token <token>` for an existing one";
 
 /// Read the current profile's API key from the Linq CLI's config file.
 fn read_api_key(path: &Path) -> Result<String, ToolError> {

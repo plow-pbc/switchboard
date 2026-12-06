@@ -188,7 +188,7 @@ fn init_creates_switchboard_toml_or_says_it_is_there() {
 
     fs::write(&config, KEPT).unwrap();
     let kept = switchboard(&["init"], &work, &folder);
-    assert!(kept.contains("already there"), "{kept}");
+    assert!(kept.contains("already exists"), "{kept}");
     assert!(!kept.contains("Created"), "{kept}");
     assert_eq!(fs::read(&config).unwrap(), KEPT.as_bytes());
     assert!(!folder.join("calls.log").exists(), "no agent CLI ran");

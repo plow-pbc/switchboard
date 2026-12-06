@@ -94,13 +94,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// `switchboard init`: create the folder's `switchboard.toml`, or say it is
-/// already there.
+/// `switchboard init`: create the folder's `switchboard.toml`, or say it
+/// already exists.
 fn init() -> io::Result<()> {
     let folder = std::env::current_dir()?;
     if !install::create_config(&folder)? {
         let path = folder.join(switchboard::config::FILE_NAME);
-        println!("{} is already there; left it unchanged.", path.display());
+        println!("{} already exists (left unchanged).", path.display());
     }
     Ok(())
 }
