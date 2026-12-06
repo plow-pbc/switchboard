@@ -13,7 +13,8 @@ import extension from './switchboard.ts'
 // What Pi and switchboard saw, in order.
 let seen: string[] = []
 
-const handed = 'pi: hello {"deliverAs":"followUp"}'
+const wake = '<switchboard provider="linq" chat_id="chat-1" message_id="msg-1">\n  <text>hello</text>\n</switchboard>'
+const handed = `pi: ${wake} {"deliverAs":"followUp"}`
 
 // How the stub Pi answers a message: it starts it at once (idle), queues it
 // until `finishTurn` (busy), or drops it, as Pi does with no model selected
@@ -21,8 +22,9 @@ const handed = 'pi: hello {"deliverAs":"followUp"}'
 type Answer = 'idle' | 'busy' | 'refuse'
 
 // A stub Pi with the extension loaded, answering each message with the next
-// of `answers`, then as idle.
-function loadPi(answers: Answer[] = []) {
+// of `answers`, then as idle. Another extension's input hook may rewrite each
+// message first.
+function loadPi(answers: Answer[] = [], inputHook = (text: string) => text) {
   const handlers: Record<string, Function> = {}
   const servers: Record<string, unknown> = {}
   let idle = true
@@ -38,13 +40,12 @@ function loadPi(answers: Answer[] = []) {
       seen.push(`pi: ${text} ${JSON.stringify(options)}`)
       const answer = answers.shift() ?? 'idle'
       if (answer === 'busy') idle = false
-      // Pi gets to the message after sendUserMessage returns, and offers it
-      // to input hooks, which may consume it, before it queues it.
+      // Pi gets to the message after sendUserMessage returns, and runs input
+      // hooks before it starts or queues it.
       setImmediate(() => {
-        const streamingBehavior = idle ? undefined : 'followUp'
-        handlers.input?.({ type: 'input', text, source: 'extension', streamingBehavior })
-        if (answer === 'idle') start(text)
-        if (answer === 'busy') queued.push(text)
+        const input = inputHook(text)
+        if (answer === 'idle') start(input)
+        if (answer === 'busy') queued.push(input)
       })
     },
   }
@@ -95,7 +96,7 @@ function project(t: TestContext, failedAcks = 0) {
   process.env.HOME = home
   writeFileSync(join(home, 'switchboard.toml'), '[linq]\n')
   const socket = join(home, '.switchboard', 'run', `pi-${process.pid}.sock`)
-  const switchboard = standIn(socket, { id: 'wake-1', text: 'hello' }, failedAcks)
+  const switchboard = standIn(socket, { id: 'wake-1', text: wake }, failedAcks)
   t.after(() => switchboard.close())
   return home
 }
@@ -141,6 +142,17 @@ test('a wake queued behind a long turn is acknowledged once it starts, and hande
   assert.deepEqual(seen, [handed])
   finishTurn()
   await tickUntil(t, () => seen.includes('ack: wake-1'))
+  assert.deepEqual(seen, [handed, 'pi: message started', 'ack: wake-1'])
+
+  handlers.session_shutdown({ reason: 'quit' })
+})
+
+test('a wake another extension rewrites is acknowledged once it starts', async t => {
+  const folder = project(t)
+  const { handlers, ctx } = loadPi([], text => `Context: on branch main.\n\n${text}`)
+
+  handlers.session_start({ reason: 'startup' }, ctx(folder))
+  while (!seen.includes('ack: wake-1')) await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(seen, [handed, 'pi: message started', 'ack: wake-1'])
 
   handlers.session_shutdown({ reason: 'quit' })

@@ -30,8 +30,9 @@ type Wake = { id: string; text: string }
 export default function (pi: ExtensionAPI) {
   let session: AbortController | undefined
   let ctx: ExtensionContext
-  // The text of the wake handed to Pi, and what to call once Pi starts it.
-  let handing: { text: string; started: () => void } | undefined
+  // How to recognise the wake handed to Pi, and what to call once Pi starts
+  // it.
+  let handing: { id: string; started: () => void } | undefined
 
   // Hand `text` to Pi: true once Pi starts it as a user message, which it
   // does at once when idle and after its current work otherwise. Pi tells
@@ -39,8 +40,11 @@ export default function (pi: ExtensionAPI) {
   // started while Pi sits idle with nothing queued was refused: false.
   async function hand(text: string, stopped: AbortSignal) {
     const waited = new AbortController()
+    // Other extensions may add to the message: its tag's message id, which
+    // the message's own text can't forge, still identifies it.
+    const id = text.match(/ message_id="[^"]*"/)?.[0] ?? text
     const started = new Promise<boolean>(resolve => {
-      handing = { text, started: () => (waited.abort(), resolve(true)) }
+      handing = { id, started: () => (waited.abort(), resolve(true)) }
     })
     const signal = AbortSignal.any([stopped, waited.signal])
     const refused = (async () => {
@@ -78,7 +82,7 @@ export default function (pi: ExtensionAPI) {
     if (message.role !== 'user' || !handing) return
     const { content } = message
     const parts = typeof content === 'string' ? [content] : content.map(part => (part.type === 'text' ? part.text : ''))
-    if (parts.join('') === handing.text) handing.started()
+    if (parts.join('').includes(handing.id)) handing.started()
   })
 
   pi.on('session_shutdown', () => {
