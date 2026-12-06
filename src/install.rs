@@ -103,7 +103,8 @@ pub fn install_pi(pi: &Path, switchboard: &Path, extension: &Path) -> io::Result
 }
 
 /// Remove switchboard's Pi extension, and with it its MCP server. Pi's CLI
-/// fails when the extension isn't installed, which leaves nothing to do.
+/// fails when the extension isn't installed, saying only that, which leaves
+/// nothing to do.
 pub fn uninstall_pi(pi: &Path, extension: &Path) -> io::Result<()> {
     let mut command = cli(pi, "remove");
     command.arg(extension).stderr(Stdio::piped());
@@ -112,7 +113,9 @@ pub fn uninstall_pi(pi: &Path, extension: &Path) -> io::Result<()> {
         .output()
         .map_err(|e| io::Error::new(e.kind(), format!("can't run {program:?}: {e}")))?;
     let complaint = String::from_utf8_lossy(&removed.stderr);
-    if !removed.status.success() && complaint.contains("No matching package found") {
+    let not_installed = complaint.trim().lines().count() == 1
+        && complaint.trim().starts_with("No matching package found");
+    if !removed.status.success() && not_installed {
         return Ok(());
     }
     eprint!("{complaint}");

@@ -163,6 +163,14 @@ fn uninstall_pi_says_to_reload_only_once_pi_has_removed_it() {
             false,
             false,
         ),
+        // With malformed settings, Pi says so and that it found no package.
+        (
+            "malformed-settings",
+            "echo 'pi: malformed settings.json' >&2; \
+             echo \"No matching package found for $2\" >&2; exit 1",
+            false,
+            false,
+        ),
     ];
     for (case, answer, succeeds, reloads) in cases {
         let (_, folder) = fake_codex(&format!("uninstall-pi-{case}"), 0);
@@ -179,12 +187,11 @@ fn uninstall_pi_says_to_reload_only_once_pi_has_removed_it() {
         let stderr = String::from_utf8_lossy(&uninstall.stderr);
         assert_eq!(uninstall.status.success(), succeeds, "{case}: {stderr}");
         assert_eq!(stdout.contains("/reload"), reloads, "{case}: {stdout}");
-        assert_eq!(
-            stderr.contains("permission denied"),
-            !succeeds,
-            "{case}: {stderr}"
-        );
-        assert!(!stderr.contains("No matching package"), "{case}: {stderr}");
+        assert_eq!(stderr.contains("pi: "), !succeeds, "{case}: {stderr}");
+        // Pi's "No matching package" is passed on only alongside another
+        // complaint.
+        let passed_on = stderr.contains("No matching package");
+        assert_eq!(passed_on, case == "malformed-settings", "{case}: {stderr}");
         assert!(calls(&folder).starts_with("remove "), "{case}");
     }
 }
