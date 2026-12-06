@@ -148,16 +148,17 @@ fn write_file(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Write `switchboard.toml` in `folder` with Linq set up, unless the folder
-/// already has one, so the first session there can chat at once.
-pub fn create_config(folder: &Path) -> io::Result<()> {
+/// already has one, so the first session there can chat at once. Returns
+/// whether it wrote the file.
+pub fn create_config(folder: &Path) -> io::Result<bool> {
     let path = folder.join(config::FILE_NAME);
     match File::create_new(&path) {
         Ok(mut file) => {
             file.write_all(b"[linq]\n")?;
             println!("Created {} for Linq (iMessage).", path.display());
-            Ok(())
+            Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error),
     }
 }
