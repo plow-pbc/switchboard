@@ -37,7 +37,7 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
 const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
 
 /// What a webhook call fails with while Linq can't resolve a new host yet.
-pub const UNRESOLVED: &str = "Linq can't resolve the host in webhook_url yet.";
+pub const UNRESOLVED: &str = "Linq can't resolve the webhook host yet.";
 
 /// A webhook subscription switchboard created. Holds its signing secret, so
 /// it deliberately doesn't implement `Debug`.
