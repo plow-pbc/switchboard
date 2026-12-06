@@ -411,14 +411,13 @@ impl Provider for BoardProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::tests::{test_folder, write_script};
 
     /// A fake Board CLI in a fresh folder: a shell script that saves each
     /// run's arguments to `args`, answers `whoami` as `user-123+bot`, and
     /// otherwise runs `rest`.
     fn fake_board(name: &str, rest: &str) -> (BoardProvider, PathBuf) {
-        let folder =
-            std::env::temp_dir().join(format!("switchboard-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
+        let folder = test_folder(name);
         std::fs::create_dir_all(&folder).unwrap();
         let script = folder.join("board");
         let body = format!(
@@ -426,17 +425,7 @@ mod tests {
              case \"$*\" in *whoami*) echo '{{\"actor\":\"user-123+bot\"}}'; exit 0;; esac\n{rest}\n",
             folder.display()
         );
-        // Written from a child shell, so this process never holds the script
-        // open for writing: on Linux, a process another test starts meanwhile
-        // would inherit that handle, and running the script would fail with
-        // "Text file busy".
-        let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
-        let written = std::process::Command::new("sh")
-            .args(["-c", write, "sh", &body])
-            .arg(&script)
-            .status()
-            .unwrap();
-        assert!(written.success());
+        write_script(&script, &body);
         let cli = vec![
             script.to_string_lossy().into_owned(),
             "--as".into(),

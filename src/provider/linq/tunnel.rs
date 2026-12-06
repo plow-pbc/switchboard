@@ -103,13 +103,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_throttled_cloudflared_says_so() {
-        let folder = crate::provider::linq::listener::tests::test_folder("throttled");
+        let folder = crate::provider::tests::test_folder("throttled");
         std::fs::create_dir_all(&folder).unwrap();
         let cloudflared = folder.join("cloudflared");
         let refused =
             "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed";
         let body = format!("#!/bin/sh\necho '{refused}' >&2\nexit 1\n");
-        crate::provider::linq::listener::tests::write_script(&cloudflared, &body);
+        crate::provider::tests::write_script(&cloudflared, &body);
 
         let started = Tunnel::start(cloudflared.to_str().unwrap(), 9).await;
 

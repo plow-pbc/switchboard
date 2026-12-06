@@ -78,7 +78,7 @@ fn main() -> ExitCode {
         Command::Update => self_update(),
         Command::Acp { prompt, command } => std::env::current_dir().and_then(|folder| {
             let home = std::env::home_dir().expect("a home folder");
-            run_session(session::acp(&folder, &home, &command, prompt.as_deref()))
+            run_session(acp::session(&folder, &home, &command, prompt.as_deref()))
         }),
         Command::AcpRelay { socket } => run_session(async move {
             let relayed = acp::relay(&socket).await;

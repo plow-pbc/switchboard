@@ -6,6 +6,7 @@ mod listener;
 mod markdown;
 mod message;
 mod service;
+mod settings;
 mod tunnel;
 mod webhook;
 
