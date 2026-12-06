@@ -136,13 +136,57 @@ fn pi_install_writes_the_extension_and_installs_it_for_the_user() {
 }
 
 #[test]
-fn a_failing_pi_cli_fails_the_install_but_not_the_uninstall() {
-    // Pi's CLI fails to remove what isn't installed.
+fn a_failing_pi_cli_fails_the_install_and_the_uninstall() {
     let (pi, folder) = fake_codex("failed-pi", 1);
     let extension = folder.join("pi/switchboard.ts");
     let error = install_pi(&pi, Path::new("/bin/switchboard"), &extension).unwrap_err();
     assert!(error.to_string().contains(r#""install""#), "{error}");
-    uninstall_pi(&pi, &extension).unwrap();
+    let error = uninstall_pi(&pi, &extension).unwrap_err();
+    assert!(error.to_string().contains(r#""remove""#), "{error}");
+}
+
+#[test]
+fn uninstall_pi_says_to_reload_only_once_pi_has_removed_it() {
+    // What the stand-in Pi CLI does, whether uninstall succeeds, and whether
+    // it says to reload.
+    let cases = [
+        ("removed", "exit 0", true, true),
+        (
+            "not-installed",
+            "echo \"No matching package found for $2\" >&2; exit 1",
+            true,
+            false,
+        ),
+        (
+            "failed",
+            "echo 'pi: permission denied' >&2; exit 1",
+            false,
+            false,
+        ),
+    ];
+    for (case, answer, succeeds, reloads) in cases {
+        let (_, folder) = fake_codex(&format!("uninstall-pi-{case}"), 0);
+        let script =
+            format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/calls.log\"\n{answer}\n");
+        write_script(&folder.join("pi"), &script);
+        let uninstall = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+            .args(["uninstall", "pi"])
+            .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+            .env("HOME", &folder)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&uninstall.stdout);
+        let stderr = String::from_utf8_lossy(&uninstall.stderr);
+        assert_eq!(uninstall.status.success(), succeeds, "{case}: {stderr}");
+        assert_eq!(stdout.contains("/reload"), reloads, "{case}: {stdout}");
+        assert_eq!(
+            stderr.contains("permission denied"),
+            !succeeds,
+            "{case}: {stderr}"
+        );
+        assert!(!stderr.contains("No matching package"), "{case}: {stderr}");
+        assert!(calls(&folder).starts_with("remove "), "{case}");
+    }
 }
 
 #[test]
