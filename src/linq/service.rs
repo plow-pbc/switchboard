@@ -248,8 +248,11 @@ impl ChatService for LinqService {
             Err(error) => {
                 let message = format!("Couldn't start `{program} webhooks listen`: {error}.");
                 let error = ToolError::new(Code::OperationFailed, message);
-                Err(error
-                    .with_next("Check that the Linq CLI is installed and signed in (linq login)."))
+                Err(error.with_next(
+                    "Check that the Linq CLI is installed, then run `linq signup` for a new \
+                     account or `linq login --token YOUR_API_TOKEN` (replacing YOUR_API_TOKEN) \
+                     for an existing one.",
+                ))
             }
         };
         self.listener.get_or_try_init(start).await?;

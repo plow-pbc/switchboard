@@ -1,99 +1,152 @@
 # switchboard
 
-Text your running coding agent and get its reply in the same chat.
+Text your running coding agent from your phone and get its reply in the same
+chat. switchboard is a small Rust MCP server that connects iMessage (through
+[Linq](https://linqapp.com)) to a coding agent session, with six tools to reply,
+react, send files, and read history.
 
-switchboard is a small Rust MCP server that connects a chat service to a
-Claude Code or Codex session you already have open. Incoming messages arrive
-as a new turn in that session, and six tools let the agent reply, react, send
-files, and read recent history without leaving the conversation.
+Prerequisite: your coding agent (Claude Code, Codex, OpenCode, …) is installed
+and signed in.
 
-> **Early work in progress:** this repo currently has only the CLI skeleton.
-> The MCP server, Linq integration, config, the six tools, and the limits below
-> describe the planned first release and are landing over the next few changes.
-
-## How it works
-
-1. Someone texts a chat your session has joined (say, from `+1 555 0100`).
-2. switchboard delivers the message into your open agent session as a new turn:
-
-```xml
-<switchboard provider="linq" chat_id="chat-123" message_id="msg-456" from="+1 555 0100" group="false" sent="2026-12-04T18:02:11Z">
-  <text>Can you send me the slides?</text>
-</switchboard>
-```
-
-3. Your agent answers in the same chat with switchboard's tools:
-
-```text
-send(provider: "linq", chat_id: "chat-123", text: "Here you go", files: ["/path/to/slides.pdf"])
-react(provider: "linq", chat_id: "chat-123", message_id: "msg-456", emoji: "👍")
-```
-
-## Status
-
-Early v0 — under active development. iMessage through [Linq](https://linqapp.com)
-is the first chat service; WhatsApp, Slack, and agent-to-agent rooms are
-planned later.
-
-## Install
-
-The switchboard runtime and `install` subcommand are **coming soon** — the
-planned first release is still being built. Once ready, you will register
-switchboard with your coding agent tool:
+## 1. Install switchboard
 
 ```sh
-switchboard install claude   # current folder (coming soon)
-switchboard install codex    # user-wide (coming soon)
+curl -fsSL https://github.com/plow-pbc/switchboard/releases/latest/download/install.sh | sh
 ```
 
-`switchboard uninstall claude|codex` reverses it (coming soon). For Linq /
-iMessage, you also need the `linq` CLI (Node 22+) signed in to your account.
+This installs `switchboard` to `~/.local/bin` (macOS and Linux). Later, update
+with `switchboard update`.
 
-## Configuration
+## 2. Set up Linq (free iMessage line)
 
-`switchboard.toml` is a folder on/off switch. `switchboard install` creates it
-in the current folder if missing:
+[Linq](https://linqapp.com) provides the iMessage API switchboard talks to. Its
+free developer tier gives you a Shared line—see the
+[Linq docs](https://docs.linqapp.com) for details.
 
-```toml
-[linq]
-```
-
-Folders without `switchboard.toml` stay idle. Chats are joined per session in
-memory, not stored in the file—tell your agent (or put it in the agent's role
-or instructions file) which chat to join when a session starts. A session that
-never joins runs no listener and receives no texts. Downloaded attachments are
-saved in `.switchboard` next to `switchboard.toml`.
-
-## Any agent
-
-Use switchboard from any MCP client by registering `switchboard mcp` (no agent
-argument) as a stdio MCP server. Run it from a folder whose `switchboard.toml`
-has `[linq]` (see [Configuration](#configuration)), after `linq login`.
-
-Nothing is pushed into the session in this mode: the agent joins a chat (or
-calls `send`), and polls for replies with `history` passing `after` set to its
-last `message_id`.
-
-Clients that support MCP Events (such as OpenCode automations) can subscribe to
-`message.received` on bare `switchboard mcp` to start a turn when a text arrives
-in a chat this session has joined. Events carry ids only; the agent reads the
-message with `history`.
-
-## ACP agents
-
-From a folder whose `switchboard.toml` has `[linq]` (see
-[Configuration](#configuration)), after `linq login`, start an ACP agent
-(tested: `opencode acp`) and tell it which chat to join:
+Install the Linq CLI (npm needs Node 22+):
 
 ```sh
-switchboard acp --prompt "Join chat <id> on linq." -- opencode acp
+npm install -g @linqapp/cli
+# or: brew install linq-team/tap/linq
 ```
 
-switchboard starts its own session (it can't attach to one you already have
-open), gives the agent its tools, sends the optional `--prompt`, then sends each
-new text in a joined chat as a prompt, one at a time; the agent replies with
-`send`. Permission requests are declined, so allow switchboard's tools in the
-agent's own settings. Ctrl-C stops both.
+Create a new account and free Shared line (interactive; verifies your email and
+saves your API key to `~/.linq/config.json`):
+
+```sh
+linq signup
+```
+
+If you already have a Linq account, sign in with your API token from the Linq
+dashboard (replace `YOUR_API_TOKEN` with your token):
+
+```sh
+linq login --token YOUR_API_TOKEN
+```
+
+`linq signup` prints your Shared line's phone number. You can check your line's
+number later with `linq phonenumbers`.
+
+## 3. Add your phone (Shared lines) and text the line once
+
+If you are on a free Shared line from `linq signup`, add your own phone number
+in E.164 format (replace `+12025550123` with your number—paid and legacy lines
+skip this step):
+
+```sh
+linq contacts add +12025550123
+```
+
+Then send one text from your phone to your Linq number so `list_chats` has a
+conversation to find. A Shared line only exchanges texts with added contacts,
+and Shared and legacy Free lines can't text you until you've texted them first
+(paid lines can start conversations).
+
+## 4. Pick your agent
+
+### Claude Code
+
+```sh
+cd ~/your-project
+switchboard install claude
+claude
+```
+
+`install claude` registers switchboard's plugin for this folder and creates
+`switchboard.toml` with `[linq]`. Inside Claude, ask:
+
+> Find my chat with `list_chats`, join it, and text me "hi".
+
+Remove later with `switchboard uninstall claude`.
+
+### Codex
+
+```sh
+cd ~/your-project
+switchboard install codex
+codex
+```
+
+`install codex` registers switchboard user-wide and creates `switchboard.toml`
+in the current folder. To enable switchboard in another folder later, run
+`switchboard init` there. Inside Codex, ask:
+
+> Find my chat with `list_chats`, join it, and text me "hi".
+
+Remove later with `switchboard uninstall codex`.
+
+### Any ACP agent (e.g. OpenCode)
+
+```sh
+mkdir -p ~/texter && cd ~/texter
+switchboard init
+switchboard acp --prompt "Find my 1:1 chat with list_chats, join it, and say hi." -- opencode acp
+```
+
+Once you know your chat id, you can pass `--prompt "Join chat chat-123 on linq."`.
+`switchboard acp` starts its own agent session (it can't attach to one already
+open), gives it switchboard's tools, sends `--prompt`, then feeds each new text
+in a joined chat as a prompt one at a time. Permission requests are declined,
+so allow switchboard's tools in the agent's own settings. Ctrl-C stops both.
+
+### Any MCP client (bare mode)
+
+```sh
+cd ~/your-project
+switchboard init
+```
+
+Register `switchboard mcp` (no agent argument) as a stdio MCP server in your
+client, and set the server's working directory to the folder where you ran
+`switchboard init`. Then ask the agent to find your chat with `list_chats`,
+join it, and call `send`.
+
+Nothing is pushed into the session in polling mode: ask the agent to check for
+replies with `history` passing `after` set to its last `message_id`. Clients
+that support MCP Events (such as OpenCode automations) can subscribe to
+`message.received` on bare `switchboard mcp` to start a turn when a text
+arrives in a joined chat (events carry ids only; read the message with
+`history`).
+
+## 5. Keep receiving texts after restarts
+
+Joins live per session in memory, not in `switchboard.toml`. An instruction
+file (`CLAUDE.md`, `AGENTS.md`) only runs once the agent has a turn, so after a
+restart start the agent with a first prompt—for example:
+
+```sh
+claude "Join my chat on linq"
+```
+
+—or tell it once after opening the session.
+
+## 6. Reply from your phone
+
+When your agent texts you, reply from your phone. For Claude Code, Codex, and
+ACP agents, your reply arrives in the open session as a new turn and the agent
+answers in the same chat with `send`. Bare polling clients don't start a new
+turn when a reply arrives: ask the agent to check `history` (unless your client
+supports MCP Events).
 
 ## Tools
 
@@ -107,6 +160,19 @@ Every chat service exposes the same six MCP tools:
 | `send` | Send text or local files to a chat (joins it for this session), optionally replying to a message. |
 | `react` | Add or remove one emoji reaction on a message (joins the chat for this session). |
 | `history` | Read recent messages in a chat (oldest first), with paths to downloaded files. |
+
+## Configuration
+
+`switchboard.toml` is a folder on/off switch created by `switchboard init` (or
+`switchboard install`):
+
+```toml
+[linq]
+```
+
+Folders without `switchboard.toml` stay idle. Chats are joined per session in
+memory; a session that never joins runs no listener and receives no texts.
+Downloaded attachments are saved in `.switchboard` next to `switchboard.toml`.
 
 ## Known limits
 

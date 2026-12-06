@@ -19,6 +19,8 @@ struct Cli {
 enum Command {
     /// Run the MCP server (bare for any polling client, or pass claude/codex to push incoming messages).
     Mcp { agent: Option<Agent> },
+    /// Create switchboard.toml in this folder, turning switchboard on here.
+    Init,
     /// Register switchboard with an agent tool.
     Install { agent: Agent },
     /// Remove switchboard from an agent tool.
@@ -49,11 +51,12 @@ fn main() -> ExitCode {
     let claude = Path::new("claude");
     let codex = Path::new("codex");
     let done = match Cli::parse().command {
+        Command::Init => init(),
         Command::Install {
             agent: Agent::Claude,
         } => std::env::current_exe()
             .and_then(|switchboard| install::install_claude(claude, &switchboard, &claude_plugin()))
-            .and_then(|()| install::create_config(&std::env::current_dir()?)),
+            .and_then(|()| install::create_config(&std::env::current_dir()?).map(drop)),
         Command::Uninstall {
             agent: Agent::Claude,
         } => install::uninstall_claude(claude),
@@ -61,7 +64,7 @@ fn main() -> ExitCode {
             agent: Agent::Codex,
         } => std::env::current_exe()
             .and_then(|switchboard| install::install_codex(codex, &switchboard))
-            .and_then(|()| install::create_config(&std::env::current_dir()?)),
+            .and_then(|()| install::create_config(&std::env::current_dir()?).map(drop)),
         Command::Uninstall {
             agent: Agent::Codex,
         } => install::uninstall_codex(codex),
@@ -89,6 +92,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `switchboard init`: create the folder's `switchboard.toml`, or say it
+/// already exists.
+fn init() -> io::Result<()> {
+    let folder = std::env::current_dir()?;
+    if !install::create_config(&folder)? {
+        let path = folder.join(switchboard::config::FILE_NAME);
+        println!("{} already exists (left unchanged).", path.display());
+    }
+    Ok(())
 }
 
 /// Serve any MCP client the tools of the folder it started switchboard in.
@@ -163,7 +177,15 @@ mod tests {
         let names: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
         assert_eq!(
             names,
-            ["mcp", "install", "uninstall", "update", "acp", "acp-relay"]
+            [
+                "mcp",
+                "init",
+                "install",
+                "uninstall",
+                "update",
+                "acp",
+                "acp-relay"
+            ]
         );
     }
 
