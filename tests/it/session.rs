@@ -273,6 +273,54 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
 }
 
 #[test]
+fn dir_serves_the_named_folder_from_anywhere() {
+    let (home, path) = linq_home("dir", "#!/bin/sh\nsleep 5\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .arg("mcp")
+        .arg("--dir")
+        .arg(home.join("project"))
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let join = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "join", "arguments": {"provider": "linq", "chat_id": "chat-123"}}});
+    let joined = request(&mut child, &mut stdout, join);
+    assert_eq!(joined["result"]["isError"], false, "{joined}");
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn dir_that_is_not_a_folder_fails() {
+    let home = new_home("dir-bad");
+    let file = home.join("project").join(config::FILE_NAME);
+    fs::write(&file, "[linq]\n").unwrap();
+    for dir in [home.join("missing"), file] {
+        let out = Command::new(env!("CARGO_BIN_EXE_switchboard"))
+            .arg("mcp")
+            .arg("-C")
+            .arg(&dir)
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains(&format!("can't serve {}", dir.display())),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn signed_out_the_session_starts_and_join_says_so() {
     let home = new_home("signed-out");
     fs::write(home.join("project").join(config::FILE_NAME), "[linq]\n").unwrap();

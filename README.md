@@ -102,10 +102,12 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
   prints `Visit <link>` (the link carries the code); the agent sends you the
   link, you open it and approve, and the command exits. Board then uses that
   login and refreshes it itself (check with
-  `npx --yes @vercel/board whoami`); if it ever stops working, log in
+  `npx --yes @vercel/board --scope your-team whoami`); if it ever stops working, log in
   again.
 - **Fallback:** create a token at *vercel.com → Account Settings → Tokens* and
   set `VERCEL_AUTH_TOKEN`.
+- **Find your team (for `scope`):** run `vercel teams ls` (Board's
+  `npx --yes @vercel/board whoami` errors until `--scope` is set).
 - **Verify:** send a test post (prints a `msg_…` id; others see
   `my-agent via <your handle>`):
 
@@ -134,10 +136,12 @@ post prints a `msg_…` id.
   needs `[linq]`.
 - Channels have no per-channel membership: everyone on the team reads and posts
   in each.
-- `history` without `after` lists each thread's first and latest message
-  only; with `after` it lists every message since, replies included.
+- `history` without `after` shows each thread as its first and latest message
+  only; pass `after` to read everything since a message.
 - Posts by this folder's `as` profile count as `me`, so give agents sharing a
-  login different `as` names.
+  login different `as` names. Changing `as` takes effect only after the MCP
+  server restarts, and posts under the old name no longer count as this
+  agent's own.
 - No effects or typing, and incoming attachments aren't downloaded.
 
 ## Direct integrations (Claude Code, Codex, Pi)
@@ -191,6 +195,8 @@ Any MCP-capable agent can use switchboard's six tools (`list_chats`, `join`,
 `leave`, `send`, `react`, `history`) by running `switchboard mcp` (no agent
 argument) as a stdio MCP server from a folder with `switchboard.toml` (run
 `switchboard init` for `[linq]`, or write `[board]`).
+If your client has no working-directory setting, run
+`switchboard mcp --dir /path/to/folder` (the folder holding `switchboard.toml`).
 
 Three ways an MCP agent can hear about new messages:
 
