@@ -1,7 +1,8 @@
 //! The `linq` chat service: the REST client for actions and reads, and, from
 //! the session's first join, a source of new messages: the session's own
 //! webhook subscription when `switchboard.toml` sets a `webhook_url` and its
-//! port is free, otherwise the CLI's webhook listener.
+//! port is free or asks for a quick tunnel, otherwise the CLI's webhook
+//! listener.
 
 use std::cell::{Cell, OnceCell as Lazy, RefCell};
 use std::path::{Path, PathBuf};
@@ -13,9 +14,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, OnceCell};
 use tokio::time::Instant;
 
-use super::client::Client;
+use super::client::{self, Client};
 use super::listener::Listener;
 use super::message::{Received, RemoteFile};
+use super::tunnel::Tunnel;
 use super::webhook::{self, Receiver};
 use crate::chat::{
     Attachment, Chat, ChatService, Inbound, Listing, Message, Page, instant, newer_than,
@@ -30,6 +32,20 @@ const RESTART_DELAY: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
+
+/// The longest wait between quick tunnel restarts. Each failed restart
+/// doubles the wait up to this, since Cloudflare limits how often quick
+/// tunnels can be created.
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(10 * 60);
+
+/// How often, and how many times, to try subscribing a new quick tunnel's
+/// URL while Linq can't resolve its host yet, which takes it a minute or so.
+const RESOLVE_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(15)
+};
+const RESOLVE_TRIES: u32 = 12;
 
 /// How often to catch up while the listener runs. Linq's relay can stop
 /// forwarding events while the CLI stays connected, and then only reading
@@ -47,6 +63,7 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 enum Source {
     Relay(Box<Listener>),
     Webhook(Receiver),
+    Tunnel(Receiver, Box<Tunnel>),
 }
 
 impl Source {
@@ -54,6 +71,11 @@ impl Source {
         match self {
             Source::Relay(listener) => listener.next().await,
             Source::Webhook(receiver) => receiver.next().await,
+            Source::Tunnel(receiver, tunnel) => tokio::select! {
+                biased;
+                received = receiver.next() => received,
+                () = tunnel.gone() => None,
+            },
         }
     }
 }
@@ -65,6 +87,8 @@ enum Mode {
     Relay,
     /// Through its own webhook subscription, on this local port.
     Webhook(u16),
+    /// Through its own webhook subscription, to a quick tunnel.
+    Tunnel,
 }
 
 /// The query parameter switchboard adds to `webhook_url`, which marks the
@@ -87,6 +111,8 @@ pub struct LinqService {
     /// The Linq CLI to run for the listener: `linq`, or a fake in tests.
     /// None when only the REST API is used: then nothing is received.
     program: Option<String>,
+    /// The `cloudflared` to run for a quick tunnel.
+    cloudflared: String,
     /// `switchboard.toml`, read for the webhook settings at each start and
     /// on each catch-up. None in tests that don't need one.
     config: Option<PathBuf>,
@@ -103,6 +129,10 @@ pub struct LinqService {
     downloads: PathBuf,
     /// When `receive` next says to catch up, if no message comes first.
     catch_up_at: Cell<Instant>,
+    /// How long to wait before the next restart.
+    restart_delay: Cell<Duration>,
+    /// When to start the listener again, once it has ended.
+    restart_at: Cell<Option<Instant>>,
 }
 
 impl LinqService {
@@ -112,6 +142,7 @@ impl LinqService {
     /// once.
     pub fn receiving(downloads: PathBuf, config: &Path) -> Result<LinqService, String> {
         config::webhook(config)?;
+        config::tunnel(config)?;
         LinqService::with(Lazy::new(), Some("linq"), downloads, Some(config))
     }
 
@@ -131,6 +162,7 @@ impl LinqService {
         Ok(LinqService {
             client,
             program: program.map(str::to_owned),
+            cloudflared: "cloudflared".to_owned(),
             config: config.map(Path::to_owned),
             listener: OnceCell::new(),
             mode: Cell::new(None),
@@ -139,6 +171,8 @@ impl LinqService {
             started: Notify::new(),
             downloads,
             catch_up_at: Cell::new(Instant::now() + CATCH_UP_EVERY),
+            restart_delay: Cell::new(RESTART_DELAY),
+            restart_at: Cell::new(None),
         })
     }
 
@@ -161,11 +195,22 @@ impl LinqService {
     }
 
     /// Start receiving the way this session does. The first time, that is
-    /// through a webhook subscription when `webhook_url` is set and its port
-    /// is free, and otherwise through the CLI `program`'s relay.
+    /// through a quick tunnel when the config file asks for one, through a
+    /// webhook subscription when `webhook_url` is set and its port is free,
+    /// and otherwise through the CLI `program`'s relay.
     async fn start(&self, program: &str) -> Result<Source, ToolError> {
+        let tunnel = match (self.mode.get(), &self.config) {
+            (Some(mode), _) => matches!(mode, Mode::Tunnel),
+            (None, Some(path)) => config::tunnel(path).map_err(failed)?,
+            (None, None) => false,
+        };
+        if tunnel {
+            let source = self.start_tunnel().await?;
+            self.mode.set(Some(Mode::Tunnel));
+            return Ok(source);
+        }
         let webhook = match self.mode.get() {
-            Some(Mode::Relay) => None,
+            Some(Mode::Relay | Mode::Tunnel) => None,
             Some(Mode::Webhook(port)) => Some((port, None)),
             None => {
                 let webhook = self.webhook().map_err(failed)?;
@@ -213,6 +258,38 @@ impl LinqService {
         Ok(Source::Relay(Box::new(listener)))
     }
 
+    /// Start a quick tunnel to a receiver on a free port, and subscribe its
+    /// URL the first time. After that, `follow` points the subscription at
+    /// each new tunnel.
+    async fn start_tunnel(&self) -> Result<Source, ToolError> {
+        let socket = TcpListener::bind("127.0.0.1:0").await;
+        let socket = socket.map_err(|error| failed(format!("can't listen locally: {error}")))?;
+        let port = socket
+            .local_addr()
+            .expect("a bound socket has an address")
+            .port();
+        let tunnel = Tunnel::start(&self.cloudflared, port).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                failed("cloudflared isn't installed, so there's no quick tunnel".into()).with_next(
+                    "Install cloudflared (brew install cloudflared, or see \
+                     https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/), \
+                     then retry join.",
+                )
+            } else {
+                failed(format!("couldn't start a quick tunnel: {error}"))
+            }
+        })?;
+        let key = self.subscription.borrow().as_ref().map(|s| s.key.clone());
+        let key = match key {
+            Some(key) => key,
+            None => until_resolved(async || self.subscribe(tunnel.url()).await).await?,
+        };
+        Ok(Source::Tunnel(
+            Receiver::serve(socket, key),
+            Box::new(tunnel),
+        ))
+    }
+
     /// Create this session's subscription to `url`, returning its signing
     /// key. Linq accepts several subscriptions to one URL, so one switchboard
     /// left there when a session crashed is deleted first: it would deliver
@@ -236,18 +313,20 @@ impl LinqService {
         Ok(key)
     }
 
-    /// Point the subscription at the config file's `webhook_url` if it has
-    /// changed. A file that can't be read, or no longer sets one, keeps the
-    /// current URL and says so once.
-    async fn follow_webhook_url(&self) {
+    /// Point the subscription at `source`'s quick tunnel, or else at the
+    /// config file's `webhook_url`, if that has changed. A file that can't be
+    /// read, or no longer sets one, keeps the current URL and says so once.
+    /// One that fails is tried again on the next catch-up.
+    async fn follow(&self, source: &Source) {
         let Some((id, current)) = (self.subscription.borrow().as_ref())
             .map(|subscribed| (subscribed.id.clone(), subscribed.url.clone()))
         else {
             return;
         };
-        let url = match self.webhook() {
-            Ok(Some(webhook)) => webhook.url,
-            problem => {
+        let url = match (source, self.webhook()) {
+            (Source::Tunnel(_, tunnel), _) => tunnel.url().to_owned(),
+            (_, Ok(Some(webhook))) => webhook.url,
+            (_, problem) => {
                 if !self.warned.replace(true) {
                     let why = problem
                         .err()
@@ -269,7 +348,7 @@ impl LinqService {
                 }
             }
             Err(error) => eprintln!(
-                "switchboard: couldn't point the Linq webhook at the new webhook_url: {}",
+                "switchboard: couldn't point the Linq webhook at the new URL: {}",
                 error.message
             ),
         }
@@ -467,15 +546,22 @@ impl ChatService for LinqService {
         loop {
             // `next` only waits on a channel and the CLI, so the timer can
             // cut it short without losing a message. The timer goes first, so
-            // the catch-up due once the listener starts comes first.
+            // the catch-up due once the listener starts comes first, and
+            // catch-ups go on while an ended listener waits to restart.
+            let restart_at = self.restart_at.get();
             let received = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(self.catch_up_at.get()) => {
-                    self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
-                    self.follow_webhook_url().await;
-                    return Inbound::CatchUp;
+                () = tokio::time::sleep_until(self.catch_up_at.get()) => None,
+                () = tokio::time::sleep_until(restart_at.unwrap_or_else(Instant::now)),
+                    if restart_at.is_some() => None,
+                received = listener.next(), if restart_at.is_none() => {
+                    if received.is_none() {
+                        let at = Instant::now() + self.restart_delay.get();
+                        self.restart_at.set(Some(at));
+                        continue;
+                    }
+                    received
                 }
-                received = listener.next() => received,
             };
             if let Some(Received {
                 chat_id,
@@ -486,20 +572,51 @@ impl ChatService for LinqService {
                 message.files = self.attachments(&chat_id, &message.id, &files).await;
                 return Inbound::Message { chat_id, message };
             }
-            tokio::time::sleep(RESTART_DELAY).await;
+            if Instant::now() >= self.catch_up_at.get() {
+                self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
+                self.follow(&listener).await;
+                return Inbound::CatchUp;
+            }
             let program = self.program.as_deref().expect("a listener has a program");
             match self.start(program).await {
                 Ok(restarted) => {
                     *listener = restarted;
+                    self.restart_at.set(None);
+                    self.restart_delay.set(RESTART_DELAY);
+                    self.follow(&listener).await;
                     return Inbound::CatchUp;
                 }
-                Err(error) => eprintln!(
-                    "switchboard: couldn't restart the Linq listener: {}",
-                    error.message
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "switchboard: couldn't restart the Linq listener: {}",
+                        error.message
+                    );
+                    if matches!(self.mode.get(), Some(Mode::Tunnel)) {
+                        let longer = self.restart_delay.get() * 2;
+                        self.restart_delay.set(longer.min(MAX_RESTART_DELAY));
+                    }
+                    let at = Instant::now() + self.restart_delay.get();
+                    self.restart_at.set(Some(at));
+                }
             }
         }
     }
+}
+
+/// Run `attempt` until Linq can resolve the host of the URL it sets, trying
+/// `RESOLVE_TRIES` times.
+async fn until_resolved<T>(
+    attempt: impl AsyncFn() -> Result<T, ToolError>,
+) -> Result<T, ToolError> {
+    for _ in 1..RESOLVE_TRIES {
+        match attempt().await {
+            Err(error) if error.message == client::UNRESOLVED => {
+                tokio::time::sleep(RESOLVE_EVERY).await;
+            }
+            done => return done,
+        }
+    }
+    attempt().await
 }
 
 /// `url` with switchboard's mark added to its query.
@@ -525,7 +642,7 @@ mod tests {
     use crate::config::{self, Config};
     use crate::delivery::Delivery;
     use crate::linq::client::tests::{FakeLinq, client, fake_linq as fake_api};
-    use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder};
+    use crate::linq::listener::tests::{LISTENING, fake_linq_running, test_folder, write_script};
     use crate::tools::{Joined, Tools};
 
     /// A service on the fake API whose fake CLI runs `rest` (`$4` is the
@@ -962,6 +1079,142 @@ mod tests {
             calls.last().unwrap(),
             "DELETE /v3/webhook-subscriptions/sub-new"
         );
+    }
+
+    /// What the stand-in cloudflared prints once its tunnel is up, with a
+    /// new URL each run.
+    const TUNNEL_UP: &str = "echo \"INF |  https://run-$run.trycloudflare.com  |\" >&2\n\
+                             echo 'INF Registered tunnel connection connIndex=0' >&2";
+
+    /// A service on the fake API whose `switchboard.toml` asks for a quick
+    /// tunnel. Its stand-in cloudflared appends its arguments to `tunnels`,
+    /// sets `$run` to the run's number, then runs `rest`. Not yet listening.
+    fn tunnel_service(name: &str, api_url: &str, rest: &str) -> (LinqService, PathBuf) {
+        let config = "[linq]\nlistener = \"tunnel\"\n";
+        let (mut service, folder) = configured_service(name, api_url, config);
+        let cloudflared = folder.join("cloudflared");
+        let body = format!(
+            "#!/bin/sh\ncd '{}'\necho \"$@\" >> tunnels\nrun=$(wc -l < tunnels | tr -d ' ')\n{rest}\n",
+            folder.display()
+        );
+        write_script(&cloudflared, &body);
+        service.cloudflared = cloudflared.to_str().unwrap().to_owned();
+        (service, folder)
+    }
+
+    fn tunnel_runs(folder: &Path) -> Vec<String> {
+        let runs = std::fs::read_to_string(folder.join("tunnels")).unwrap_or_default();
+        runs.lines().map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn a_quick_tunnel_is_subscribed_and_followed_when_it_goes() {
+        let deleted = "echo 'ERR Register tunnel error: Unauthorized: Tunnel not found' >&2";
+        for (name, gone) in [
+            ("tunnel-exits", "exit 0".to_owned()),
+            ("tunnel-deleted", format!("{deleted}\nsleep 5")),
+        ] {
+            let api = fake_api(StatusCode::OK).await;
+            let rest = format!("{TUNNEL_UP}\nsleep 0.1\n{gone}");
+            let (service, folder) = tunnel_service(name, &api.url, &rest);
+
+            service.listen().await.unwrap();
+
+            let runs = tunnel_runs(&folder);
+            assert!(
+                runs[0].starts_with("tunnel --no-autoupdate --url http://127.0.0.1:"),
+                "{runs:?}"
+            );
+            let calls = [
+                "GET /v3/webhook-subscriptions",
+                "POST /v3/webhook-subscriptions",
+            ];
+            assert_eq!(webhook_calls(&api), calls, "{name}");
+            let target = |run| format!("https://run-{run}.trycloudflare.com/?switchboard=1");
+            let created = api.seen.lock().unwrap()[1].json();
+            assert_eq!(created["target_url"], target(1), "{name}");
+
+            assert_eq!(service.receive().await, Inbound::CatchUp);
+            // The tunnel goes, and a new one takes its place.
+            assert_eq!(service.receive().await, Inbound::CatchUp);
+
+            assert_eq!(tunnel_runs(&folder).len(), 2, "{name}");
+            let seen = api.seen.lock().unwrap();
+            let put = seen.iter().find(|s| s.method == "PUT").expect(name);
+            assert_eq!(put.path, "/v3/webhook-subscriptions/sub-new");
+            assert_eq!(put.json(), json!({"target_url": target(2)}), "{name}");
+            assert!(!folder.join("runs").exists(), "{name}: no relay");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_without_cloudflared_says_to_install_it() {
+        let api = fake_api(StatusCode::OK).await;
+        let (mut service, folder) = tunnel_service("no-cloudflared", &api.url, "");
+        service.cloudflared = folder.join("missing").to_str().unwrap().to_owned();
+        let config = Config::load(&folder.join(config::FILE_NAME)).unwrap();
+        let tools = Tools::new("linq", service, config);
+
+        let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+        let error = tools.call("join", &chat).await.unwrap().unwrap_err();
+
+        assert_eq!(error.code, Code::OperationFailed);
+        assert!(error.message.contains("cloudflared"), "{error:?}");
+        let next = error.next.unwrap();
+        assert!(next.contains("Install cloudflared"), "{next}");
+        assert!(tools.joined().borrow().is_empty());
+        assert!(!folder.join("runs").exists(), "no relay");
+    }
+
+    #[tokio::test]
+    async fn a_new_tunnels_host_is_subscribed_once_linq_can_resolve_it() {
+        let api = fake_api(StatusCode::OK).await;
+        let up = TUNNEL_UP.replace("run-$run", "unresolved");
+        let (service, _) = tunnel_service("tunnel-unresolved", &api.url, &format!("{up}\nsleep 5"));
+
+        let error = service.listen().await.unwrap_err();
+
+        assert_eq!(error.message, client::UNRESOLVED);
+        let seen = api.seen.lock().unwrap();
+        let creates = seen.iter().filter(|s| s.method == "POST");
+        assert_eq!(creates.count(), RESOLVE_TRIES as usize);
+    }
+
+    #[tokio::test]
+    async fn quick_tunnel_restarts_that_fail_back_off() {
+        let api = fake_api(StatusCode::OK).await;
+        // Only the first run brings a tunnel up.
+        let rest = format!("[ \"$run\" -gt 1 ] && exit 1\n{TUNNEL_UP}\nexit 0");
+        let (service, folder) = tunnel_service("tunnel-backoff", &api.url, &rest);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+
+        // Failing restarts until the next catch-up is due.
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+
+        // A fixed delay would have restarted about CATCH_UP_EVERY /
+        // RESTART_DELAY = 50 times.
+        let runs = tunnel_runs(&folder).len();
+        assert!((3..=8).contains(&runs), "{runs} runs");
+        assert!(service.restart_delay.get() > RESTART_DELAY * 4);
+    }
+
+    #[tokio::test]
+    async fn catch_ups_go_on_while_a_restart_waits() {
+        let api = fake_api(StatusCode::OK).await;
+        // It exits after the restart delay is raised below.
+        let rest = format!("{TUNNEL_UP}\nsleep 0.2\nexit 0");
+        let (service, folder) = tunnel_service("tunnel-waiting", &api.url, &rest);
+        service.listen().await.unwrap();
+        assert_eq!(service.receive().await, Inbound::CatchUp);
+        service.restart_delay.set(CATCH_UP_EVERY * 10);
+
+        for _ in 0..2 {
+            let received = tokio::time::timeout(CATCH_UP_EVERY * 2, service.receive());
+            assert_eq!(received.await, Ok(Inbound::CatchUp));
+        }
+
+        assert_eq!(tunnel_runs(&folder).len(), 1, "the restart isn't due yet");
     }
 
     #[tokio::test]

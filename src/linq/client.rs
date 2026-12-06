@@ -36,6 +36,9 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
 
 const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
 
+/// What a webhook call fails with while Linq can't resolve a new host yet.
+pub const UNRESOLVED: &str = "Linq can't resolve the webhook host yet.";
+
 /// A webhook subscription switchboard created. Holds its signing secret, so
 /// it deliberately doesn't implement `Debug`.
 #[derive(Deserialize)]
@@ -190,27 +193,32 @@ impl Client {
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
         let body = json!({"target_url": target_url, "subscribed_events": ["message.received"]});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
-        let response = self.answer(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            if body.contains("failed to resolve host") {
-                let error = failed("Linq can't resolve the host in webhook_url yet.");
-                return Err(error.with_next(
-                    "Retry join once the host resolves; a new tunnel's can take a minute or two.",
-                ));
-            }
-            return Err(refused(status, &body));
-        }
-        read_json(response).await
+        read_json(self.call_targeting(request).await?).await
     }
 
     /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
     pub async fn point_webhook(&self, id: &str, target_url: &str) -> Result<(), ToolError> {
         let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
         let request = self.http.put(url).json(&json!({"target_url": target_url}));
-        self.call(request).await?;
+        self.call_targeting(request).await?;
         Ok(())
+    }
+
+    /// `call` for a request that sets a subscription's target URL, which
+    /// Linq refuses while it can't resolve the URL's host.
+    async fn call_targeting(&self, request: RequestBuilder) -> Result<Response, ToolError> {
+        let response = self.answer(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if body.contains("failed to resolve host") {
+                return Err(failed(UNRESOLVED).with_next(
+                    "Retry join once the host resolves; a new tunnel's can take a minute or two.",
+                ));
+            }
+            return Err(refused(status, &body));
+        }
+        Ok(response)
     }
 
     pub async fn delete_webhook(&self, id: &str) -> Result<(), ToolError> {

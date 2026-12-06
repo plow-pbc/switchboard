@@ -201,18 +201,23 @@ pub(crate) mod tests {
              {rest}\n",
             folder.display()
         );
+        write_script(&script, &body);
+        script
+    }
+
+    /// Write an executable script.
+    pub(crate) fn write_script(script: &Path, body: &str) {
         // Written from a child shell, so this process never holds the script
         // open for writing. On Linux, another test's process started meanwhile
         // would inherit that handle until it runs, and running the script then
         // fails with "Text file busy".
         let write = "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"";
         let status = Command::new("sh")
-            .args(["-c", write, "sh", &body])
-            .arg(&script)
+            .args(["-c", write, "sh", body])
+            .arg(script)
             .status()
             .unwrap();
         assert!(status.success(), "couldn't write {}", script.display());
-        script
     }
 
     pub(crate) fn test_folder(name: &str) -> PathBuf {

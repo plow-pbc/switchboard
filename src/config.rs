@@ -5,6 +5,7 @@
 //! [linq]
 //! webhook_url = "https://…"  # optional: receive through a real Linq webhook
 //! port = 8787                 # the local port that URL reaches
+//! listener = "tunnel"         # or instead: through a Cloudflare quick tunnel
 //! ```
 //!
 //! Anything else inside a table, such as the chat lists older versions
@@ -121,6 +122,31 @@ pub fn webhook(path: &Path) -> Result<Option<Webhook>, String> {
     Ok(Some(Webhook { url, port }))
 }
 
+/// Whether the `[linq]` table of the file at `path` asks to receive through
+/// a Cloudflare quick tunnel: `listener = "tunnel"`. Only sessions that
+/// receive read this. A tunnel and a `webhook_url` can't both be used.
+pub fn tunnel(path: &Path) -> Result<bool, String> {
+    let table = read(path)?;
+    let linq = table.get("linq");
+    match linq.and_then(|linq| linq.get("listener")) {
+        None => Ok(false),
+        Some(listener) => match listener.as_str() {
+            Some("tunnel") if linq.is_some_and(|linq| linq.get("webhook_url").is_some()) => {
+                Err(format!(
+                    "{}: set webhook_url or listener = \"tunnel\", not both: pick one",
+                    path.display()
+                ))
+            }
+            Some("tunnel") => Ok(true),
+            Some("relay") => Ok(false),
+            _ => Err(format!(
+                "{}: listener must be \"tunnel\" or \"relay\"",
+                path.display()
+            )),
+        },
+    }
+}
+
 /// The current time as an RFC 3339 timestamp in UTC, such as
 /// `2026-12-04T18:02:11.25Z`: the form chat services stamp messages with.
 pub fn now() -> String {
@@ -211,6 +237,32 @@ mod tests {
                 }
                 (Err(error), Err(message)) => assert!(error.contains(message), "{text}: {error}"),
                 (got, _) => panic!("{text}: {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn listener_tunnel_asks_for_a_quick_tunnel() {
+        let url = "webhook_url = \"https://hooks.example.com/linq\"\n";
+        let cases = [
+            ("[linq]\n".to_owned(), Ok(false)),
+            ("[linq]\nlistener = \"relay\"\n".into(), Ok(false)),
+            (format!("[linq]\n{url}listener = \"relay\"\n"), Ok(false)),
+            ("[linq]\nlistener = \"tunnel\"\n".into(), Ok(true)),
+            (
+                "[linq]\nlistener = \"tunel\"\n".into(),
+                Err("listener must be"),
+            ),
+            (
+                format!("[linq]\n{url}listener = \"tunnel\"\n"),
+                Err("pick one"),
+            ),
+        ];
+        for (text, expected) in cases {
+            let path = config_file("listener", &text);
+            match (tunnel(&path), expected) {
+                (Err(error), Err(message)) => assert!(error.contains(message), "{text}: {error}"),
+                (got, expected) => assert_eq!(got.ok(), expected.ok(), "{text}"),
             }
         }
     }
