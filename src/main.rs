@@ -19,7 +19,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the MCP server (bare for any polling client, or pass claude/codex/pi to push incoming messages).
-    Mcp { agent: Option<Agent> },
+    Mcp {
+        agent: Option<Agent>,
+        /// Serve this folder instead of the one switchboard starts in.
+        #[arg(long, short = 'C', value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
     /// Create switchboard.toml in this folder, turning switchboard on here.
     Init,
     /// Register switchboard with an agent tool.
@@ -53,7 +58,15 @@ fn main() -> ExitCode {
     let claude = Path::new("claude");
     let codex = Path::new("codex");
     let pi = Path::new("pi");
-    let done = match Cli::parse().command {
+    let command = Cli::parse().command;
+    // Before anything reads the folder: its config, and the CLIs switchboard runs.
+    if let Command::Mcp { dir: Some(dir), .. } = &command
+        && let Err(error) = std::env::set_current_dir(dir)
+    {
+        eprintln!("switchboard: can't serve {}: {error}", dir.display());
+        return ExitCode::FAILURE;
+    }
+    let done = match command {
         Command::Init => init(),
         Command::Install {
             agent: Agent::Claude,
@@ -84,15 +97,18 @@ fn main() -> ExitCode {
             let relayed = acp::relay(&socket).await;
             relayed.map_err(|e| format!("can't relay to {}: {e}", socket.display()))
         }),
-        Command::Mcp { agent: None } => mcp_bare(),
+        Command::Mcp { agent: None, .. } => mcp_bare(),
         Command::Mcp {
             agent: Some(Agent::Claude),
+            ..
         } => mcp_plugin("claude"),
         Command::Mcp {
             agent: Some(Agent::Codex),
+            ..
         } => mcp_codex(),
         Command::Mcp {
             agent: Some(Agent::Pi),
+            ..
         } => mcp_plugin("pi"),
     };
     match done {
@@ -208,16 +224,29 @@ mod tests {
     }
 
     #[test]
-    fn mcp_takes_an_optional_agent() {
-        for (args, agent) in [
-            (&["switchboard", "mcp"][..], None),
-            (&["switchboard", "mcp", "codex"], Some("codex")),
+    fn mcp_takes_an_optional_agent_and_folder() {
+        for (args, agent, folder) in [
+            (&["switchboard", "mcp"][..], None, None),
+            (&["switchboard", "mcp", "codex"], Some("codex"), None),
+            (&["switchboard", "mcp", "--dir", "a"], None, Some("a")),
+            (
+                &["switchboard", "mcp", "-C", "a", "pi"],
+                Some("pi"),
+                Some("a"),
+            ),
+            (
+                &["switchboard", "mcp", "claude", "-C", "a"],
+                Some("claude"),
+                Some("a"),
+            ),
         ] {
-            let Command::Mcp { agent: parsed } = Cli::try_parse_from(args).unwrap().command else {
+            let Command::Mcp { agent: parsed, dir } = Cli::try_parse_from(args).unwrap().command
+            else {
                 panic!("not mcp");
             };
             let parsed = parsed.map(|a| a.to_possible_value().unwrap().get_name().to_owned());
             assert_eq!(parsed.as_deref(), agent);
+            assert_eq!(dir.as_deref(), folder.map(std::path::Path::new));
         }
     }
 }
