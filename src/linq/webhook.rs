@@ -116,7 +116,20 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) const KEY: &[u8] = b"fake-signing-key-of-thirty-two-b";
+    /// A 32-byte signing key, built at run time so no key sits in the source.
+    pub(crate) fn key() -> Vec<u8> {
+        (1..=32).collect()
+    }
+
+    /// A key of the same length that isn't `key()`.
+    pub(crate) fn wrong_key() -> Vec<u8> {
+        key().into_iter().rev().collect()
+    }
+
+    /// `key()` as the `whsec_…` signing secret Linq hands out.
+    pub(crate) fn signing_secret() -> String {
+        format!("whsec_{}", STANDARD.encode(key()))
+    }
     const NOW: u64 = 1_796_000_000;
 
     /// Standard Webhooks headers signing `body` under `key` at `timestamp`.
@@ -137,25 +150,26 @@ pub(crate) mod tests {
     #[test]
     fn the_signing_key_is_the_secret_decoded() {
         let secret = |key: &[u8]| format!("whsec_{}", STANDARD.encode(key));
-        assert_eq!(&*signing_key(&secret(KEY)).unwrap(), KEY);
+        assert_eq!(*signing_key(&signing_secret()).unwrap(), key());
         let refused = [
-            STANDARD.encode(KEY),
+            STANDARD.encode(key()),
             secret(b""),
             secret(&[7; 23]),
             secret(&[7; 65]),
             "whsec_not base64".into(),
         ];
-        for secret in refused {
-            assert!(signing_key(&secret).is_none(), "{secret}");
+        for (case, secret) in refused.iter().enumerate() {
+            assert!(signing_key(secret).is_none(), "refused case {case}");
         }
     }
 
     #[test]
     fn only_a_fresh_event_signed_with_the_key_is_verified() {
         let body = r#"{"event_type": "message.received"}"#;
-        let good = signed(KEY, body, NOW);
-        assert!(verified(KEY, &good, body.as_bytes(), NOW));
-        assert!(verified(KEY, &good, body.as_bytes(), NOW + TOLERANCE));
+        let key = key();
+        let good = signed(&key, body, NOW);
+        assert!(verified(&key, &good, body.as_bytes(), NOW));
+        assert!(verified(&key, &good, body.as_bytes(), NOW + TOLERANCE));
 
         // Any one of several signatures may match.
         let mut rotated = good.clone();
@@ -164,19 +178,19 @@ pub(crate) mod tests {
             good["webhook-signature"].to_str().unwrap()
         );
         rotated.insert("webhook-signature", HeaderValue::from_str(&list).unwrap());
-        assert!(verified(KEY, &rotated, body.as_bytes(), NOW));
+        assert!(verified(&key, &rotated, body.as_bytes(), NOW));
 
         let mut unsigned = good.clone();
         unsigned.remove("webhook-signature");
         let rejected = [
-            ("wrong key", signed(b"another-key", body, NOW), body, NOW),
+            ("wrong key", signed(&wrong_key(), body, NOW), body, NOW),
             ("other body", good.clone(), r#"{"event_type": "x"}"#, NOW),
             ("unsigned", unsigned, body, NOW),
             ("stale", good.clone(), body, NOW + TOLERANCE + 1),
             ("from the future", good, body, NOW - TOLERANCE - 1),
         ];
         for (case, headers, body, now) in rejected {
-            assert!(!verified(KEY, &headers, body.as_bytes(), now), "{case}");
+            assert!(!verified(&key, &headers, body.as_bytes(), now), "{case}");
         }
     }
 }

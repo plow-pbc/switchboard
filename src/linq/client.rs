@@ -519,11 +519,10 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::linq::webhook::tests::signing_secret;
 
     /// The webhook URL a leftover subscription on the fake server points at.
     pub(crate) const WEBHOOK_URL: &str = "https://hooks.example.com/linq";
-    /// The signing secret the fake server gives a new subscription.
-    pub(crate) const SIGNING_SECRET: &str = "whsec_ZmFrZS1zaWduaW5nLWtleS1vZi10aGlydHktdHdvLWI=";
 
     /// One request the fake Linq server received.
     pub(crate) struct Seen {
@@ -611,7 +610,7 @@ pub(crate) mod tests {
                 (StatusCode::BAD_REQUEST, error)
             }
             ("POST", "/v3/webhook-subscriptions") => {
-                let created = json!({"id": "sub-new", "signing_secret": SIGNING_SECRET});
+                let created = json!({"id": "sub-new", "signing_secret": signing_secret()});
                 (StatusCode::CREATED, created)
             }
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),

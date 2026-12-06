@@ -45,7 +45,7 @@ const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where new messages come from.
 enum Source {
-    Relay(Listener),
+    Relay(Box<Listener>),
     Webhook(Receiver),
 }
 
@@ -210,7 +210,7 @@ impl LinqService {
             )
         })?;
         self.mode.set(Some(Mode::Relay));
-        Ok(Source::Relay(listener))
+        Ok(Source::Relay(Box::new(listener)))
     }
 
     /// Create this session's subscription to `url`, returning its signing
@@ -866,13 +866,13 @@ mod tests {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let now = now.unwrap().as_secs();
-        let key = crate::linq::webhook::tests::KEY;
-        let sign = crate::linq::webhook::tests::signed;
+        use crate::linq::webhook::tests::{key, signed as sign, wrong_key};
+        let key = &key();
         let mut unsigned = sign(key, &event("msg-unsigned"), now);
         unsigned.remove("webhook-signature");
         let deliveries = [
             (
-                sign(b"wrong-key", &event("msg-forged"), now),
+                sign(&wrong_key(), &event("msg-forged"), now),
                 event("msg-forged"),
                 401,
             ),
