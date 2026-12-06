@@ -17,6 +17,7 @@ use tokio::task::{LocalSet, spawn_local};
 
 use crate::acp::Acp;
 use crate::agent::{self, AgentTool};
+use crate::board::BoardService;
 use crate::chat::{Chat, ChatService, Inbound, Listing, Message, Page};
 use crate::codex::Codex;
 use crate::config::{self, Config};
@@ -27,8 +28,12 @@ use crate::mcp::{self, Mode};
 use crate::plugin::PluginSocket;
 use crate::tools::Tools;
 
-/// The only chat service so far.
+/// The chat service a session serves, unless its folder sets up Board.
 const PROVIDER: &str = "linq";
+
+/// Vercel Board, which a session serves in place of Linq when the folder's
+/// `switchboard.toml` has `[board]`.
+const BOARD: &str = "board";
 
 /// The folder, next to the config, holding downloaded attachments.
 const STATE: &str = ".switchboard";
@@ -38,7 +43,12 @@ const STATE: &str = ".switchboard";
 /// client listens for MCP Events. Ends once the client closes stdin, or on
 /// SIGINT or SIGTERM.
 pub async fn bare(folder: &Path) -> Result<(), String> {
-    let config = Config::load(&folder.join(config::FILE_NAME))?;
+    let path = folder.join(config::FILE_NAME);
+    let config = Config::load(&path)?;
+    if config.providers().contains(&BOARD) {
+        let tools = Rc::new(Tools::new(BOARD, BoardService::new(&path, false)?, config));
+        return until_signal(serve_tools(tools, Mode::Bare)).await;
+    }
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
         return until_signal(serve_tools(tools, Mode::Bare)).await;
@@ -77,11 +87,17 @@ async fn serve_folder<A: AgentTool + 'static>(
 ) -> Result<(), String> {
     let path = folder.join(config::FILE_NAME);
     let config = Config::load(&path)?;
+    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    if config.providers().contains(&BOARD) {
+        let service = BoardService::new(&path, true)?;
+        let agent = agent()?;
+        let tools = Rc::new(Tools::new(BOARD, service, config));
+        return until_signal(run(tools, agent, stdin, stdout)).await;
+    }
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoService, config));
         return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
-    let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
     let service = LinqService::receiving(folder.join(STATE).join("downloads"), &path)?;
     let agent = agent()?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));

@@ -125,7 +125,10 @@ impl<S: ChatService> Tools<S> {
 
     /// The tool definitions `tools/list` returns.
     pub fn definitions(&self) -> Vec<Value> {
-        let provider = json!({"type": "string", "enum": self.config.providers()});
+        // Only the provider this session serves, and none if it isn't set up.
+        let served = self.config.providers().contains(&self.provider());
+        let providers: &[&str] = if served { &[&self.provider] } else { &[] };
+        let provider = json!({"type": "string", "enum": providers});
         let string = json!({"type": "string"});
         let chat = json!({"provider": provider, "chat_id": string});
         let limit = |default: usize| json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": default});

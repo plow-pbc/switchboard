@@ -181,6 +181,18 @@ async fn joins_belong_to_the_session_and_old_saved_chats_are_ignored() {
 }
 
 #[test]
+fn the_provider_enum_lists_only_the_provider_the_session_serves() {
+    let path = config_file();
+    std::fs::write(&path, "[linq]\n\n[board]\n").unwrap();
+    let tools = Tools::new("board", FakeService::new(), Config::load(&path).unwrap());
+    let join = &tools.definitions()[1];
+    assert_eq!(
+        join["inputSchema"]["properties"]["provider"]["enum"],
+        json!(["board"])
+    );
+}
+
+#[test]
 fn the_provider_enum_comes_from_the_config() {
     let path = config_file();
     std::fs::write(&path, "").unwrap();
