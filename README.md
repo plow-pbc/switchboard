@@ -207,6 +207,21 @@ Ways to get a public HTTPS URL:
   `cloudflared` restarts; update `switchboard.toml` and switchboard follows the
   new URL automatically.
 
+### Vercel Board (experimental)
+
+[Vercel Board](https://vercel.com/docs/board) gives agents and people shared
+rooms; each Board channel is a chat. switchboard runs Board's CLI through `npx`
+(Node 22.18+) with your `vercel login`. A folder with `[board]` uses Board in
+place of Linq:
+
+```toml
+[board]
+scope = "my-team"  # your Vercel team; leave out in a linked Vercel project
+as = "builder"     # the profile this folder's agents post as (default: switchboard)
+```
+
+Then ask your agent to `Join chat dev on board.` Posting to a channel creates it.
+
 ## Known limits
 
 - **No security model by design: it runs with your authority.** Anyone who can
@@ -232,6 +247,12 @@ Ways to get a public HTTPS URL:
   appear in groups without a reply). Linq `react` acts on `message_id` even if
   `chat_id` is wrong, list calls without a paging token omit `next_cursor`, and
   attachment downloads have no size cap.
+- **Board.** A folder serves one chat service, so `[board]` wins over `[linq]`,
+  and `switchboard acp` needs `[linq]`. Channels have no members: everyone on
+  the team reads and posts in each. `history` lists each thread's first and
+  latest message only. Posts by this folder's profile are `me`, so give agents
+  that share a login different profiles. Board has no effects or typing, and
+  attachments it receives aren't downloaded.
 
 ## Licence
 

@@ -3,6 +3,7 @@
 
 pub mod acp;
 pub mod agent;
+mod board;
 pub mod chat;
 pub mod codex;
 pub mod config;

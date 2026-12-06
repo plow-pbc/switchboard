@@ -6,6 +6,10 @@
 //! webhook_url = "https://…"  # optional: receive through a real Linq webhook
 //! port = 8787                 # the local port that URL reaches
 //! listener = "tunnel"         # or instead: through a Cloudflare quick tunnel
+//!
+//! [board]
+//! scope = "my-team"  # the Vercel team, unless the folder is a linked project
+//! as = "builder"     # the Board profile this folder's agents post as
 //! ```
 //!
 //! Anything else inside a table, such as the chat lists older versions
@@ -25,7 +29,7 @@ pub const FILE_NAME: &str = "switchboard.toml";
 const DEFAULT_PORT: u16 = 8787;
 
 /// The chat services switchboard can use.
-const SUPPORTED_PROVIDERS: &[&str] = &["linq"];
+const SUPPORTED_PROVIDERS: &[&str] = &["linq", "board"];
 
 #[derive(Debug)]
 pub struct Config {
@@ -147,6 +151,18 @@ pub fn tunnel(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// The text setting `key` in the `[provider]` table of the file at `path`,
+/// such as `scope` in `[board]`.
+pub fn setting(path: &Path, provider: &str, key: &str) -> Result<Option<String>, String> {
+    let table = read(path)?;
+    let Some(value) = table.get(provider).and_then(|table| table.get(key)) else {
+        return Ok(None);
+    };
+    let text = value.as_str().map(str::to_owned);
+    let invalid = || format!("{}: {key} must be a string", path.display());
+    text.map(Some).ok_or_else(invalid)
+}
+
 /// The current time as an RFC 3339 timestamp in UTC, such as
 /// `2026-12-04T18:02:11.25Z`: the form chat services stamp messages with.
 pub fn now() -> String {
@@ -183,6 +199,17 @@ mod tests {
         let path = config_file("old-chats", old);
         let config = Config::load(&path).unwrap();
         assert_eq!(config.providers(), ["linq"]);
+    }
+
+    #[test]
+    fn a_setting_is_read_from_its_provider_s_table() {
+        let path = config_file("setting", "[board]\nscope = \"team-123\"\nas = 7\n");
+        assert_eq!(
+            setting(&path, "board", "scope"),
+            Ok(Some("team-123".to_owned()))
+        );
+        assert_eq!(setting(&path, "linq", "scope"), Ok(None));
+        assert!(setting(&path, "board", "as").is_err());
     }
 
     #[test]
