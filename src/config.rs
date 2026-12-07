@@ -113,7 +113,13 @@ pub fn save_joined(
     let text = fs::read_to_string(path).map_err(|e| failed(&e))?;
     // Not the parser's message, which may quote a secret in the file.
     let mut file: DocumentMut = text.parse().map_err(|_| failed(&"it isn't valid TOML"))?;
-    let joined = file[provider]["joined"].or_insert(value(Array::new()));
+    let table = file
+        .get_mut(provider)
+        .and_then(|item| item.as_table_like_mut());
+    let Some(table) = table else {
+        return Err(failed(&format!("[{provider}] isn't a table")));
+    };
+    let joined = table.entry("joined").or_insert(value(Array::new()));
     let Some(chats) = joined.as_array_mut() else {
         return Err(failed(&format!("[{provider}] joined isn't a list")));
     };
@@ -125,8 +131,12 @@ pub fn save_joined(
         chats.push(chat_id);
     }
     chats.fmt();
+    // The file may hold a secret, so the new one keeps its permissions.
     let temp = state.join("switchboard.toml.tmp");
-    let written = fs::write(&temp, file.to_string()).and_then(|()| fs::rename(&temp, path));
+    let permissions = fs::metadata(path).map_err(|e| failed(&e))?.permissions();
+    let written = fs::write(&temp, file.to_string())
+        .and_then(|()| fs::set_permissions(&temp, permissions))
+        .and_then(|()| fs::rename(&temp, path));
     written.map_err(|e| failed(&e))
 }
 
@@ -249,10 +259,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn saving_a_join_keeps_the_rest_of_the_file() {
+    fn saving_a_join_keeps_the_rest_of_the_file_and_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let old = "# This folder's line\n[linq]\nlistener = \"tunnel\" # no webhook\n\n\
                    [linq.joined_at]\nchat-1 = \"2026-12-04T18:00:00Z\"\n";
         let path = config_file("keep", old);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
         save_joined(&path, "linq", "chat-123", true).unwrap();
         save_joined(&path, "linq", "chat-456", true).unwrap();
@@ -261,6 +273,8 @@ pub(crate) mod tests {
         let new = old.replace("webhook\n", "webhook\njoined = [\"chat-456\"]\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), new);
         assert_eq!(joined(&path, "linq"), ["chat-456"]);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let folder = fs::read_dir(path.parent().unwrap()).unwrap();
         let mut names: Vec<_> = folder.map(|entry| entry.unwrap().file_name()).collect();
         names.sort();

@@ -156,6 +156,19 @@ async fn join_and_leave_are_idempotent() {
 }
 
 #[tokio::test]
+async fn a_provider_edited_into_a_value_is_an_error_not_a_crash() {
+    let path = config_file();
+    let tools = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
+    std::fs::write(&path, "linq = \"off\"\n").unwrap();
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    for tool in ["join", "leave"] {
+        let (body, failed) = call(&tools, tool, chat.clone()).await;
+        assert!(failed, "{tool}");
+        assert_eq!(body["error"]["code"], "operation_failed", "{tool}");
+    }
+}
+
+#[tokio::test]
 async fn joins_are_saved_for_every_session_in_the_folder() {
     let path = config_file();
     // As saved before joins were kept per session.

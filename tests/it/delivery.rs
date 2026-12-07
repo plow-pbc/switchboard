@@ -181,6 +181,39 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
 }
 
 #[tokio::test]
+async fn joining_a_saved_chat_again_keeps_when_it_counts_from() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    let joined = joins(JOINED, true);
+    let mut delivery = start(&service, &joined);
+    service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
+
+    joined.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
+    delivery.catch_up().await;
+    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+}
+
+#[tokio::test]
+async fn a_chat_another_session_leaves_is_no_longer_caught_up() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    let path = crate::config_file();
+    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let joined = Joined::new(&path, "linq", JOINED);
+    let mut delivery = start(&service, &joined);
+
+    // Another session leaves, and later joins again: msg-left, sent in
+    // between, is still in the chat's history.
+    let other = Joined::new(&path, "linq", JOINED);
+    other.leave("chat-123").unwrap();
+    service.push("chat-123", from_them("msg-left", "2026-12-04T18:02:00Z"));
+    delivery.catch_up().await;
+    other.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
+    delivery.catch_up().await;
+    assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
 async fn joining_again_skips_what_came_while_left() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);

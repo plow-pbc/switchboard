@@ -48,24 +48,31 @@ impl Joined {
         config::joined(&self.path, &self.provider)
     }
 
-    /// When a chat's messages count from; `None` for a chat not saved.
+    /// When a chat's messages count from; `None` for a chat not saved,
+    /// which this session then no longer catches up.
     pub fn since(&self, chat_id: &str) -> Option<String> {
         if !self.saved().iter().any(|id| id == chat_id) {
+            self.since.borrow_mut().remove(chat_id);
             return None;
         }
         let since = self.since.borrow().get(chat_id).cloned();
         Some(since.unwrap_or_else(|| self.started.clone()))
     }
 
+    /// The saved chats this session started with or joined.
     pub fn to_catch_up(&self) -> Vec<String> {
-        self.since.borrow().keys().cloned().collect()
+        let saved = self.saved();
+        let mut since = self.since.borrow_mut();
+        since.retain(|id, _| saved.contains(id));
+        since.keys().cloned().collect()
     }
 
-    /// Save a join made at `at`, which the chat counts from.
+    /// Save a join made at `at`, which the chat counts from unless it is
+    /// saved already.
     pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
+        let since = self.since(chat_id).unwrap_or_else(|| at.to_owned());
         config::save_joined(&self.path, &self.provider, chat_id, true)?;
-        let mut since = self.since.borrow_mut();
-        since.insert(chat_id.to_owned(), at.to_owned());
+        self.since.borrow_mut().insert(chat_id.to_owned(), since);
         Ok(())
     }
 

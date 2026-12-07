@@ -52,8 +52,9 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     }
 
     /// Start listening if the folder has joined chats (else, or if that
-    /// fails, `join` starts it), catch up, then deliver messages as they
-    /// arrive, until the process ends. Each `receive` runs to the end, never
+    /// fails, `join` starts it), then deliver messages as they arrive and
+    /// catch up when the service says to, which it does once it listens,
+    /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
     /// attachments.
     pub async fn run(&mut self) {
@@ -62,7 +63,6 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
         }
-        self.catch_up().await;
         loop {
             match self.service.receive().await {
                 Inbound::Message { chat_id, message } => self.arrived(&chat_id, &message).await,
