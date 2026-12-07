@@ -80,15 +80,15 @@ impl Config {
 }
 
 /// The chats saved as joined in the `[provider]` table of the file at
-/// `path`. A file that can't be read has none.
-pub fn joined(path: &Path, provider: &str) -> Vec<String> {
-    let Ok(table) = read(path) else {
-        return Vec::new();
-    };
+/// `path`; `None` if the file can't be read.
+pub fn joined(path: &Path, provider: &str) -> Option<Vec<String>> {
+    let table = read(path).ok()?;
     let list = table.get(provider).and_then(|table| table.get("joined"));
     let ids = list.and_then(|list| list.as_array()).into_iter().flatten();
-    ids.filter_map(|id| id.as_str().map(str::to_owned))
-        .collect()
+    Some(
+        ids.filter_map(|id| id.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// Add `chat_id` to the chats saved as joined on `provider`, or with `join`
@@ -208,7 +208,7 @@ pub(crate) mod tests {
         let path = config_file("old-chats", old);
         let config = Config::load(&path).unwrap();
         assert_eq!(config.providers(), ["linq"]);
-        assert_eq!(joined(&path, "linq"), ["chat-123"]);
+        assert_eq!(joined(&path, "linq").unwrap(), ["chat-123"]);
     }
 
     #[test]
@@ -272,7 +272,7 @@ pub(crate) mod tests {
 
         let new = old.replace("webhook\n", "webhook\njoined = [\"chat-456\"]\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), new);
-        assert_eq!(joined(&path, "linq"), ["chat-456"]);
+        assert_eq!(joined(&path, "linq").unwrap(), ["chat-456"]);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let folder = fs::read_dir(path.parent().unwrap()).unwrap();
@@ -296,7 +296,7 @@ pub(crate) mod tests {
         for writer in writers.collect::<Vec<_>>() {
             writer.join().unwrap();
         }
-        assert_eq!(joined(&path, "linq").len(), 40);
+        assert_eq!(joined(&path, "linq").unwrap().len(), 40);
     }
 
     #[test]

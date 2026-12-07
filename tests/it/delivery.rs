@@ -387,3 +387,57 @@ async fn a_restarted_session_receives_the_saved_chats_from_its_start() {
         assert_eq!(sessions[0].1.agent().delivered(), ["msg-3"], "{provider}");
     }
 }
+
+#[tokio::test]
+async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
+    let path = crate::config_file();
+    let (tools, other) = (session("linq", &path), session("linq", &path));
+    join_chat(&tools, "chat-123").await;
+    let mut delivery = delivery(&tools);
+
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    other.call("leave", &chat).await.unwrap().unwrap();
+    let listed = tools.call("list_chats", &json!({})).await.unwrap().unwrap();
+    assert_eq!(listed["chats"][0]["joined"], false);
+    let left = from_them("msg-left", &config::now());
+    tools.service().push("chat-123", left);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    other.call("join", &chat).await.unwrap().unwrap();
+
+    delivery.catch_up().await;
+    assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_another_session_saved_counts_from_this_session_s_own_join() {
+    let path = crate::config_file();
+    let tools = session("linq", &path);
+    let mut delivery = delivery(&tools);
+    switchboard::config::save_joined(&path, "linq", "chat-456", true).unwrap();
+    let early = from_them("msg-early", &config::now());
+    tools.service().push("chat-456", early);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    join_chat(&tools, "chat-456").await;
+    delivery.catch_up().await;
+    assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_that_can_t_be_read_for_a_moment_changes_nothing() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    let path = crate::config_file();
+    let saved = "[linq]\njoined = [\"chat-123\"]\n";
+    std::fs::write(&path, saved).unwrap();
+    let joined = Joined::new(&path, "linq", JOINED);
+    let mut delivery = start(&service, &joined);
+
+    // Half written, say by an editor.
+    std::fs::write(&path, "[linq\n").unwrap();
+    delivery.catch_up().await;
+    std::fs::write(&path, saved).unwrap();
+    service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
+    delivery.catch_up().await;
+    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
+}

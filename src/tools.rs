@@ -32,7 +32,9 @@ pub struct Joined {
 
 impl Joined {
     pub fn new(path: &Path, provider: &str, started: &str) -> Joined {
-        let saved = config::joined(path, provider).into_iter();
+        let saved = config::joined(path, provider)
+            .unwrap_or_default()
+            .into_iter();
         let since = saved.map(|id| (id, started.to_owned())).collect();
         Joined {
             path: path.to_owned(),
@@ -43,16 +45,20 @@ impl Joined {
     }
 
     /// The saved chats, read afresh, so another session's join or leave
-    /// counts at once.
+    /// counts at once. Chats no longer saved are no longer caught up. A file
+    /// that can't be read, such as one being edited, changes nothing.
     pub fn saved(&self) -> Vec<String> {
-        config::joined(&self.path, &self.provider)
+        let mut since = self.since.borrow_mut();
+        let Some(saved) = config::joined(&self.path, &self.provider) else {
+            return since.keys().cloned().collect();
+        };
+        since.retain(|id, _| saved.contains(id));
+        saved
     }
 
-    /// When a chat's messages count from; `None` for a chat not saved,
-    /// which this session then no longer catches up.
+    /// When a chat's messages count from; `None` for a chat not saved.
     pub fn since(&self, chat_id: &str) -> Option<String> {
         if !self.saved().iter().any(|id| id == chat_id) {
-            self.since.borrow_mut().remove(chat_id);
             return None;
         }
         let since = self.since.borrow().get(chat_id).cloned();
@@ -61,16 +67,16 @@ impl Joined {
 
     /// The saved chats this session started with or joined.
     pub fn to_catch_up(&self) -> Vec<String> {
-        let saved = self.saved();
-        let mut since = self.since.borrow_mut();
-        since.retain(|id, _| saved.contains(id));
-        since.keys().cloned().collect()
+        self.saved();
+        self.since.borrow().keys().cloned().collect()
     }
 
-    /// Save a join made at `at`, which the chat counts from unless it is
-    /// saved already.
+    /// Save a join made at `at`, which the chat counts from unless this
+    /// session already catches it up.
     pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
-        let since = self.since(chat_id).unwrap_or_else(|| at.to_owned());
+        self.saved();
+        let since = self.since.borrow().get(chat_id).cloned();
+        let since = since.unwrap_or_else(|| at.to_owned());
         config::save_joined(&self.path, &self.provider, chat_id, true)?;
         self.since.borrow_mut().insert(chat_id.to_owned(), since);
         Ok(())
