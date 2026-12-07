@@ -21,7 +21,7 @@ use crate::provider::{Attachment, Chat, Inbound, Listing, Message, Page, Provide
 pub struct BoardProvider {
     /// The CLI and the arguments every run starts with.
     cli: Vec<String>,
-    /// Whether joining starts `tail`.
+    /// Whether `listen` starts `tail`.
     receiving: bool,
     /// This session's actor ID, its login plus its profile: what that
     /// posted is from `"me"`.

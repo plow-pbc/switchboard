@@ -1,5 +1,5 @@
 //! The `linq` chat service: the REST client for actions and reads, and, from
-//! the session's first join, a source of new messages: the session's own
+//! a saved chat or the first join, a source of new messages: the session's own
 //! webhook subscription when `switchboard.toml` sets a `webhook_url` and its
 //! port is free or asks for a quick tunnel, otherwise the CLI's webhook
 //! listener.

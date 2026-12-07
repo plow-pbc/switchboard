@@ -202,28 +202,28 @@ impl<S: Provider> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List chats with ids, titles, and whether this session joined them. For 1:1 chats, title is usually the other person's number.",
+                "List chats with ids, titles, and whether this folder has joined them. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
             ),
             tool(
                 "join",
-                "Subscribe this session to a chat's future messages. Join only chats your instructions or the user name; call history for earlier messages.",
+                "Save a chat in this folder's switchboard.toml so sessions here receive its future messages. Join only chats your instructions or the user name. Only newer messages arrive; call history for earlier ones.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "leave",
-                "Stop delivering future messages from a chat to this session; you stay in the chat.",
+                "Remove a chat from this folder's switchboard.toml so sessions here stop receiving messages from it; you stay in the chat.",
                 chat,
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "send",
-                "Send Markdown text or local files to a chat (joins it for this session); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a chat (does not join it; call join to receive replies); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -238,7 +238,7 @@ impl<S: Provider> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message (joins the chat for this session), or remove it when remove is true.",
+                "Add one emoji reaction to a message (does not join the chat), or remove it when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},

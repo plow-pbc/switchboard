@@ -210,7 +210,8 @@ Three ways an MCP agent can hear about new messages:
    switchboard acp --prompt "Find my 1:1 chat with list_chats, join it, and say hi." -- opencode acp
    ```
 
-   Once you know your chat id, pass `--prompt "Join chat chat-123 on linq."`.
+   Once a chat is joined, `switchboard.toml` saves it so future runs don't need
+   `--prompt` (or pass `--prompt "Join chat chat-123 on linq."` the first time).
    `switchboard acp` starts its own session (it can't attach to one already
    open) and declines permission requests, so allow switchboard's tools in the
    agent's settings. Ctrl-C stops both.
@@ -222,8 +223,9 @@ Three ways an MCP agent can hear about new messages:
 
 3. **Polling (`history` + `after`)** — register `switchboard mcp` as a stdio
    MCP server with its working directory set to your folder. Always works in
-   any MCP client: join a chat (or call `send`), then poll for new messages
-   with `history` passing `after` set to the last `message_id` you read.
+   any MCP client: find a chat with `list_chats` (or `join` it), call `send`,
+   then poll for new messages with `history` passing `after` set to the last
+   `message_id` you read.
 
 **Which fits you:**
 - Agent speaks ACP (e.g. OpenCode) → **ACP** (`switchboard acp`).
@@ -232,17 +234,9 @@ Three ways an MCP agent can hear about new messages:
 
 ## Keep receiving after restarts
 
-Joins live per session in memory, not in `switchboard.toml`. An instruction
-file (`CLAUDE.md`, `AGENTS.md`) only runs once the agent has a turn, so after a
-restart start the agent with a first prompt—for example:
-
-```sh
-claude "Join my chat on linq"
-# or for Board:
-claude "Join chat dev on board"
-```
-
-—or tell it once after opening the session.
+`join` saves chats in `switchboard.toml`, so restarted and resumed sessions in
+the same folder keep receiving new messages automatically (use `history` for
+messages sent while no session was running).
 
 ## Tools
 
@@ -250,19 +244,19 @@ Every chat service exposes the same six MCP tools:
 
 | Tool | What it does |
 | --- | --- |
-| `list_chats` | List available chats and whether this session has joined them. |
-| `join` | Subscribe this session to future messages in a chat. |
-| `leave` | Unsubscribe this session from future messages in a chat. |
-| `send` | Send text or local files to a chat (joins it for this session), optionally replying to a message. |
-| `react` | Add or remove one emoji reaction on a message (joins the chat for this session). |
+| `list_chats` | List available chats and whether this folder has joined them. |
+| `join` | Save a chat in `switchboard.toml` so sessions in this folder receive future messages from it. |
+| `leave` | Remove a chat from `switchboard.toml` so sessions in this folder stop receiving messages from it. |
+| `send` | Send text or local files to a chat, optionally replying to a message (does not join the chat). |
+| `react` | Add or remove one emoji reaction on a message (does not join the chat). |
 | `history` | Read recent messages in a chat (oldest first), with paths to downloaded files. |
 
 ## Configuration
 
-`switchboard.toml` turns switchboard on for a folder and picks its single
-provider (`[linq]` or `[board]`). Folders without `switchboard.toml` stay idle.
-Chats are joined per session in memory; a session that never joins runs no
-listener and receives no messages. Downloaded attachments are saved in
+`switchboard.toml` turns switchboard on for a folder, picks its single provider
+(`[linq]` or `[board]`), and saves the folder's joined chats (`joined = [...]`).
+Folders without `switchboard.toml` stay idle, and a folder with no joined chats
+runs no listener until a session joins one. Downloaded attachments are saved in
 `.switchboard` next to `switchboard.toml`.
 
 ## Known limits
@@ -270,11 +264,13 @@ listener and receives no messages. Downloaded attachments are saved in
 - **No security model by design: it runs with your authority.** Anyone who can
   message a joined chat can instruct an agent with access to your machine. Who
   can reach a Linq line is controlled in Linq.
-- **Sessions and restarts.** Only sessions that join a chat receive its
-  messages; multiple sessions joined to the same chat all receive every
-  message. Joins live in memory only—nothing replays across restarts (use
-  `history` for what arrived in between). While running, catch-up on reconnect
-  and every two minutes reads the latest ~50 messages per joined chat.
+- **Sessions and restarts.** Every session started in a folder receives its
+  saved chats; two sessions open in the same folder both receive every
+  message (a session that started with no saved chat receives once it joins
+  or restarts). Only messages sent after a session started (or joined) arrive as
+  new turns—nothing replays from downtime (use `history` for messages sent in
+  between). While running, catch-up on reconnect and every two minutes reads
+  the latest ~50 messages per joined chat.
 - **Agent-tool quirks.** Any process run by your user can access the Claude
   Code / Pi plugin socket, and reloading a plugin mid-delivery can show a
   message twice. Codex registration is user-wide, and multiple Codex sessions
