@@ -309,19 +309,31 @@ async fn a_session_that_sends_or_reacts_without_joining_is_not_woken_by_the_repl
 
 #[tokio::test]
 async fn a_text_sent_just_before_the_join_does_not_wake() {
-    let path = crate::config_file();
-    let tools = session(&path);
-    let mut sessions = [(&tools, delivery(&tools))];
-    // Sent a moment before the join, most likely in the same second.
-    let before = from_them("msg-before", &config::now());
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    join_chat(&tools, "chat-123").await;
+    // Whether another session in the folder saved the chat after this one
+    // started: either way the chat counts from this session's own join.
+    for saved_elsewhere in [false, true] {
+        let path = crate::config_file();
+        let tools = session(&path);
+        let mut sessions = [(&tools, delivery(&tools))];
+        if saved_elsewhere {
+            switchboard::config::save_joined(&path, "linq", "chat-123", true).unwrap();
+        }
+        // Sent a moment before the join, most likely in the same second.
+        let before = from_them("msg-before", &config::now());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        join_chat(&tools, "chat-123").await;
 
-    let (_, delivery) = &mut sessions[0];
-    arrive(delivery, tools.service(), "chat-123", before).await;
-    delivery.catch_up().await;
-    text_all(&mut sessions, "chat-123", "msg-after").await;
-    assert_eq!(sessions[0].1.agent().delivered(), ["msg-after"]);
+        let (_, delivery) = &mut sessions[0];
+        arrive(delivery, tools.service(), "chat-123", before).await;
+        delivery.catch_up().await;
+        text_all(&mut sessions, "chat-123", "msg-after").await;
+        let delivered = sessions[0].1.agent().delivered();
+        assert_eq!(
+            delivered,
+            ["msg-after"],
+            "saved elsewhere: {saved_elsewhere}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -384,21 +396,6 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     other.call("join", &chat).await.unwrap().unwrap();
 
-    delivery.catch_up().await;
-    assert!(delivery.agent().delivered().is_empty());
-}
-
-#[tokio::test]
-async fn a_chat_another_session_saved_counts_from_this_session_s_own_join() {
-    let path = crate::config_file();
-    let tools = session(&path);
-    let mut delivery = delivery(&tools);
-    switchboard::config::save_joined(&path, "linq", "chat-456", true).unwrap();
-    let early = from_them("msg-early", &config::now());
-    tools.service().push("chat-456", early);
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    join_chat(&tools, "chat-456").await;
     delivery.catch_up().await;
     assert!(delivery.agent().delivered().is_empty());
 }

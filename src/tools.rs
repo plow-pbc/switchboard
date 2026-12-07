@@ -59,7 +59,9 @@ impl Joined {
         Some(since.unwrap_or_else(|| self.started.clone()))
     }
 
-    /// The saved chats this session started with or joined.
+    /// The chats still saved in the file that this session started with or
+    /// joined itself; a chat another session saved is delivered as it
+    /// arrives but not caught up.
     pub fn to_catch_up(&self) -> Vec<String> {
         self.saved();
         self.since.borrow().keys().cloned().collect()
