@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -17,9 +17,73 @@ const MAX_LIMIT: usize = 100;
 const LIST_CHATS_LIMIT: usize = 50;
 const HISTORY_LIMIT: usize = 20;
 
-/// The chats this session has joined: when each was joined, as an RFC 3339
-/// timestamp, by chat id. Kept in memory only, so each session has its own.
-pub type Joined = RefCell<BTreeMap<String, String>>;
+/// The chats the folder has joined, saved in its `switchboard.toml` for
+/// every session there, and when each counts from in this session.
+pub struct Joined {
+    path: PathBuf,
+    provider: String,
+    /// When this session started, which chats saved since, by another
+    /// session, count from.
+    started: String,
+    /// The chats this session catches up, by when each counts from: those
+    /// saved when it started, and those it joined.
+    since: RefCell<BTreeMap<String, String>>,
+}
+
+impl Joined {
+    pub fn new(path: &Path, provider: &str, started: &str) -> Joined {
+        let saved = config::joined(path, provider).into_iter();
+        let since = saved.map(|id| (id, started.to_owned())).collect();
+        Joined {
+            path: path.to_owned(),
+            provider: provider.to_owned(),
+            started: started.to_owned(),
+            since: RefCell::new(since),
+        }
+    }
+
+    /// The saved chats, read afresh, so another session's join or leave
+    /// counts at once. Chats no longer saved are no longer caught up.
+    pub fn saved(&self) -> Vec<String> {
+        let saved = config::joined(&self.path, &self.provider);
+        self.since.borrow_mut().retain(|id, _| saved.contains(id));
+        saved
+    }
+
+    /// When a chat's messages count from; `None` for a chat not saved.
+    pub fn since(&self, chat_id: &str) -> Option<String> {
+        if !self.saved().iter().any(|id| id == chat_id) {
+            return None;
+        }
+        let since = self.since.borrow().get(chat_id).cloned();
+        Some(since.unwrap_or_else(|| self.started.clone()))
+    }
+
+    /// The chats still saved in the file that this session started with or
+    /// joined itself; a chat another session saved is delivered as it
+    /// arrives but not caught up.
+    pub fn to_catch_up(&self) -> Vec<String> {
+        self.saved();
+        self.since.borrow().keys().cloned().collect()
+    }
+
+    /// Save a join made at `at`, which the chat counts from unless this
+    /// session already catches it up.
+    pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
+        self.saved();
+        let since = self.since.borrow().get(chat_id).cloned();
+        let since = since.unwrap_or_else(|| at.to_owned());
+        config::save_joined(&self.path, &self.provider, chat_id, true)?;
+        self.since.borrow_mut().insert(chat_id.to_owned(), since);
+        Ok(())
+    }
+
+    pub fn leave(&self, chat_id: &str) -> Result<(), ToolError> {
+        config::save_joined(&self.path, &self.provider, chat_id, false)?;
+        self.since.borrow_mut().remove(chat_id);
+        Ok(())
+    }
+}
 
 /// The tools of one switchboard session, acting on one chat service.
 pub struct Tools<S> {
@@ -99,11 +163,13 @@ struct HistoryArgs {
 
 impl<S: Provider> Tools<S> {
     pub fn new(provider: impl Into<String>, service: S, config: Config) -> Tools<S> {
+        let provider = provider.into();
+        let joined = Joined::new(config.path(), &provider, &config::now());
         Tools {
-            provider: provider.into(),
+            provider,
             service,
             config,
-            joined: Joined::default(),
+            joined,
         }
     }
 
@@ -145,28 +211,28 @@ impl<S: Provider> Tools<S> {
         vec![
             tool(
                 "list_chats",
-                "List chats with ids, titles, and whether this session joined them. For 1:1 chats, title is usually the other person's number.",
+                "List chats with ids, titles, and whether this folder has joined them. For 1:1 chats, title is usually the other person's number.",
                 json!({"limit": limit(LIST_CHATS_LIMIT), "cursor": cursor("next_cursor from a previous list_chats call to fetch more.")}),
                 &[],
                 &read_only,
             ),
             tool(
                 "join",
-                "Subscribe this session to a chat's future messages. Join only chats your instructions or the user name; call history for earlier messages.",
+                "Save a chat in this folder's switchboard.toml so sessions here receive its future messages. Join only chats your instructions or the user name. Only newer messages arrive; call history for earlier ones.",
                 chat.clone(),
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "leave",
-                "Stop delivering future messages from a chat to this session; you stay in the chat.",
+                "Remove a chat from this folder's switchboard.toml so sessions here stop receiving messages from it; you stay in the chat.",
                 chat,
                 &["provider", "chat_id"],
                 &local,
             ),
             tool(
                 "send",
-                "Send Markdown text or local files to a chat (joins it for this session); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
+                "Send Markdown text or local files to a chat (does not join it; call join to receive replies); returns message_id. Bold, italic, strikethrough, headings, and :shake[text] (or big, small, nod, explode, ripple, bloom, jitter) render where supported.",
                 json!({
                     "provider": provider, "chat_id": string,
                     "reply_to": {"type": "string", "description": "message_id in this chat to reply to."},
@@ -181,7 +247,7 @@ impl<S: Provider> Tools<S> {
             ),
             tool(
                 "react",
-                "Add one emoji reaction to a message (joins the chat for this session), or remove it when remove is true.",
+                "Add one emoji reaction to a message (does not join the chat), or remove it when remove is true.",
                 json!({
                     "provider": provider, "chat_id": string, "message_id": string,
                     "emoji": {"type": "string", "description": "Single Unicode emoji."}, "remove": {"type": "boolean", "default": false},
@@ -223,7 +289,7 @@ impl<S: Provider> Tools<S> {
             .service
             .list_chats(page(args.limit, LIST_CHATS_LIMIT, args.cursor)?)
             .await?;
-        let joined = self.joined.borrow();
+        let joined = self.joined.saved();
         let chats: Vec<Value> = listing
             .items
             .iter()
@@ -233,7 +299,7 @@ impl<S: Provider> Tools<S> {
                     "chat_id": chat.id,
                     "title": chat.title,
                     "group": chat.group,
-                    "joined": joined.contains_key(&chat.id),
+                    "joined": joined.contains(&chat.id),
                 })
             })
             .collect();
@@ -243,28 +309,18 @@ impl<S: Provider> Tools<S> {
     async fn join(&self, args: &Value) -> Result<Value, ToolError> {
         let args: ChatArgs = parse(args)?;
         self.check_configured(&args.provider)?;
-        self.join_chat(&args.chat_id).await?;
+        // From before the listener starts, so a catch-up finds what was sent
+        // while it started.
+        let at = config::now();
+        self.service.listen().await?;
+        self.joined.join(&args.chat_id, &at)?;
         Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true}))
-    }
-
-    /// Join a chat if this session hasn't, starting the service's listener
-    /// first if this is the session's first join. The join counts from
-    /// before the listener started, so a catch-up finds what was sent while
-    /// it started. `send` and `react` join too, so the session sees replies.
-    async fn join_chat(&self, chat_id: &str) -> Result<(), ToolError> {
-        if !self.joined.borrow().contains_key(chat_id) {
-            let at = config::now();
-            self.service.listen().await?;
-            let mut joined = self.joined.borrow_mut();
-            joined.entry(chat_id.to_owned()).or_insert(at);
-        }
-        Ok(())
     }
 
     fn leave(&self, args: &Value) -> Result<Value, ToolError> {
         let args: ChatArgs = parse(args)?;
         self.check_configured(&args.provider)?;
-        self.joined.borrow_mut().remove(&args.chat_id);
+        self.joined.leave(&args.chat_id)?;
         Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": false}))
     }
 
@@ -285,7 +341,6 @@ impl<S: Provider> Tools<S> {
         if let Some(effect) = effect.filter(|effect| !EFFECTS.contains(effect)) {
             return Err(invalid(format!("{effect} is not an effect.")));
         }
-        self.join_chat(&args.chat_id).await?;
         let (reply_to, files) = (args.reply_to.as_deref(), &args.files);
         let sent = self
             .service
@@ -305,7 +360,6 @@ impl<S: Provider> Tools<S> {
         if args.emoji.is_empty() {
             return Err(invalid("emoji is empty."));
         }
-        self.join_chat(&args.chat_id).await?;
         let reacted = self
             .service
             .react(&args.chat_id, &args.message_id, &args.emoji, args.remove);

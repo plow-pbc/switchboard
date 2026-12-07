@@ -1,10 +1,10 @@
 //! Delivery: waking the agent with each incoming message once, in order.
 //!
-//! A message wakes the agent when it is from someone else, in a chat this
-//! session has joined, sent no earlier than the chat was joined, and not
-//! delivered since. It is recorded as delivered only once the agent tool has
-//! taken it. The record is kept in memory: a restarted session receives
-//! nothing until it joins again.
+//! A message wakes the agent when it is from someone else, in a chat the
+//! folder has joined, sent no earlier than the chat counts from in this
+//! session, and not delivered since. It is recorded as delivered only once
+//! the agent tool has taken it. The record is kept in memory: a restarted
+//! session receives the folder's chats from when it started.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +23,7 @@ pub struct Delivery<'a, S, A> {
     /// The service's name as the agent sees it, such as `"linq"`.
     provider: String,
     service: &'a S,
-    /// The session's joined chats.
+    /// The folder's joined chats.
     joined: &'a Joined,
     agent: A,
     /// The ids of the messages delivered, by chat id. An id is unique within
@@ -51,11 +51,18 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Catch up, then deliver messages as they arrive, until the process
-    /// ends. Each `receive` runs to the end, never cancelled: it may be
-    /// partway through downloading a message's attachments.
+    /// Start listening if the folder has joined chats (else, or if that
+    /// fails, `join` starts it), then deliver messages as they arrive and
+    /// catch up when the service says to, which it does once it listens,
+    /// until the process ends. Each `receive` runs to the end, never
+    /// cancelled: it may be partway through downloading a message's
+    /// attachments.
     pub async fn run(&mut self) {
-        self.catch_up().await;
+        if !self.joined.to_catch_up().is_empty()
+            && let Err(error) = self.service.listen().await
+        {
+            eprintln!("switchboard: can't receive yet: {}", error.message);
+        }
         loop {
             match self.service.receive().await {
                 Inbound::Message { chat_id, message } => self.arrived(&chat_id, &message).await,
@@ -64,13 +71,12 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    /// Read each joined chat's latest messages and deliver the ones sent
-    /// since it was joined that weren't delivered, oldest first. This finds
+    /// Read each caught-up chat's latest messages and deliver the ones sent
+    /// since it counts from that weren't delivered, oldest first. This finds
     /// messages that arrived while the listener was starting, or missed by
     /// it, or late.
     pub async fn catch_up(&mut self) {
-        let chat_ids: Vec<String> = self.joined.borrow().keys().cloned().collect();
-        for chat_id in chat_ids {
+        for chat_id in self.joined.to_catch_up() {
             let page = Page {
                 limit: CATCH_UP_PAGE,
                 cursor: None,
@@ -116,14 +122,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     }
 
     /// Whether a message wakes the agent: it is from someone else, in a
-    /// joined chat, sent no earlier than the join, and not delivered yet.
+    /// joined chat, sent no earlier than the chat counts from, and not
+    /// delivered yet.
     fn is_new(&self, chat_id: &str, message: &Message) -> bool {
-        let Some(joined) = self.joined.borrow().get(chat_id).map(|at| instant(at)) else {
+        let Some(since) = self.joined.since(chat_id) else {
             return false;
         };
         let delivered = self.delivered.get(chat_id);
         let delivered = delivered.is_some_and(|ids| ids.contains(&message.id));
-        message.from != "me" && instant(&message.sent) >= joined && !delivered
+        message.from != "me" && instant(&message.sent) >= instant(&since) && !delivered
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the

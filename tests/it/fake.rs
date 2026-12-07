@@ -16,7 +16,8 @@ pub struct FakeProvider {
     /// The next call of an action waits until this is notified.
     hold: RefCell<Option<Rc<Notify>>>,
     sent: Cell<usize>,
-    /// How many times `list_chats`, `send`, `react` or `history` was called.
+    /// How many times `list_chats`, `send`, `react`, `history` or `listen`
+    /// was called.
     calls: Cell<usize>,
     inbound: mpsc::UnboundedSender<Inbound>,
     received: Mutex<mpsc::UnboundedReceiver<Inbound>>,
@@ -75,20 +76,22 @@ impl FakeProvider {
             .expect("the receiver lives in self");
     }
 
-    /// The next `list_chats`, `send`, `react` or `history` fails with `error`.
+    /// The next `list_chats`, `send`, `react`, `history` or `listen` fails
+    /// with `error`.
     pub fn fail_next_call(&self, error: ToolError) {
         *self.failure.borrow_mut() = Some(error);
     }
 
-    /// The next `list_chats`, `send`, `react` or `history` waits until the
-    /// returned `Notify` is notified.
+    /// The next `list_chats`, `send`, `react`, `history` or `listen` waits
+    /// until the returned `Notify` is notified.
     pub fn hold_next_call(&self) -> Rc<Notify> {
         let release = Rc::new(Notify::new());
         *self.hold.borrow_mut() = Some(release.clone());
         release
     }
 
-    /// How many times `list_chats`, `send`, `react` or `history` was called.
+    /// How many times `list_chats`, `send`, `react`, `history` or `listen`
+    /// was called.
     pub fn calls(&self) -> usize {
         self.calls.get()
     }
@@ -213,6 +216,10 @@ impl Provider for FakeProvider {
             Code::NotSupported,
             "This chat service has no typing indicator.",
         ))
+    }
+
+    async fn listen(&self) -> Result<(), ToolError> {
+        self.start_call().await
     }
 
     async fn receive(&self) -> Inbound {

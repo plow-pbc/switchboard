@@ -23,6 +23,7 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 toml = "1"
+toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4"] }
 
 [lints.rust]

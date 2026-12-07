@@ -1,5 +1,5 @@
 //! One switchboard session: the MCP server the agent calls and, for an agent
-//! tool switchboard can wake, the delivery of the session's joined chats'
+//! tool switchboard can wake, the delivery of the folder's joined chats'
 //! messages to it, running side by side until the agent goes away.
 
 use std::path::{Path, PathBuf};
@@ -70,8 +70,8 @@ pub async fn codex(folder: &Path) -> Result<(), String> {
 
 /// The session in `folder`, waking the agent tool `agent` makes. A folder
 /// whose `switchboard.toml` doesn't set up Linq gets the tools but no
-/// listener and no delivery; otherwise the session's first join starts the
-/// Linq listener. Ends once the agent tool closes stdin, or on SIGINT or
+/// listener and no delivery; otherwise a chat saved at startup, or else the
+/// first join, starts the Linq listener. Ends once the agent tool closes stdin, or on SIGINT or
 /// SIGTERM; ending stops the Linq listener and deletes its webhook
 /// subscription.
 async fn serve_folder<A: AgentTool + 'static>(

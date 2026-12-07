@@ -101,10 +101,8 @@ pub async fn stream<S: Provider>(
         for (chat_id, message) in new_messages(tools, &mut newest).await {
             // Delivery's rule, checked now since the chat may have been left
             // while history was read.
-            let joined = tools.joined().borrow();
-            let since_join = joined
-                .get(&chat_id)
-                .is_some_and(|at| instant(&message.sent) >= instant(at));
+            let since = tools.joined().since(&chat_id);
+            let since_join = since.is_some_and(|at| instant(&message.sent) >= instant(&at));
             if message.from == "me" || !since_join {
                 continue;
             }
@@ -142,7 +140,7 @@ async fn new_messages<S: Provider>(
     tools: &Tools<S>,
     newest: &mut HashMap<String, String>,
 ) -> Vec<(String, Message)> {
-    let joined: Vec<String> = tools.joined().borrow().keys().cloned().collect();
+    let joined = tools.joined().saved();
     newest.retain(|chat_id, _| joined.contains(chat_id));
     let mut found = Vec::new();
     for chat_id in joined {

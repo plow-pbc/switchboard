@@ -90,6 +90,36 @@ async fn a_message_reaches_the_plugin_and_the_tools_show_joins() {
     assert!(!socket.exists(), "the socket is removed on the way out");
 }
 
+#[tokio::test]
+async fn the_tools_answer_while_a_saved_chat_s_listener_starts() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    // The listener a saved chat starts takes a while.
+    let started = service.hold_next_call();
+    let path = crate::config_file();
+    fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let tools = Rc::new(Tools::new("linq", service, Config::load(&path).unwrap()));
+    let socket = new_socket();
+    let claude = PluginSocket::listen(socket.clone()).unwrap();
+    let plugin = Plugin::new(&socket);
+    let (mut agent, input, output) = connect();
+
+    let session = run(tools.clone(), claude, input, output);
+    let agent_and_chat = async {
+        let listed = agent.request("tools/list", json!({})).await;
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(tools.service().calls(), 1, "still starting");
+        started.notify_one();
+        tools.service().push("chat-123", from_them("msg-1"));
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains("msg-1"), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+        drop(agent);
+    };
+    let (ran, ()) = tokio::join!(session, agent_and_chat);
+    assert_eq!(ran, Ok(()));
+}
+
 /// An agent tool that never takes a wake and keeps the params of each tool
 /// call it sees.
 struct Watcher {
@@ -267,9 +297,90 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
-    assert_eq!(config, "[linq]\n", "the join is not saved");
+    assert_eq!(
+        config, "[linq]\njoined = [\"chat-123\"]\n",
+        "the join is saved"
+    );
     assert!(!home.join("ran").exists(), "the Linq CLI never ran");
     assert!(!home.join(".switchboard").exists(), "no wake");
+}
+
+#[test]
+fn bare_mcp_with_a_saved_chat_never_listens() {
+    // The stand-in for the Linq CLI and for npx, which runs the Board CLI.
+    let script = "#!/bin/sh\ntouch \"$HOME/ran\"\nsleep 5\n";
+    for provider in ["linq", "board"] {
+        let (home, path) = linq_home(&format!("saved-{provider}-bare"), script);
+        fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
+        let saved = format!("[{provider}]\njoined = [\"chat-123\"]\n");
+        fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
+        let (mut child, mut stdout) = start_switchboard(&home, None, &path);
+
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let tools = &request(&mut child, &mut stdout, list)["result"]["tools"];
+        assert_eq!(tools.as_array().unwrap().len(), 6, "{provider}");
+
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success(), "{provider}");
+        assert!(!home.join("ran").exists(), "{provider}");
+    }
+}
+
+#[tokio::test]
+async fn two_sessions_in_a_board_folder_each_receive_a_post_with_no_join() {
+    // A stand-in for npx, which runs the Board CLI: its `tail` gives where
+    // it starts, then a post a second later.
+    let script = r#"#!/bin/sh
+echo "$*" >> "$HOME/runs"
+case "$*" in
+*whoami*) echo '{"actor":"user-123+bot"}';;
+*tail*) echo '{"cursor":"cursor-0","type":"channel.created","message":null}'
+  sleep 1
+  printf '{"cursor":"cursor-1","type":"message.posted","message":{"id":"msg-1","channel":"room","text":"hi","re":null,"replyTo":null,"createdAt":"%s","by":{"actor":"user-456"},"author":{"handle":"user-456"},"attachments":[]}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sleep 5;;
+*read*) echo '{"threads":[]}';;
+*channels*) echo '{"channels":[]}';;
+*) exit 1;;
+esac
+"#;
+    let (home, path) = linq_home("board-two", script);
+    fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
+    let saved = "[board]\njoined = [\"room\"]\n";
+    fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
+
+    // Each through a shell of its own, so each has its own plugin socket.
+    let sessions: Vec<_> = (0..2)
+        .map(|_| {
+            let mut child = Command::new("sh")
+                .args(["-c", "\"$0\" mcp claude; exit $?"])
+                .arg(env!("CARGO_BIN_EXE_switchboard"))
+                .current_dir(home.join("project"))
+                .env("HOME", &home)
+                .env("PATH", &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            (child, stdout)
+        })
+        .collect();
+    for (mut child, mut stdout) in sessions {
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        assert!(request(&mut child, &mut stdout, list)["result"]["tools"].is_array());
+        let plugin = Plugin::new(&socket_path(&home, "claude", child.id()));
+        let wake = plugin.next().await;
+        let text = wake["text"].as_str().unwrap();
+        assert!(
+            text.contains(" chat_id=\"room\" message_id=\"msg-1\" "),
+            "{text}"
+        );
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+    let runs = fs::read_to_string(home.join("runs")).unwrap();
+    assert_eq!(runs.matches("tail --last 1").count(), 2, "{runs}");
 }
 
 #[test]

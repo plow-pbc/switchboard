@@ -145,9 +145,9 @@ async fn a_stale_socket_file_is_replaced() {
 async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
-    let joined = Joined::default();
-    let at = "2026-12-04T18:00:00Z".to_owned();
-    joined.borrow_mut().insert("chat-123".to_owned(), at);
+    let path = crate::config_file();
+    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let joined = Joined::new(&path, "linq", "2026-12-04T18:00:00Z");
     let socket = new_socket();
     let agent = PluginSocket::listen(socket.clone()).unwrap();
     let mut delivery = Delivery::new("linq", &service, &joined, &agent);

@@ -1,5 +1,5 @@
 //! The `linq` chat service: the REST client for actions and reads, and, from
-//! the session's first join, a source of new messages: the session's own
+//! a saved chat or the first join, a source of new messages: the session's own
 //! webhook subscription when `switchboard.toml` sets a `webhook_url` and its
 //! port is free or asks for a quick tunnel, otherwise the CLI's webhook
 //! listener.
@@ -759,13 +759,14 @@ mod tests {
             let result = tools.call(tool, &arguments).await.unwrap();
             assert!(result.is_ok(), "{tool}: {result:?}");
         }
-        assert_eq!(runs(), "", "no join, no listener");
-
-        // Sending joins, as does joining another chat.
         let sent = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
         assert!(tools.call("send", &sent).await.unwrap().is_ok());
-        let chat = json!({"provider": "linq", "chat_id": "chat-456"});
-        assert!(tools.call("join", &chat).await.unwrap().is_ok());
+        assert_eq!(runs(), "", "no join, no listener");
+
+        for chat_id in ["chat-123", "chat-456"] {
+            let chat = json!({"provider": "linq", "chat_id": chat_id});
+            assert!(tools.call("join", &chat).await.unwrap().is_ok());
+        }
         assert_eq!(runs().lines().count(), 1, "started once");
         // What was sent while it started is caught up at once.
         let received = tokio::time::timeout(CATCH_UP_EVERY / 5, tools.service().receive());
@@ -782,7 +783,36 @@ mod tests {
         let error = tools.call("join", &chat).await.unwrap().unwrap_err();
 
         assert_eq!(error.code, Code::OperationFailed);
-        assert!(tools.joined().borrow().is_empty());
+        assert!(tools.joined().saved().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_saved_chat_s_listener_that_cant_start_starts_on_the_next_join() {
+        let api = fake_api(StatusCode::OK).await;
+        let rest = format!(
+            "[ -e failed ] || {{ touch failed; exit 1; }}\necho started >> runs\n{LISTENING}\nsleep 5"
+        );
+        let (service, folder) = idle_service("listen-again", &api.url, &rest);
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+        let tools = Tools::new("linq", service, Config::load(&path).unwrap());
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", tools.service(), tools.joined(), &agent);
+        let join = async {
+            while !folder.join("failed").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+            tools.call("join", &chat).await.unwrap().unwrap();
+        };
+
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, async {
+            tokio::join!(delivery.run(), join);
+        });
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        let runs = std::fs::read_to_string(folder.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "started by the join");
     }
 
     #[tokio::test]
@@ -887,16 +917,17 @@ mod tests {
     async fn a_message_the_listener_never_forwards_is_caught_up_once() {
         let api = fake_api(StatusCode::OK).await;
         let listen = format!("{LISTENING}\nsleep 5");
-        let (service, _) = service("periodic-catch-up", &api.url, &listen).await;
-        let joined = Joined::default();
+        let (service, folder) = service("periodic-catch-up", &api.url, &listen).await;
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[linq]\n").unwrap();
+        let joined = Joined::new(&path, "linq", "2026-12-04T18:00:00Z");
         let agent = Agent::default();
         let mut delivery = Delivery::new("linq", &service, &joined, &agent);
         // Joined after delivery's startup catch-ups: msg-456, already in the
         // chat's history, stands for a message the listener never forwards.
         let join = async {
             tokio::time::sleep(CATCH_UP_EVERY / 5).await;
-            let at = "2026-12-04T18:00:00Z".to_owned();
-            joined.borrow_mut().insert("chat-123".to_owned(), at);
+            joined.join("chat-123", "2026-12-04T18:00:00Z").unwrap();
         };
 
         let three_catch_ups = CATCH_UP_EVERY * 3 + CATCH_UP_EVERY / 2;
@@ -912,6 +943,43 @@ mod tests {
         let seen = api.seen.lock().unwrap();
         let chat_lists = seen.iter().filter(|r| r.path.starts_with("/v3/chats?"));
         assert_eq!(chat_lists.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_saved_chat_listens_and_catches_up_from_its_start() {
+        // msg-456, sent at 18:02:11, is in the chat's history and also comes
+        // live; the agent's own msg-457 is in the history too.
+        let event = json!({
+            "event_type": "message.received",
+            "data": {
+                "id": "msg-456",
+                "chat": {"id": "chat-123"},
+                "sender_handle": {"handle": "+15555550100"},
+                "parts": [{"type": "text", "value": "hello"}],
+                "sent_at": "2026-12-04T18:02:11Z",
+            },
+        });
+        let forward =
+            format!("touch listened\n{LISTENING}\ncurl -s --data-binary '{event}' \"$4\"\nsleep 5");
+        // Started before msg-456, as if it came while the listener started.
+        let api = fake_api(StatusCode::OK).await;
+        let (service, folder) = idle_service("saved-chat", &api.url, &forward);
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+        let joined = Joined::new(&path, "linq", "2026-12-04T18:02:00Z");
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, delivery.run());
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        assert!(folder.join("listened").exists());
+        let delivered = agent.0.borrow();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(delivered[0].contains("message_id=\"msg-456\""));
+        let seen = api.seen.lock().unwrap();
+        let history = "/v3/chats/chat-123/messages";
+        assert!(seen.iter().any(|r| r.path.starts_with(history)));
     }
 
     #[tokio::test]
@@ -992,13 +1060,13 @@ mod tests {
     #[tokio::test]
     async fn only_a_signed_delivery_wakes_a_joined_session() {
         let api = fake_api(StatusCode::OK).await;
-        let (service, _, port) = webhook_service("signed", &api.url, URL);
+        let (service, folder, port) = webhook_service("signed", &api.url, URL);
         let other = std::net::TcpListener::bind(("127.0.0.1", port));
         assert!(other.is_err(), "nothing else can take the port first");
         service.listen().await.unwrap();
-        let joined = Joined::default();
-        let at = "2026-12-05T09:00:00Z".to_owned();
-        joined.borrow_mut().insert("chat-123".to_owned(), at);
+        let path = folder.join(config::FILE_NAME);
+        let joined = Joined::new(&path, "linq", "2026-12-05T09:00:00Z");
+        joined.join("chat-123", "2026-12-05T09:00:00Z").unwrap();
         let agent = Agent::default();
         let mut delivery = Delivery::new("linq", &service, &joined, &agent);
 
@@ -1179,6 +1247,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_joins_and_the_startup_restore_start_one_tunnel() {
+        let api = fake_api(StatusCode::OK).await;
+        let (service, folder) =
+            tunnel_service("tunnel-once", &api.url, &format!("{TUNNEL_UP}\nsleep 5"));
+        let path = folder.join(config::FILE_NAME);
+        let saved = "[linq]\nlistener = \"tunnel\"\njoined = [\"chat-1\"]\n";
+        std::fs::write(&path, saved).unwrap();
+        let tools = Tools::new("linq", service, Config::load(&path).unwrap());
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", tools.service(), tools.joined(), &agent);
+        let join = async |chat_id: &str| {
+            let chat = json!({"provider": "linq", "chat_id": chat_id});
+            tools.call("join", &chat).await.unwrap().unwrap();
+        };
+
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, async {
+            tokio::join!(
+                delivery.run(),
+                join("chat-2"),
+                join("chat-3"),
+                join("chat-4")
+            );
+        });
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        assert_eq!(tunnel_runs(&folder).len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_join_without_cloudflared_says_to_install_it() {
         let api = fake_api(StatusCode::OK).await;
         let (mut service, folder) = tunnel_service("no-cloudflared", &api.url, "");
@@ -1193,7 +1290,7 @@ mod tests {
         assert!(error.message.contains("cloudflared"), "{error:?}");
         let next = error.next.unwrap();
         assert!(next.contains("Install cloudflared"), "{next}");
-        assert!(tools.joined().borrow().is_empty());
+        assert!(tools.joined().saved().is_empty());
         assert!(!folder.join("runs").exists(), "no relay");
     }
 
