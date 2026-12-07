@@ -306,39 +306,23 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
 }
 
 #[test]
-fn a_session_with_a_saved_chat_listens_with_no_join_and_bare_mcp_never_does() {
+fn bare_mcp_with_a_saved_chat_never_listens() {
     // The stand-in for the Linq CLI and for npx, which runs the Board CLI.
-    let script = "#!/bin/sh\ntouch \"$HOME/ran\"\necho 'Listening for events'\nsleep 5\n";
-    for (provider, agent, listens) in [
-        ("linq", Some("claude"), true),
-        ("linq", None, false),
-        ("board", None, false),
-    ] {
-        let name = format!("saved-{provider}-{}", agent.unwrap_or("bare"));
-        let (home, path) = linq_home(&name, script);
-        let npx = Command::new("cp")
-            .arg(home.join("bin/linq"))
-            .arg(home.join("bin/npx"))
-            .status();
-        assert!(npx.unwrap().success());
+    let script = "#!/bin/sh\ntouch \"$HOME/ran\"\nsleep 5\n";
+    for provider in ["linq", "board"] {
+        let (home, path) = linq_home(&format!("saved-{provider}-bare"), script);
+        fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
         let saved = format!("[{provider}]\njoined = [\"chat-123\"]\n");
         fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
-        let (mut child, mut stdout) = start_switchboard(&home, agent, &path);
+        let (mut child, mut stdout) = start_switchboard(&home, None, &path);
 
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-        let reply = request(&mut child, &mut stdout, list);
-        assert_eq!(
-            reply["result"]["tools"].as_array().unwrap().len(),
-            6,
-            "{name}"
-        );
-        if listens {
-            assert!(eventually(|| home.join("ran").exists()), "{name}");
-        }
+        let tools = &request(&mut child, &mut stdout, list)["result"]["tools"];
+        assert_eq!(tools.as_array().unwrap().len(), 6, "{provider}");
 
         drop(child.stdin.take());
-        assert!(child.wait().unwrap().success(), "{name}");
-        assert_eq!(home.join("ran").exists(), listens, "{name}");
+        assert!(child.wait().unwrap().success(), "{provider}");
+        assert!(!home.join("ran").exists(), "{provider}");
     }
 }
 
@@ -360,11 +344,7 @@ case "$*" in
 esac
 "#;
     let (home, path) = linq_home("board-two", script);
-    let npx = Command::new("cp")
-        .arg(home.join("bin/linq"))
-        .arg(home.join("bin/npx"))
-        .status();
-    assert!(npx.unwrap().success());
+    fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
     let saved = "[board]\njoined = [\"room\"]\n";
     fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
 

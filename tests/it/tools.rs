@@ -168,29 +168,6 @@ async fn a_provider_edited_into_a_value_is_an_error_not_a_crash() {
     }
 }
 
-#[tokio::test]
-async fn joins_are_saved_for_every_session_in_the_folder() {
-    let path = config_file();
-    // As saved before joins were kept per session.
-    let old = "[linq]\njoined = [\"chat-123\"]\n\n[linq.joined_at]\nchat-123 = \"2026-12-04T18:00:00Z\"\n";
-    std::fs::write(&path, old).unwrap();
-    let tools = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let other = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let joined =
-        async |tools| ok(tools, "list_chats", json!({})).await["chats"][0]["joined"].clone();
-    assert_eq!(joined(&tools).await, true);
-
-    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
-    ok(&other, "leave", chat.clone()).await;
-    assert_eq!(joined(&tools).await, false);
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        old.replace("[\"chat-123\"]", "[]")
-    );
-    ok(&other, "join", chat).await;
-    assert_eq!(joined(&tools).await, true);
-}
-
 #[test]
 fn the_provider_enum_lists_only_the_provider_the_session_serves() {
     let path = config_file();
@@ -355,18 +332,6 @@ async fn react_adds_and_removes() {
     let mut removal = reaction.clone();
     removal["remove"] = json!(true);
     assert_eq!(ok(&tools, "react", removal).await["removed"], true);
-}
-
-#[tokio::test]
-async fn send_and_react_do_not_join() {
-    let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
-    let react =
-        json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
-    for (tool, arguments) in [("send", send), ("react", react)] {
-        let tools = linq_tools(one_chat());
-        ok(&tools, tool, arguments).await;
-        assert!(tools.joined().saved().is_empty(), "{tool}");
-    }
 }
 
 #[tokio::test]

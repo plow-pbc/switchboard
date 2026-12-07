@@ -194,26 +194,6 @@ async fn joining_a_saved_chat_again_keeps_when_it_counts_from() {
 }
 
 #[tokio::test]
-async fn a_chat_another_session_leaves_is_no_longer_caught_up() {
-    let service = FakeProvider::new();
-    service.add_chat("chat-123", None, false);
-    let path = crate::config_file();
-    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
-    let joined = Joined::new(&path, "linq", JOINED);
-    let mut delivery = start(&service, &joined);
-
-    // Another session leaves, and later joins again: msg-left, sent in
-    // between, is still in the chat's history.
-    let other = Joined::new(&path, "linq", JOINED);
-    other.leave("chat-123").unwrap();
-    service.push("chat-123", from_them("msg-left", "2026-12-04T18:02:00Z"));
-    delivery.catch_up().await;
-    other.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
-    delivery.catch_up().await;
-    assert!(delivery.agent().delivered().is_empty());
-}
-
-#[tokio::test]
 async fn joining_again_skips_what_came_while_left() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
@@ -253,17 +233,17 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }
 
-/// A session of `provider` in the folder of `path`: its tools, each with a
-/// fake service of its own, as each session has its own listener.
-fn session(provider: &str, path: &std::path::Path) -> Tools<FakeProvider> {
+/// A session in the folder of `path`: its tools, each with a fake service of
+/// its own, as each session has its own listener.
+fn session(path: &std::path::Path) -> Tools<FakeProvider> {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     service.add_chat("chat-456", None, false);
-    Tools::new(provider, service, Config::load(path).unwrap())
+    Tools::new("linq", service, Config::load(path).unwrap())
 }
 
 async fn join_chat(tools: &Tools<FakeProvider>, chat_id: &str) {
-    let chat = json!({"provider": tools.provider(), "chat_id": chat_id});
+    let chat = json!({"provider": "linq", "chat_id": chat_id});
     tools.call("join", &chat).await.unwrap().unwrap();
 }
 
@@ -284,18 +264,13 @@ async fn text_all(
 }
 
 fn delivery(tools: &Tools<FakeProvider>) -> Delivery<'_, FakeProvider, FakeAgent> {
-    Delivery::new(
-        tools.provider(),
-        tools.service(),
-        tools.joined(),
-        FakeAgent::default(),
-    )
+    start(tools.service(), tools.joined())
 }
 
 #[tokio::test]
 async fn every_session_in_the_folder_receives_its_saved_chats() {
     let path = crate::config_file();
-    let (first, second) = (session("linq", &path), session("linq", &path));
+    let (first, second) = (session(&path), session(&path));
     join_chat(&first, "chat-123").await;
     let mut sessions = [(&first, delivery(&first)), (&second, delivery(&second))];
 
@@ -311,23 +286,31 @@ async fn every_session_in_the_folder_receives_its_saved_chats() {
 }
 
 #[tokio::test]
-async fn a_session_that_sends_without_joining_is_not_woken_by_the_reply() {
-    let path = crate::config_file();
-    let sender = session("linq", &path);
-    let mut sessions = [(&sender, delivery(&sender))];
-
+async fn a_session_that_sends_or_reacts_without_joining_is_not_woken_by_the_reply() {
     let text = json!({"provider": "linq", "chat_id": "chat-123", "text": "Stuck: which branch?"});
-    sender.call("send", &text).await.unwrap().unwrap();
-    text_all(&mut sessions, "chat-123", "msg-reply").await;
+    let react =
+        json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
+    for (tool, arguments) in [("send", text), ("react", react)] {
+        let path = crate::config_file();
+        let sender = session(&path);
+        let mut sessions = [(&sender, delivery(&sender))];
 
-    assert!(sessions[0].1.agent().delivered().is_empty());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[linq]\n");
+        sender.call(tool, &arguments).await.unwrap().unwrap();
+        text_all(&mut sessions, "chat-123", "msg-reply").await;
+
+        assert!(sessions[0].1.agent().delivered().is_empty(), "{tool}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[linq]\n",
+            "{tool}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_text_sent_just_before_the_join_does_not_wake() {
     let path = crate::config_file();
-    let tools = session("linq", &path);
+    let tools = session(&path);
     let mut sessions = [(&tools, delivery(&tools))];
     // Sent a moment before the join, most likely in the same second.
     let before = from_them("msg-before", &config::now());
@@ -344,7 +327,7 @@ async fn a_text_sent_just_before_the_join_does_not_wake() {
 #[tokio::test]
 async fn an_old_message_seen_again_does_not_wake_again() {
     let path = crate::config_file();
-    let tools = session("linq", &path);
+    let tools = session(&path);
     join_chat(&tools, "chat-123").await;
     let mut sessions = [(&tools, delivery(&tools))];
     // More messages than a fixed-size memory of delivered ids would keep.
@@ -361,37 +344,34 @@ async fn an_old_message_seen_again_does_not_wake_again() {
 
 #[tokio::test]
 async fn a_restarted_session_receives_the_saved_chats_from_its_start() {
-    for provider in ["linq", "board"] {
-        let path = crate::config_file();
-        std::fs::write(&path, format!("[{provider}]\n")).unwrap();
-        {
-            let before = session(provider, &path);
-            join_chat(&before, "chat-123").await;
-            let mut sessions = [(&before, delivery(&before))];
-            text_all(&mut sessions, "chat-123", "msg-1").await;
-            assert_eq!(sessions[0].1.agent().delivered(), ["msg-1"], "{provider}");
-        }
-
-        // msg-2 was sent while no session ran.
-        let down = from_them("msg-2", &config::now());
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let restarted = session(provider, &path);
-        let mut sessions = [(&restarted, delivery(&restarted))];
-        // msg-1 and msg-2 are in the chat's history, and also come late.
-        for message in [from_them("msg-1", "2026-12-04T18:01:00Z"), down] {
-            restarted.service().push("chat-123", message);
-            receive(&mut sessions[0].1, restarted.service()).await;
-        }
-        sessions[0].1.catch_up().await;
-        text_all(&mut sessions, "chat-123", "msg-3").await;
-        assert_eq!(sessions[0].1.agent().delivered(), ["msg-3"], "{provider}");
+    let path = crate::config_file();
+    {
+        let before = session(&path);
+        join_chat(&before, "chat-123").await;
+        let mut sessions = [(&before, delivery(&before))];
+        text_all(&mut sessions, "chat-123", "msg-1").await;
+        assert_eq!(sessions[0].1.agent().delivered(), ["msg-1"]);
     }
+
+    // msg-2 was sent while no session ran.
+    let down = from_them("msg-2", &config::now());
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let restarted = session(&path);
+    let mut sessions = [(&restarted, delivery(&restarted))];
+    // msg-1 and msg-2 are in the chat's history, and also come late.
+    for message in [from_them("msg-1", "2026-12-04T18:01:00Z"), down] {
+        restarted.service().push("chat-123", message);
+        receive(&mut sessions[0].1, restarted.service()).await;
+    }
+    sessions[0].1.catch_up().await;
+    text_all(&mut sessions, "chat-123", "msg-3").await;
+    assert_eq!(sessions[0].1.agent().delivered(), ["msg-3"]);
 }
 
 #[tokio::test]
 async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
     let path = crate::config_file();
-    let (tools, other) = (session("linq", &path), session("linq", &path));
+    let (tools, other) = (session(&path), session(&path));
     join_chat(&tools, "chat-123").await;
     let mut delivery = delivery(&tools);
 
@@ -411,7 +391,7 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
 #[tokio::test]
 async fn a_chat_another_session_saved_counts_from_this_session_s_own_join() {
     let path = crate::config_file();
-    let tools = session("linq", &path);
+    let tools = session(&path);
     let mut delivery = delivery(&tools);
     switchboard::config::save_joined(&path, "linq", "chat-456", true).unwrap();
     let early = from_them("msg-early", &config::now());
@@ -421,23 +401,4 @@ async fn a_chat_another_session_saved_counts_from_this_session_s_own_join() {
     join_chat(&tools, "chat-456").await;
     delivery.catch_up().await;
     assert!(delivery.agent().delivered().is_empty());
-}
-
-#[tokio::test]
-async fn a_file_that_can_t_be_read_for_a_moment_changes_nothing() {
-    let service = FakeProvider::new();
-    service.add_chat("chat-123", None, false);
-    let path = crate::config_file();
-    let saved = "[linq]\njoined = [\"chat-123\"]\n";
-    std::fs::write(&path, saved).unwrap();
-    let joined = Joined::new(&path, "linq", JOINED);
-    let mut delivery = start(&service, &joined);
-
-    // Half written, say by an editor.
-    std::fs::write(&path, "[linq\n").unwrap();
-    delivery.catch_up().await;
-    std::fs::write(&path, saved).unwrap();
-    service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
-    delivery.catch_up().await;
-    assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }

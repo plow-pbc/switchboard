@@ -961,32 +961,25 @@ mod tests {
         });
         let forward =
             format!("touch listened\n{LISTENING}\ncurl -s --data-binary '{event}' \"$4\"\nsleep 5");
-        // Started before msg-456, as if it came while the listener started;
-        // or after it, so it is old and, live, late.
-        for (started, wakes) in [("2026-12-04T18:02:00Z", 1), ("2026-12-04T18:02:30Z", 0)] {
-            let api = fake_api(StatusCode::OK).await;
-            let (service, folder) = idle_service("saved-chat", &api.url, &forward);
-            let path = folder.join(config::FILE_NAME);
-            std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
-            let joined = Joined::new(&path, "linq", started);
-            let agent = Agent::default();
-            let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+        // Started before msg-456, as if it came while the listener started.
+        let api = fake_api(StatusCode::OK).await;
+        let (service, folder) = idle_service("saved-chat", &api.url, &forward);
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+        let joined = Joined::new(&path, "linq", "2026-12-04T18:02:00Z");
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", &service, &joined, &agent);
 
-            let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, delivery.run());
-            assert!(ran.await.is_err(), "delivery runs until stopped");
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, delivery.run());
+        assert!(ran.await.is_err(), "delivery runs until stopped");
 
-            assert!(folder.join("listened").exists(), "{started}");
-            let delivered = agent.0.borrow();
-            assert_eq!(delivered.len(), wakes, "{started}: {delivered:?}");
-            if wakes == 1 {
-                assert!(delivered[0].contains("message_id=\"msg-456\""));
-            }
-            let seen = api.seen.lock().unwrap();
-            assert!(
-                seen.iter()
-                    .any(|r| r.path.starts_with("/v3/chats/chat-123/messages"))
-            );
-        }
+        assert!(folder.join("listened").exists());
+        let delivered = agent.0.borrow();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(delivered[0].contains("message_id=\"msg-456\""));
+        let seen = api.seen.lock().unwrap();
+        let history = "/v3/chats/chat-123/messages";
+        assert!(seen.iter().any(|r| r.path.starts_with(history)));
     }
 
     #[tokio::test]

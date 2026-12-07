@@ -16,8 +16,9 @@
 //! folder has joined, which `join` and `leave` keep up to date and every
 //! session in the folder receives. Anything else inside a table is ignored.
 
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
@@ -80,15 +81,16 @@ impl Config {
 }
 
 /// The chats saved as joined in the `[provider]` table of the file at
-/// `path`; `None` if the file can't be read.
-pub fn joined(path: &Path, provider: &str) -> Option<Vec<String>> {
-    let table = read(path).ok()?;
+/// `path`. A file that can't be read has none, and says why.
+pub fn joined(path: &Path, provider: &str) -> Vec<String> {
+    let table = read(path).unwrap_or_else(|error| {
+        eprintln!("switchboard: no saved chats: {error}");
+        toml::Table::new()
+    });
     let list = table.get(provider).and_then(|table| table.get("joined"));
     let ids = list.and_then(|list| list.as_array()).into_iter().flatten();
-    Some(
-        ids.filter_map(|id| id.as_str().map(str::to_owned))
-            .collect(),
-    )
+    ids.filter_map(|id| id.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Add `chat_id` to the chats saved as joined on `provider`, or with `join`
@@ -131,10 +133,18 @@ pub fn save_joined(
         chats.push(chat_id);
     }
     chats.fmt();
-    // The file may hold a secret, so the new one keeps its permissions.
+    // The file may hold a secret: the new one is private to the user until
+    // written, then takes the old one's permissions.
     let temp = state.join("switchboard.toml.tmp");
     let permissions = fs::metadata(path).map_err(|e| failed(&e))?.permissions();
-    let written = fs::write(&temp, file.to_string())
+    let _ = fs::remove_file(&temp);
+    let new = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp);
+    let written = new
+        .and_then(|mut new| new.write_all(file.to_string().as_bytes()))
         .and_then(|()| fs::set_permissions(&temp, permissions))
         .and_then(|()| fs::rename(&temp, path));
     written.map_err(|e| failed(&e))
@@ -208,7 +218,7 @@ pub(crate) mod tests {
         let path = config_file("old-chats", old);
         let config = Config::load(&path).unwrap();
         assert_eq!(config.providers(), ["linq"]);
-        assert_eq!(joined(&path, "linq").unwrap(), ["chat-123"]);
+        assert_eq!(joined(&path, "linq"), ["chat-123"]);
     }
 
     #[test]
@@ -265,6 +275,10 @@ pub(crate) mod tests {
                    [linq.joined_at]\nchat-1 = \"2026-12-04T18:00:00Z\"\n";
         let path = config_file("keep", old);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Left by a save that was cut short.
+        let state = path.with_file_name(STATE);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("switchboard.toml.tmp"), "stale").unwrap();
 
         save_joined(&path, "linq", "chat-123", true).unwrap();
         save_joined(&path, "linq", "chat-456", true).unwrap();
@@ -272,7 +286,7 @@ pub(crate) mod tests {
 
         let new = old.replace("webhook\n", "webhook\njoined = [\"chat-456\"]\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), new);
-        assert_eq!(joined(&path, "linq").unwrap(), ["chat-456"]);
+        assert_eq!(joined(&path, "linq"), ["chat-456"]);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let folder = fs::read_dir(path.parent().unwrap()).unwrap();
@@ -296,7 +310,7 @@ pub(crate) mod tests {
         for writer in writers.collect::<Vec<_>>() {
             writer.join().unwrap();
         }
-        assert_eq!(joined(&path, "linq").unwrap().len(), 40);
+        assert_eq!(joined(&path, "linq").len(), 40);
     }
 
     #[test]

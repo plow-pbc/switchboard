@@ -32,9 +32,7 @@ pub struct Joined {
 
 impl Joined {
     pub fn new(path: &Path, provider: &str, started: &str) -> Joined {
-        let saved = config::joined(path, provider)
-            .unwrap_or_default()
-            .into_iter();
+        let saved = config::joined(path, provider).into_iter();
         let since = saved.map(|id| (id, started.to_owned())).collect();
         Joined {
             path: path.to_owned(),
@@ -45,14 +43,10 @@ impl Joined {
     }
 
     /// The saved chats, read afresh, so another session's join or leave
-    /// counts at once. Chats no longer saved are no longer caught up. A file
-    /// that can't be read, such as one being edited, changes nothing.
+    /// counts at once. Chats no longer saved are no longer caught up.
     pub fn saved(&self) -> Vec<String> {
-        let mut since = self.since.borrow_mut();
-        let Some(saved) = config::joined(&self.path, &self.provider) else {
-            return since.keys().cloned().collect();
-        };
-        since.retain(|id, _| saved.contains(id));
+        let saved = config::joined(&self.path, &self.provider);
+        self.since.borrow_mut().retain(|id, _| saved.contains(id));
         saved
     }
 
