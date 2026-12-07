@@ -51,12 +51,8 @@ async fn call(agent: &mut Agent, name: &str, chat_id: &str) {
 async fn a_new_message_from_someone_else_in_a_joined_chat_is_an_event() {
     with_server(Mode::Bare, two_chats(), async |mut agent, tools| {
         open_stream(&mut agent, "s").await;
-        call(&mut agent, "join", "chat-123").await;
         let joined = "2026-12-04T18:00:00Z";
-        tools
-            .joined()
-            .borrow_mut()
-            .insert("chat-123".into(), joined.into());
+        tools.joined().join("chat-123", joined).unwrap();
         // Later in the second of the join: as text it sorts earlier, as a
         // time it isn't.
         let sent = joined.replace('Z', ".5Z");
@@ -152,6 +148,32 @@ async fn one_stream_at_a_time_until_it_is_cancelled() {
         );
     })
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_folder_s_saved_chats_are_polled_without_a_join() {
+    let path = config_file();
+    std::fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let tools = Rc::new(Tools::new(
+        "linq",
+        two_chats(),
+        Config::load(&path).unwrap(),
+    ));
+    let (mut agent, input, output) = connect();
+    tokio::select! {
+        served = serve(input, output, tools.clone(), Mode::Bare, |_, _| {}) => panic!("{served:?}"),
+        () = async {
+            open_stream(&mut agent, "s").await;
+            // chat-456 is joined in another session in the folder.
+            switchboard::config::save_joined(&path, "linq", "chat-456", true).unwrap();
+            for chat_id in ["chat-123", "chat-456"] {
+                let sent = "2999-01-01T00:00:00Z".into();
+                tools.service().push(chat_id, Message { sent, ..message(chat_id, "hi") });
+                let event = next(&mut agent, "s").await;
+                assert_eq!(event["params"]["data"]["chat_id"], chat_id, "{event}");
+            }
+        } => {}
+    }
 }
 
 #[tokio::test]

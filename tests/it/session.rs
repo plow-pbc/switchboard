@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use switchboard::agent::AgentTool;
 use switchboard::agent::plugin::{PluginSocket, socket_path};
 use switchboard::config::{self, Config};
+use switchboard::error::{Code, ToolError};
 use switchboard::mcp::POLLING_INSTRUCTIONS;
 use switchboard::provider::Message;
 use switchboard::session::run;
@@ -88,6 +89,44 @@ async fn a_message_reaches_the_plugin_and_the_tools_show_joins() {
     let (ran, ()) = tokio::join!(session, agent_and_chat);
     assert_eq!(ran, Ok(()));
     assert!(!socket.exists(), "the socket is removed on the way out");
+}
+
+#[tokio::test]
+async fn the_tools_answer_while_the_listener_starts_and_a_join_after_it_fails_works() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    // The listener a saved chat starts takes a while, then fails.
+    let started = service.hold_next_call();
+    service.fail_next_call(ToolError::new(Code::OperationFailed, "Signed out."));
+    let path = crate::config_file();
+    fs::write(&path, "[linq]\njoined = [\"chat-123\"]\n").unwrap();
+    let tools = Rc::new(Tools::new("linq", service, Config::load(&path).unwrap()));
+    let socket = new_socket();
+    let claude = PluginSocket::listen(socket.clone()).unwrap();
+    let plugin = Plugin::new(&socket);
+    let (mut agent, input, output) = connect();
+
+    let session = run(tools.clone(), claude, input, output);
+    let agent_and_chat = async {
+        let listed = agent.request("tools/list", json!({})).await;
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(tools.service().calls(), 1, "still starting");
+        started.notify_one();
+        // The catch-up's history read comes once the start has failed.
+        while tools.service().calls() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let chat_123 = json!({"provider": "linq", "chat_id": "chat-123"});
+        call(&mut agent, "join", chat_123).await;
+
+        tools.service().push("chat-123", from_them("msg-1"));
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains("msg-1"), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+        drop(agent);
+    };
+    let (ran, ()) = tokio::join!(session, agent_and_chat);
+    assert_eq!(ran, Ok(()));
 }
 
 /// An agent tool that never takes a wake and keeps the params of each tool
@@ -267,9 +306,50 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
-    assert_eq!(config, "[linq]\n", "the join is not saved");
+    assert_eq!(
+        config, "[linq]\njoined = [\"chat-123\"]\n",
+        "the join is saved"
+    );
     assert!(!home.join("ran").exists(), "the Linq CLI never ran");
     assert!(!home.join(".switchboard").exists(), "no wake");
+}
+
+#[test]
+fn a_session_with_a_saved_chat_listens_with_no_join_and_bare_mcp_never_does() {
+    // The stand-in for the Linq CLI and for npx, which runs the Board CLI.
+    let script = "#!/bin/sh\ntouch \"$HOME/ran\"\necho 'Listening for events'\nsleep 5\n";
+    for (provider, agent, listens) in [
+        ("linq", Some("claude"), true),
+        ("linq", None, false),
+        ("board", Some("claude"), true),
+        ("board", None, false),
+    ] {
+        let name = format!("saved-{provider}-{}", agent.unwrap_or("bare"));
+        let (home, path) = linq_home(&name, script);
+        let npx = Command::new("cp")
+            .arg(home.join("bin/linq"))
+            .arg(home.join("bin/npx"))
+            .status();
+        assert!(npx.unwrap().success());
+        let saved = format!("[{provider}]\njoined = [\"chat-123\"]\n");
+        fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
+        let (mut child, mut stdout) = start_switchboard(&home, agent, &path);
+
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let reply = request(&mut child, &mut stdout, list);
+        assert_eq!(
+            reply["result"]["tools"].as_array().unwrap().len(),
+            6,
+            "{name}"
+        );
+        if listens {
+            assert!(eventually(|| home.join("ran").exists()), "{name}");
+        }
+
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success(), "{name}");
+        assert_eq!(home.join("ran").exists(), listens, "{name}");
+    }
 }
 
 #[test]

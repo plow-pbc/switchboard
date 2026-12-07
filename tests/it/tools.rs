@@ -156,28 +156,26 @@ async fn join_and_leave_are_idempotent() {
 }
 
 #[tokio::test]
-async fn joins_belong_to_the_session_and_old_saved_chats_are_ignored() {
+async fn joins_are_saved_for_every_session_in_the_folder() {
     let path = config_file();
+    // As saved before joins were kept per session.
     let old = "[linq]\njoined = [\"chat-123\"]\n\n[linq.joined_at]\nchat-123 = \"2026-12-04T18:00:00Z\"\n";
     std::fs::write(&path, old).unwrap();
     let tools = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let listed = ok(&tools, "list_chats", json!({})).await;
-    assert_eq!(listed["chats"][0]["joined"], false);
+    let other = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
+    let joined =
+        async |tools| ok(tools, "list_chats", json!({})).await["chats"][0]["joined"].clone();
+    assert_eq!(joined(&tools).await, true);
 
     let chat = json!({"provider": "linq", "chat_id": "chat-123"});
-    ok(&tools, "join", chat.clone()).await;
-    let listed = ok(&tools, "list_chats", json!({})).await;
-    assert_eq!(listed["chats"][0]["joined"], true);
-    ok(&tools, "leave", chat).await;
-
+    ok(&other, "leave", chat.clone()).await;
+    assert_eq!(joined(&tools).await, false);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        old,
-        "not rewritten"
+        old.replace("[\"chat-123\"]", "[]")
     );
-    let other = Tools::new("linq", one_chat(), Config::load(&path).unwrap());
-    let listed = ok(&other, "list_chats", json!({})).await;
-    assert_eq!(listed["chats"][0]["joined"], false);
+    ok(&other, "join", chat).await;
+    assert_eq!(joined(&tools).await, true);
 }
 
 #[test]
@@ -347,15 +345,14 @@ async fn react_adds_and_removes() {
 }
 
 #[tokio::test]
-async fn send_and_react_join_the_chat_for_this_session() {
+async fn send_and_react_do_not_join() {
     let send = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
     let react =
         json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
     for (tool, arguments) in [("send", send), ("react", react)] {
         let tools = linq_tools(one_chat());
         ok(&tools, tool, arguments).await;
-        let joined = tools.joined().borrow();
-        assert_eq!(joined.keys().collect::<Vec<_>>(), ["chat-123"], "{tool}");
+        assert!(tools.joined().saved().is_empty(), "{tool}");
     }
 }
 

@@ -799,4 +799,62 @@ esac",
 
         assert_eq!(received.await, Ok(Inbound::CatchUp));
     }
+
+    /// An agent tool that takes every wake and keeps it.
+    #[derive(Default)]
+    struct Agent(std::cell::RefCell<Vec<String>>);
+
+    impl crate::agent::AgentTool for Agent {
+        async fn deliver(&self, wake: &str) -> bool {
+            self.0.borrow_mut().push(wake.to_owned());
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_saved_channel_listens_and_catches_up_from_its_start() {
+        // The session starts at 18:02. Before then: msg-1, a thread's root.
+        // While it started: msg-2, that thread's latest reply, which also
+        // comes live; and msg-3, a new thread.
+        let at = |time: &str| format!("2026-12-04T18:{time}Z");
+        let thread = |root: String, replies: usize, last: String| {
+            format!(r#"{{"message":{root},"replies":{replies},"last":{last}}}"#)
+        };
+        let reply = posted("msg-2", "user-456", &at("02:11"));
+        let threads = [
+            thread(posted("msg-1", "user-456", &at("00:00")), 1, reply.clone()),
+            thread(posted("msg-3", "user-456", &at("02:20")), 0, "null".into()),
+        ];
+        let newest = event(
+            "cursor-0",
+            "message.posted",
+            &posted("msg-0", "user-456", &at("00:00")),
+        );
+        let rest = format!(
+            "case \"$*\" in\n\
+             *tail*) echo '{newest}'; echo '{}'; sleep 5;;\n\
+             *'read room '*) echo '{{\"threads\":[{}]}}';;\n\
+             *) exit 1;;\nesac",
+            event("cursor-2", "message.posted", &reply),
+            threads.join(","),
+        );
+        let (service, folder) = fake_board("board-saved", &rest);
+        let path = folder.join(config::FILE_NAME);
+        std::fs::write(&path, "[board]\njoined = [\"room\"]\n").unwrap();
+        let joined = crate::tools::Joined::new(&path, "board", &at("02:00"));
+        let agent = Agent::default();
+        let mut delivery = crate::delivery::Delivery::new("board", &service, &joined, &agent);
+
+        let ran = tokio::time::timeout(Duration::from_secs(2), delivery.run());
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        let wakes = agent.0.borrow();
+        let ids: Vec<_> = wakes
+            .iter()
+            .map(|wake| wake.split('"').nth(5).unwrap())
+            .collect();
+        assert_eq!(ids, ["msg-2", "msg-3"], "{wakes:?}");
+        let args = std::fs::read_to_string(folder.join("args")).unwrap();
+        assert!(args.contains("tail --last 1 --json"), "{args}");
+    }
 }
