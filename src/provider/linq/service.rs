@@ -1254,6 +1254,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_joins_and_the_startup_restore_start_one_tunnel() {
+        let api = fake_api(StatusCode::OK).await;
+        let (service, folder) =
+            tunnel_service("tunnel-once", &api.url, &format!("{TUNNEL_UP}\nsleep 5"));
+        let path = folder.join(config::FILE_NAME);
+        let saved = "[linq]\nlistener = \"tunnel\"\njoined = [\"chat-1\"]\n";
+        std::fs::write(&path, saved).unwrap();
+        let tools = Tools::new("linq", service, Config::load(&path).unwrap());
+        let agent = Agent::default();
+        let mut delivery = Delivery::new("linq", tools.service(), tools.joined(), &agent);
+        let join = async |chat_id: &str| {
+            let chat = json!({"provider": "linq", "chat_id": chat_id});
+            tools.call("join", &chat).await.unwrap().unwrap();
+        };
+
+        let ran = tokio::time::timeout(CATCH_UP_EVERY / 2, async {
+            tokio::join!(
+                delivery.run(),
+                join("chat-2"),
+                join("chat-3"),
+                join("chat-4")
+            );
+        });
+        assert!(ran.await.is_err(), "delivery runs until stopped");
+
+        assert_eq!(tunnel_runs(&folder).len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_join_without_cloudflared_says_to_install_it() {
         let api = fake_api(StatusCode::OK).await;
         let (mut service, folder) = tunnel_service("no-cloudflared", &api.url, "");
