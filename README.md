@@ -255,8 +255,9 @@ Every chat service exposes the same six MCP tools:
 
 `switchboard.toml` turns switchboard on for a folder, picks its single provider
 (`[linq]` or `[board]`), and saves the folder's joined chats (`joined = [...]`).
-Folders without `switchboard.toml` stay idle, and a folder with no joined chats
-runs no listener until a session joins one. Downloaded attachments are saved in
+Folders without `switchboard.toml` stay idle. A session that starts with no
+saved chat runs no listener until it joins one; once running, its listener keeps
+going even after the last chat is left. Downloaded attachments are saved in
 `.switchboard` next to `switchboard.toml`.
 
 ## Known limits
@@ -269,8 +270,10 @@ runs no listener until a session joins one. Downloaded attachments are saved in
   message (a session that started with no saved chat receives once it joins
   or restarts). Only messages sent after a session started (or joined) arrive as
   new turns—nothing replays from downtime (use `history` for messages sent in
-  between). While running, catch-up on reconnect and every two minutes reads
-  the latest ~50 messages per joined chat.
+  between). While running, a catch-up reads the latest ~50 messages per joined
+  chat: on Linq when the listener starts or reconnects and every two minutes, on
+  Board when its `tail` starts (Board lists each thread's first message and
+  latest reply only).
 - **Agent-tool quirks.** Any process run by your user can access the Claude
   Code / Pi plugin socket, and reloading a plugin mid-delivery can show a
   message twice. Codex registration is user-wide, and multiple Codex sessions
