@@ -273,7 +273,9 @@ going even after the last chat is left. Downloaded attachments are saved in
   Other sessions in the folder get every tool but no messages, and are told
   so. Once the receiving session exits, the next session started receives; one
   already running doesn't take over. A receiving session that started with no
-  saved chat receives once it joins. Only messages sent after a session started (or joined) arrive as
+  saved chat receives once it joins. A tool that starts the server only to
+  check it (such as `claude mcp list`) holds the lock while it runs, so a
+  session started at that instant doesn't receive. Only messages sent after a session started (or joined) arrive as
   new turns—nothing replays from downtime (use `history` for messages sent in
   between). While running, a catch-up reads the latest ~50 messages per joined
   chat: on Linq when the listener starts or reconnects and every two minutes, on
