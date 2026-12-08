@@ -17,7 +17,7 @@
 //! folder has joined, which `join` and `leave` keep up to date and every
 //! session in the folder receives. Anything else inside a table is ignored.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -95,10 +95,9 @@ pub fn joined(path: &Path, provider: &str) -> Vec<String> {
 }
 
 /// Add `chat_id` to the chats saved as joined on `provider`, or with `join`
-/// false remove it, keeping the rest of the file and its comments. Each
-/// session in the folder may save at the same moment, so each reads and
-/// replaces the file under a lock on a file in the folder's `.switchboard`,
-/// which the rename leaves in place.
+/// false remove it, keeping the rest of the file and its comments. The file
+/// is replaced whole, by a rename, so it is never seen half-written; two
+/// processes saving at the same moment may lose one's change.
 pub fn save_joined(
     path: &Path,
     provider: &str,
@@ -111,8 +110,6 @@ pub fn save_joined(
     };
     let state = path.with_file_name(STATE);
     fs::create_dir_all(&state).map_err(|e| failed(&e))?;
-    let lock = File::create(state.join("joins.lock")).map_err(|e| failed(&e))?;
-    lock.lock().map_err(|e| failed(&e))?;
     let text = fs::read_to_string(path).map_err(|e| failed(&e))?;
     // Not the parser's message, which may quote a secret in the file.
     let mut file: DocumentMut = text.parse().map_err(|_| failed(&"it isn't valid TOML"))?;
@@ -135,8 +132,9 @@ pub fn save_joined(
     }
     chats.fmt();
     // The file may hold a secret: the new one is private to the user until
-    // written, then takes the old one's permissions.
-    let temp = state.join("switchboard.toml.tmp");
+    // written, then takes the old one's permissions. Named for this process,
+    // so another never writes it; one left by a process with this id goes.
+    let temp = state.join(format!("switchboard.toml.{}.tmp", std::process::id()));
     let permissions = fs::metadata(path).map_err(|e| failed(&e))?.permissions();
     let _ = fs::remove_file(&temp);
     let new = OpenOptions::new()
@@ -279,7 +277,8 @@ pub(crate) mod tests {
         // Left by a save that was cut short.
         let state = path.with_file_name(STATE);
         fs::create_dir_all(&state).unwrap();
-        fs::write(state.join("switchboard.toml.tmp"), "stale").unwrap();
+        let temp = format!("switchboard.toml.{}.tmp", std::process::id());
+        fs::write(state.join(temp), "stale").unwrap();
 
         save_joined(&path, "linq", "chat-123", true).unwrap();
         save_joined(&path, "linq", "chat-456", true).unwrap();
@@ -294,24 +293,6 @@ pub(crate) mod tests {
         let mut names: Vec<_> = folder.map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, [".switchboard", FILE_NAME], "nothing new beside it");
-    }
-
-    #[test]
-    fn writers_at_the_same_moment_keep_every_change() {
-        let path = config_file("writers", "[linq]\n");
-        let writers = (0..4).map(|writer| {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                for chat in 0..10 {
-                    let chat_id = format!("chat-{writer}-{chat}");
-                    save_joined(&path, "linq", &chat_id, true).unwrap();
-                }
-            })
-        });
-        for writer in writers.collect::<Vec<_>>() {
-            writer.join().unwrap();
-        }
-        assert_eq!(joined(&path, "linq").len(), 40);
     }
 
     #[test]
