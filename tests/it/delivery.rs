@@ -309,18 +309,18 @@ async fn a_session_that_sends_or_reacts_without_joining_is_not_woken_by_the_repl
 
 #[tokio::test]
 async fn a_text_sent_just_before_the_join_does_not_wake() {
-    // Whether another session in the folder saved the chat after this one
-    // started: either way the chat counts from this session's own join.
+    // Whether another session in the folder joined first: either way the
+    // chat counts from the first join, after the text.
     for saved_elsewhere in [false, true] {
         let path = crate::config_file();
         let tools = session(&path);
         let mut sessions = [(&tools, delivery(&tools))];
-        if saved_elsewhere {
-            switchboard::config::save_joined(&path, "linq", "chat-123", true).unwrap();
-        }
         // Sent a moment before the join, most likely in the same second.
         let before = from_them("msg-before", &config::now());
         tokio::time::sleep(Duration::from_millis(10)).await;
+        if saved_elsewhere {
+            switchboard::config::save_joined(&path, "linq", "chat-123", true).unwrap();
+        }
         join_chat(&tools, "chat-123").await;
 
         let (_, delivery) = &mut sessions[0];
@@ -398,4 +398,24 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
 
     delivery.catch_up().await;
     assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
+async fn the_receiving_session_catches_up_a_chat_another_session_joined() {
+    let path = crate::config_file();
+    let (receiving, other) = (session(&path), session(&path));
+    let mut delivery = delivery(&receiving);
+    let early = from_them("msg-early", &config::now());
+    receiving.service().push("chat-123", early);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    join_chat(&other, "chat-123").await;
+
+    // Sent while the receiving session's listener was down: only its
+    // history has it.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let missed = from_them("msg-missed", &config::now());
+    receiving.service().push("chat-123", missed);
+    delivery.catch_up().await;
+    delivery.catch_up().await;
+    assert_eq!(delivery.agent().delivered(), ["msg-missed"]);
 }

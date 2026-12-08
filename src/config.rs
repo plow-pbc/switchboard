@@ -191,6 +191,13 @@ pub fn now() -> String {
         .expect("a UTC time formats as RFC 3339")
 }
 
+/// When the file at `path` last changed, in the form `now` gives; `None` if
+/// that can't be read.
+pub fn modified(path: &Path) -> Option<String> {
+    let at = fs::metadata(path).and_then(|file| file.modified()).ok()?;
+    OffsetDateTime::from(at).format(&Rfc3339).ok()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;

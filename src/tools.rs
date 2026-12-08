@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::config::{self, Config};
 use crate::error::{Code, ToolError};
-use crate::provider::{Attachment, Message, Page, Provider};
+use crate::provider::{Attachment, Message, Page, Provider, instant};
 
 /// The most items one page of a list may ask for.
 const MAX_LIMIT: usize = 100;
@@ -22,11 +22,9 @@ const HISTORY_LIMIT: usize = 20;
 pub struct Joined {
     path: PathBuf,
     provider: String,
-    /// When this session started, which chats saved since, by another
-    /// session, count from.
+    /// When this session started, which the chats saved then count from.
     started: String,
-    /// The chats this session catches up, by when each counts from: those
-    /// saved when it started, and those it joined.
+    /// The saved chats, each caught up, by when each counts from.
     since: RefCell<BTreeMap<String, String>>,
 }
 
@@ -43,32 +41,37 @@ impl Joined {
     }
 
     /// The saved chats, read afresh, so another session's join or leave
-    /// counts at once. Chats no longer saved are no longer caught up.
+    /// counts at once. Chats no longer saved are no longer caught up; one
+    /// another session saved counts from when the file last changed, no
+    /// earlier than that join, so nothing from before it comes.
     pub fn saved(&self) -> Vec<String> {
         let saved = config::joined(&self.path, &self.provider);
-        self.since.borrow_mut().retain(|id, _| saved.contains(id));
+        let mut since = self.since.borrow_mut();
+        since.retain(|id, _| saved.contains(id));
+        for id in &saved {
+            if !since.contains_key(id) {
+                let changed = config::modified(&self.path);
+                let changed = changed.filter(|at| instant(at) > instant(&self.started));
+                since.insert(id.clone(), changed.unwrap_or_else(|| self.started.clone()));
+            }
+        }
         saved
     }
 
     /// When a chat's messages count from; `None` for a chat not saved.
     pub fn since(&self, chat_id: &str) -> Option<String> {
-        if !self.saved().iter().any(|id| id == chat_id) {
-            return None;
-        }
-        let since = self.since.borrow().get(chat_id).cloned();
-        Some(since.unwrap_or_else(|| self.started.clone()))
+        self.saved();
+        self.since.borrow().get(chat_id).cloned()
     }
 
-    /// The chats still saved in the file that this session started with or
-    /// joined itself; a chat another session saved is delivered as it
-    /// arrives but not caught up.
+    /// Every chat saved in the file.
     pub fn to_catch_up(&self) -> Vec<String> {
         self.saved();
         self.since.borrow().keys().cloned().collect()
     }
 
-    /// Save a join made at `at`, which the chat counts from unless this
-    /// session already catches it up.
+    /// Save a join made at `at`, which the chat counts from unless it is
+    /// saved already.
     pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
         self.saved();
         let since = self.since.borrow().get(chat_id).cloned();
