@@ -267,10 +267,13 @@ going even after the last chat is left. Downloaded attachments are saved in
 - **No security model by design: it runs with your authority.** Anyone who can
   message a joined chat can instruct an agent with access to your machine. Who
   can reach a Linq line is controlled in Linq.
-- **Sessions and restarts.** Every session started in a folder receives its
-  saved chats; two sessions open in the same folder both receive every
-  message (a session that started with no saved chat receives once it joins
-  or restarts). Only messages sent after a session started (or joined) arrive as
+- **Sessions and restarts.** One session per folder receives its saved chats:
+  the first one started that delivers messages (Claude Code, Codex, Pi, ACP or
+  an MCP Events stream) holds `.switchboard/receiver.lock` until it exits.
+  Other sessions in the folder get every tool but no messages, and are told
+  so. Once the receiving session exits, the next session started receives; one
+  already running doesn't take over. A receiving session that started with no
+  saved chat receives once it joins. Only messages sent after a session started (or joined) arrive as
   new turns—nothing replays from downtime (use `history` for messages sent in
   between). While running, a catch-up reads the latest ~50 messages per joined
   chat: on Linq when the listener starts or reconnects and every two minutes, on

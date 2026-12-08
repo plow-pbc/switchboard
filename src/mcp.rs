@@ -25,16 +25,19 @@ use crate::tools::Tools;
 
 /// What the agent is told about switchboard when it connects, when messages
 /// are pushed to it.
-pub const INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). A <switchboard> tag is a message in a joined chat; copy its provider and chat_id. Reply with send; senders never see terminal output (in groups, reply only when addressed). Keep messages brief, like texts. <file path> is a saved attachment; <file error> couldn't download. join saves a chat in switchboard.toml for this folder's sessions; send does not join. Join only chats your instructions or the user name: every session in this folder receives them. To reach someone and get replies (e.g. \"text me if stuck\"), use list_chats, join, then send. Never retry outcome_unknown without checking history first.";
+pub const INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). A <switchboard> tag is a message in a joined chat; copy its provider and chat_id. Reply with send; senders never see terminal output (in groups, reply only when addressed). Keep messages brief, like texts. <file path> is a saved attachment; <file error> couldn't download. join saves a chat in switchboard.toml for this folder's sessions; send does not join. Join only chats your instructions or the user name: a join is saved for the whole folder. To reach someone and get replies (e.g. \"text me if stuck\"), use list_chats, join, then send. Never retry outcome_unknown without checking history first.";
 
 /// What the agent is told when nothing is pushed and it polls instead.
-pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). Messages aren't pushed here. Find a chat with list_chats, send, and poll replies with history using after (your last message_id); join saves a chat in switchboard.toml if you want this folder to track it. Join only chats your instructions or the user name: every session in this folder receives them. Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
+pub const POLLING_INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). Messages aren't pushed here. Find a chat with list_chats, send, and poll replies with history using after (your last message_id); join saves a chat in switchboard.toml if you want this folder to track it. Join only chats your instructions or the user name: a join is saved for the whole folder. Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
 
 /// What a 2026-07-28 client is told: its client may wake it with events.
-pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). join saves a chat in switchboard.toml so this folder's sessions receive its events (send does not join); reply with send. Join only chats your instructions or the user name: every session in this folder receives them. A message.received event gives only ids for a new message in a joined chat: find its message_id via history (without after), paging next_cursor if needed. Without events, poll with history using after (your last message_id). Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
+pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat channels (\"linq\" = iMessage, \"board\" = Vercel Board). join saves a chat in switchboard.toml so this folder's sessions receive its events (send does not join); reply with send. Join only chats your instructions or the user name: a join is saved for the whole folder. A message.received event gives only ids for a new message in a joined chat: find its message_id via history (without after), paging next_cursor if needed. Without events, poll with history using after (your last message_id). Keep messages brief, like texts. Never retry outcome_unknown without checking history first.";
 
 /// Added to bare mode's instructions for Board, whose `history` without
 /// `after` sums up threads and which has no `message.received`.
+/// Added to `INSTRUCTIONS` in a session that doesn't receive.
+const ELSEWHERE_INSTRUCTIONS: &str = "Another switchboard session in this folder receives its chats' messages, so none arrive in this session: read them with history.";
+
 pub const BOARD_INSTRUCTIONS: &str = "On Board, history without after shows each thread's first message and latest reply; with after it lists every message since, replies included. Board sends no polling events.";
 
 /// The versions with an `initialize` handshake, newest first.
@@ -253,6 +256,9 @@ impl<S: Provider> Server<S> {
             .find(|version| Some(*version) == asked)
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         let instructions = match self.mode {
+            Mode::Agent if self.tools.received_elsewhere() => {
+                &format!("{INSTRUCTIONS} {ELSEWHERE_INSTRUCTIONS}")
+            }
             Mode::Agent => INSTRUCTIONS,
             Mode::Bare => &self.bare_instructions(POLLING_INSTRUCTIONS),
         };

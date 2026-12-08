@@ -2,6 +2,8 @@
 //! tool switchboard can wake, the delivery of the folder's joined chats'
 //! messages to it, running side by side until the agent goes away.
 
+use std::fs::{self, File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -30,6 +32,19 @@ const BOARD: &str = "board";
 
 /// The folder, next to the config, holding downloaded attachments.
 pub(crate) const STATE: &str = ".switchboard";
+
+/// Take the receiver lock of the folder whose config is at `config`: only
+/// the one process holding it receives the folder's messages, until it
+/// exits. `None` while another process holds it. A lock that can't be made
+/// at all doesn't stop this one receiving.
+pub(crate) fn receiver_lock(config: &Path) -> Option<io::Result<File>> {
+    let state = config.with_file_name(STATE);
+    let file = fs::create_dir_all(&state).and_then(|()| File::create(state.join("receiver.lock")));
+    match file.as_ref().map(File::try_lock) {
+        Ok(Err(TryLockError::WouldBlock)) => None,
+        _ => Some(file),
+    }
+}
 
 /// `switchboard mcp`: the folder's tools, for any MCP client. No listener,
 /// no delivery, no wake: the agent polls with `history`'s `after`, or its
@@ -71,9 +86,10 @@ pub async fn codex(folder: &Path) -> Result<(), String> {
 /// The session in `folder`, waking the agent tool `agent` makes. A folder
 /// whose `switchboard.toml` doesn't set up Linq gets the tools but no
 /// listener and no delivery; otherwise a chat saved at startup, or else the
-/// first join, starts the Linq listener. Ends once the agent tool closes stdin, or on SIGINT or
-/// SIGTERM; ending stops the Linq listener and deletes its webhook
-/// subscription.
+/// first join, starts the Linq listener. Only the session holding the
+/// folder's receiver lock, which it keeps until it ends, listens at all.
+/// Ends once the agent tool closes stdin, or on SIGINT or SIGTERM; ending
+/// stops the Linq listener and deletes its webhook subscription.
 async fn serve_folder<A: AgentTool + 'static>(
     folder: &Path,
     agent: impl FnOnce() -> Result<A, String>,
@@ -81,20 +97,32 @@ async fn serve_folder<A: AgentTool + 'static>(
     let path = folder.join(config::FILE_NAME);
     let config = Config::load(&path)?;
     let (stdin, stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    let receiver = receiver_lock(&path);
+    let receives = receiver.is_some();
     if config.providers().contains(&BOARD) {
-        let service = BoardProvider::new(&path, true)?;
+        let service = BoardProvider::new(&path, receives)?;
         let agent = agent()?;
-        let tools = Rc::new(Tools::new(BOARD, service, config));
+        let tools = Rc::new(Tools::new(BOARD, service, config).receiving_elsewhere(!receives));
         return until_signal(run(tools, agent, stdin, stdout)).await;
     }
     if !config.providers().contains(&PROVIDER) {
         let tools = Rc::new(Tools::new(PROVIDER, NoProvider, config));
         return until_signal(serve_tools(tools, Mode::Agent)).await;
     }
-    let service = LinqProvider::receiving(folder.join(STATE).join("downloads"), &path)?;
+    let service = linq(folder, &path, receives)?;
     let agent = agent()?;
-    let tools = Rc::new(Tools::new(PROVIDER, service, config));
+    let tools = Rc::new(Tools::new(PROVIDER, service, config).receiving_elsewhere(!receives));
     serve_linq(tools, agent, stdin, stdout).await
+}
+
+/// Linq for the folder whose config is at `path`, listening only if it
+/// `receives`.
+pub(crate) fn linq(folder: &Path, path: &Path, receives: bool) -> Result<LinqProvider, String> {
+    let downloads = folder.join(STATE).join("downloads");
+    match receives {
+        true => LinqProvider::receiving(downloads, path),
+        false => LinqProvider::connect(downloads, path),
+    }
 }
 
 /// `run` over Linq until `input` ends or a signal comes, then delete the

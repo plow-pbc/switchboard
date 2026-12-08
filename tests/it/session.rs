@@ -327,7 +327,7 @@ fn bare_mcp_with_a_saved_chat_never_listens() {
 }
 
 #[tokio::test]
-async fn two_sessions_in_a_board_folder_each_receive_a_post_with_no_join() {
+async fn one_session_in_a_folder_receives_until_it_exits_and_the_next_one_started_takes_over() {
     // A stand-in for npx, which runs the Board CLI: its `tail` gives where
     // it starts, then a post a second later.
     let script = r#"#!/bin/sh
@@ -343,31 +343,40 @@ case "$*" in
 *) exit 1;;
 esac
 "#;
-    let (home, path) = linq_home("board-two", script);
+    let (home, path) = linq_home("board-one", script);
     fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
-    let saved = "[board]\njoined = [\"room\"]\n";
-    fs::write(home.join("project").join(config::FILE_NAME), saved).unwrap();
-
+    let project = home.join("project");
+    fs::write(
+        project.join(config::FILE_NAME),
+        "[board]\njoined = [\"room\"]\n",
+    )
+    .unwrap();
     // Each through a shell of its own, so each has its own plugin socket.
-    let sessions: Vec<_> = (0..2)
-        .map(|_| {
-            let mut child = Command::new("sh")
-                .args(["-c", "\"$0\" mcp claude; exit $?"])
-                .arg(env!("CARGO_BIN_EXE_switchboard"))
-                .current_dir(home.join("project"))
-                .env("HOME", &home)
-                .env("PATH", &path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stdout = BufReader::new(child.stdout.take().unwrap());
-            (child, stdout)
-        })
-        .collect();
-    for (mut child, mut stdout) in sessions {
-        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-        assert!(request(&mut child, &mut stdout, list)["result"]["tools"].is_array());
+    // Started once the one before answers, by when it has tried the lock.
+    let start = || {
+        let mut child = Command::new("sh")
+            .args(["-c", "\"$0\" mcp claude; exit $?"])
+            .arg(env!("CARGO_BIN_EXE_switchboard"))
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+        let reply = request(&mut child, &mut stdout, initialize);
+        let instructions = reply["result"]["instructions"].as_str().unwrap().to_owned();
+        (child, stdout, instructions)
+    };
+    let tails = || {
+        fs::read_to_string(home.join("runs"))
+            .unwrap_or_default()
+            .matches("tail")
+            .count()
+    };
+    let receives = async |child: &Child| {
         let plugin = Plugin::new(&socket_path(&home, "claude", child.id()));
         let wake = plugin.next().await;
         let text = wake["text"].as_str().unwrap();
@@ -376,11 +385,44 @@ esac
             "{text}"
         );
         plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+    let elsewhere = "Another switchboard session in this folder receives";
+
+    let (mut first, _, said) = start();
+    assert!(!said.contains(elsewhere), "{said}");
+    let (mut second, mut second_out, said) = start();
+    assert!(said.contains(elsewhere), "{said}");
+    receives(&first).await;
+    // The second's tools work, its join saved, but it never listens.
+    let call = |id: u32, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+    };
+    let listed = request(
+        &mut second,
+        &mut second_out,
+        call(2, "list_chats", json!({})),
+    );
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    let lobby = json!({"provider": "board", "chat_id": "lobby"});
+    let joined = request(&mut second, &mut second_out, call(3, "join", lobby));
+    assert_eq!(joined["result"]["isError"], false, "{joined}");
+    let saved = fs::read_to_string(project.join(config::FILE_NAME)).unwrap();
+    assert!(saved.contains("\"lobby\""), "{saved}");
+    assert_eq!(tails(), 1);
+
+    // Once the first exits, the second still doesn't take over; a session
+    // started after it does.
+    drop(first.stdin.take());
+    assert!(first.wait().unwrap().success());
+    let (third, _, said) = start();
+    assert!(!said.contains(elsewhere), "{said}");
+    receives(&third).await;
+    assert_eq!(tails(), 2);
+    for mut child in [second, third] {
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
     }
-    let runs = fs::read_to_string(home.join("runs")).unwrap();
-    assert_eq!(runs.matches("tail --last 1").count(), 2, "{runs}");
 }
 
 #[test]

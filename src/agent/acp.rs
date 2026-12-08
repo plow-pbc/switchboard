@@ -25,8 +25,7 @@ use crate::config::{self, Config};
 use crate::delivery::Delivery;
 use crate::mcp::{self, Mode};
 use crate::provider::Provider;
-use crate::provider::linq::LinqProvider;
-use crate::session::{PROVIDER, STATE, until_signal};
+use crate::session::{self, PROVIDER, until_signal};
 use crate::tools::Tools;
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -204,8 +203,10 @@ pub async fn session(
     if !config.providers().contains(&PROVIDER) {
         return Err(format!("can't start: {} has no [linq]", config::FILE_NAME));
     }
-    let service = LinqProvider::receiving(folder.join(STATE).join("downloads"), &path)?;
-    let tools = Rc::new(Tools::new(PROVIDER, service, config));
+    let receiver = session::receiver_lock(&path);
+    let receives = receiver.is_some();
+    let service = session::linq(folder, &path, receives)?;
+    let tools = Rc::new(Tools::new(PROVIDER, service, config).receiving_elsewhere(!receives));
     let switchboard =
         std::env::current_exe().map_err(|e| format!("can't find switchboard: {e}"))?;
     let socket = home.join(format!(".switchboard/run/acp-{}.sock", std::process::id()));

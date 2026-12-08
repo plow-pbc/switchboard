@@ -79,6 +79,11 @@ pub async fn stream<S: Provider>(
         error["data"] = json!({"limit": "subscriptions", "max": 1});
         return error;
     }
+    let Some(_receiver) = crate::session::receiver_lock(tools.config().path()) else {
+        let message =
+            "Another switchboard session in this folder receives its messages: poll with history.";
+        return rpc_error(RESOURCE_EXHAUSTED, message);
+    };
     streaming.set(true);
     let _open = Open(streaming);
 

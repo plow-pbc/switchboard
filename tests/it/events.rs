@@ -190,3 +190,21 @@ async fn board_offers_no_events_since_history_cant_poll_after_a_message() {
         } => {}
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn no_stream_while_another_session_in_the_folder_receives() {
+    with_server(Mode::Bare, two_chats(), async |mut agent, tools| {
+        let state = tools.config().path().with_file_name(".switchboard");
+        std::fs::create_dir_all(&state).unwrap();
+        let other = std::fs::File::create(state.join("receiver.lock")).unwrap();
+        other.lock().unwrap();
+        let params = modern(json!({"name": "message.received", "arguments": {}}));
+        let refused = agent.request("events/stream", params).await;
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Another switchboard session"), "{refused}");
+
+        drop(other);
+        open_stream(&mut agent, "s").await;
+    })
+    .await;
+}

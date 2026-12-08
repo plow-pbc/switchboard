@@ -93,6 +93,9 @@ pub struct Tools<S> {
     /// The configured providers, from `switchboard.toml`.
     config: Config,
     joined: Joined,
+    /// Whether another process in the folder receives its messages, so this
+    /// session gets none.
+    elsewhere: bool,
 }
 
 #[derive(Deserialize)]
@@ -170,7 +173,18 @@ impl<S: Provider> Tools<S> {
             service,
             config,
             joined,
+            elsewhere: false,
         }
+    }
+
+    /// The same tools, in a session that gets no messages if `elsewhere`
+    /// another process in the folder receives them.
+    pub fn receiving_elsewhere(self, elsewhere: bool) -> Tools<S> {
+        Tools { elsewhere, ..self }
+    }
+
+    pub fn received_elsewhere(&self) -> bool {
+        self.elsewhere
     }
 
     pub fn provider(&self) -> &str {
