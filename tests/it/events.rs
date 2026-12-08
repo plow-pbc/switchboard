@@ -203,8 +203,11 @@ async fn no_stream_while_another_session_in_the_folder_receives() {
         let message = refused["error"]["message"].as_str().unwrap();
         assert!(message.contains("Another switchboard session"), "{refused}");
 
+        // Refused for good: this session never takes over.
         drop(other);
-        open_stream(&mut agent, "s").await;
+        let params = modern(json!({"name": "message.received", "arguments": {}}));
+        let refused = agent.request("events/stream", params).await;
+        assert_eq!(refused["error"]["code"], -32025, "{refused}");
     })
     .await;
 }

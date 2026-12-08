@@ -2,8 +2,10 @@
 //! each joined chat's history every few seconds, so it needs no listener.
 //! Nothing is replayed: the agent reads what it missed with `history`.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -53,13 +55,19 @@ fn has_service<S: Provider>(tools: &Tools<S>) -> bool {
     tools.provider() != "board" && tools.config().providers().contains(&tools.provider())
 }
 
+/// A session's hold on its folder's receiver lock, tried once and kept for
+/// the session's life: `None` if another process held it.
+pub type Receiver = OnceCell<Option<io::Result<File>>>;
+
 /// Run the push stream that the `events/stream` request `id` opened,
 /// sending its notifications on `replies`, until the server drops it. Only
-/// one stream is open at a time, tracked by `streaming`. Returns only the
-/// error that refuses a stream.
+/// one stream is open at a time, tracked by `streaming`, and only while
+/// this session is the folder's `receiver`. Returns only the error that
+/// refuses a stream.
 pub async fn stream<S: Provider>(
     tools: &Tools<S>,
     streaming: &Cell<bool>,
+    receiver: &Receiver,
     id: &Value,
     params: &Value,
     replies: &UnboundedSender<Value>,
@@ -79,11 +87,15 @@ pub async fn stream<S: Provider>(
         error["data"] = json!({"limit": "subscriptions", "max": 1});
         return error;
     }
-    let Some(_receiver) = crate::session::receiver_lock(tools.config().path()) else {
+    let path = tools.config().path();
+    if receiver
+        .get_or_init(|| crate::session::receiver_lock(path))
+        .is_none()
+    {
         let message =
             "Another switchboard session in this folder receives its messages: poll with history.";
         return rpc_error(RESOURCE_EXHAUSTED, message);
-    };
+    }
     streaming.set(true);
     let _open = Open(streaming);
 

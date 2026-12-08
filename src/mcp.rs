@@ -81,6 +81,8 @@ struct Server<S> {
     saw_request: Box<SawRequest>,
     /// Whether an events stream is open.
     streaming: Cell<bool>,
+    /// The folder's receiver lock, tried when the first stream opens.
+    receiver: events::Receiver,
 }
 
 /// Answer requests from `input` on `output` until `input` ends and every
@@ -100,6 +102,7 @@ pub async fn serve<S: Provider + 'static>(
         mode,
         saw_request: Box::new(saw_request),
         streaming: Cell::new(false),
+        receiver: events::Receiver::new(),
     });
     // The tools are not thread-safe, so every task runs on this thread.
     LocalSet::new()
@@ -228,9 +231,15 @@ impl<S: Provider> Server<S> {
             "events/list" => events::list(&self.tools),
             // A stream returns only when refused.
             "events/stream" => {
-                return Err(
-                    events::stream(&self.tools, &self.streaming, id, params, replies).await,
-                );
+                return Err(events::stream(
+                    &self.tools,
+                    &self.streaming,
+                    &self.receiver,
+                    id,
+                    params,
+                    replies,
+                )
+                .await);
             }
             _ => return Err(unknown_method(method)),
         };
