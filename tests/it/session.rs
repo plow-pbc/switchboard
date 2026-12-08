@@ -297,9 +297,9 @@ fn bare_mcp_serves_the_linq_tools_without_a_listener() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let config = fs::read_to_string(home.join("project").join(config::FILE_NAME)).unwrap();
-    assert_eq!(
-        config, "[linq]\njoined = [\"chat-123\"]\n",
-        "the join is saved"
+    assert!(
+        config.starts_with("[linq]\njoined = [\"chat-123\"]\n\n[linq.joined_at]\nchat-123 = "),
+        "the join is saved: {config}"
     );
     assert!(!home.join("ran").exists(), "the Linq CLI never ran");
     assert!(!home.join(".switchboard").exists(), "no wake");

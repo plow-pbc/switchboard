@@ -51,7 +51,8 @@ async fn call(agent: &mut Agent, name: &str, chat_id: &str) {
 async fn a_new_message_from_someone_else_in_a_joined_chat_is_an_event() {
     with_server(Mode::Bare, two_chats(), async |mut agent, tools| {
         open_stream(&mut agent, "s").await;
-        let joined = "2026-12-04T18:00:00Z";
+        // After the session started, which no chat counts from before.
+        let joined = "2099-12-04T18:00:00Z";
         tools.joined().join("chat-123", joined).unwrap();
         // Later in the second of the join: as text it sorts earlier, as a
         // time it isn't.
@@ -165,7 +166,7 @@ async fn the_folder_s_saved_chats_are_polled_without_a_join() {
         () = async {
             open_stream(&mut agent, "s").await;
             // chat-456 is joined in another session in the folder.
-            switchboard::config::save_joined(&path, "linq", "chat-456", true).unwrap();
+            switchboard::config::save_joined(&path, "linq", "chat-456", Some(&switchboard::config::now())).unwrap();
             for chat_id in ["chat-123", "chat-456"] {
                 let sent = "2999-01-01T00:00:00Z".into();
                 tools.service().push(chat_id, Message { sent, ..message(chat_id, "hi") });

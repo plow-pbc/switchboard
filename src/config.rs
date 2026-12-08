@@ -14,8 +14,9 @@
 //! ```
 //!
 //! Each table may also hold `joined = ["chat-123", …]`: the chats the
-//! folder has joined, which `join` and `leave` keep up to date and every
-//! session in the folder receives. Anything else inside a table is ignored.
+//! folder has joined, which `join` and `leave` keep up to date, with when
+//! each was joined in `[linq.joined_at]` (or `[board.joined_at]`). Anything
+//! else inside a table is ignored.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -82,20 +83,25 @@ impl Config {
 }
 
 /// The chats saved as joined in the `[provider]` table of the file at
-/// `path`. A file that can't be read has none, and says why.
-pub fn joined(path: &Path, provider: &str) -> Vec<String> {
+/// `path`, each with when it was joined if that is saved (in
+/// `[provider.joined_at]`). A file that can't be read has none, and says why.
+pub fn joined(path: &Path, provider: &str) -> Vec<(String, Option<String>)> {
     let table = read(path).unwrap_or_else(|error| {
         eprintln!("switchboard: no saved chats: {error}");
         toml::Table::new()
     });
-    let list = table.get(provider).and_then(|table| table.get("joined"));
+    let provider = table.get(provider);
+    let list = provider.and_then(|table| table.get("joined"));
+    let times = provider.and_then(|table| table.get("joined_at"));
     let ids = list.and_then(|list| list.as_array()).into_iter().flatten();
-    ids.filter_map(|id| id.as_str().map(str::to_owned))
-        .collect()
+    let at = |id: &str| times?.get(id)?.as_str().map(str::to_owned);
+    let ids = ids.filter_map(|id| id.as_str());
+    ids.map(|id| (id.to_owned(), at(id))).collect()
 }
 
-/// Add `chat_id` to the chats saved as joined on `provider`, or with `join`
-/// false remove it, keeping the rest of the file and its comments. Each
+/// Add `chat_id` to the chats saved as joined on `provider`, joined at
+/// `joined_at`, or with `None` remove it, keeping the rest of the file and
+/// its comments. A chat saved already keeps its time. Each
 /// session in the folder may save at the same moment, so each reads and
 /// replaces the file under a lock on a file in the folder's `.switchboard`,
 /// which the rename leaves in place.
@@ -103,7 +109,7 @@ pub fn save_joined(
     path: &Path,
     provider: &str,
     chat_id: &str,
-    join: bool,
+    joined_at: Option<&str>,
 ) -> Result<(), ToolError> {
     let failed = |error: &dyn std::fmt::Display| {
         let message = format!("Couldn't save the chat in {}: {error}.", path.display());
@@ -126,14 +132,22 @@ pub fn save_joined(
     let Some(chats) = joined.as_array_mut() else {
         return Err(failed(&format!("[{provider}] joined isn't a list")));
     };
-    if chats.iter().any(|id| id.as_str() == Some(chat_id)) == join {
+    if chats.iter().any(|id| id.as_str() == Some(chat_id)) == joined_at.is_some() {
         return Ok(());
     }
     chats.retain(|id| id.as_str() != Some(chat_id));
-    if join {
-        chats.push(chat_id);
-    }
+    chats.extend(joined_at.map(|_| chat_id));
     chats.fmt();
+    let times = match joined_at {
+        Some(_) => Some(table.entry("joined_at").or_insert(toml_edit::table())),
+        None => table.get_mut("joined_at"),
+    };
+    match (times.and_then(|times| times.as_table_like_mut()), joined_at) {
+        (Some(times), Some(at)) => drop(times.insert(chat_id, value(at))),
+        (Some(times), None) => drop(times.remove(chat_id)),
+        (None, Some(_)) => return Err(failed(&format!("[{provider}.joined_at] isn't a table"))),
+        (None, None) => {}
+    }
     // The file may hold a secret: the new one is private to the user until
     // written, then takes the old one's permissions.
     let temp = state.join("switchboard.toml.tmp");
@@ -191,13 +205,6 @@ pub fn now() -> String {
         .expect("a UTC time formats as RFC 3339")
 }
 
-/// When the file at `path` last changed, in the form `now` gives; `None` if
-/// that can't be read.
-pub fn modified(path: &Path) -> Option<String> {
-    let at = fs::metadata(path).and_then(|file| file.modified()).ok()?;
-    OffsetDateTime::from(at).format(&Rfc3339).ok()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
@@ -226,7 +233,8 @@ pub(crate) mod tests {
         let path = config_file("old-chats", old);
         let config = Config::load(&path).unwrap();
         assert_eq!(config.providers(), ["linq"]);
-        assert_eq!(joined(&path, "linq"), ["chat-123"]);
+        let at = Some("2026-12-04T18:00:00Z".to_owned());
+        assert_eq!(joined(&path, "linq"), [("chat-123".to_owned(), at)]);
     }
 
     #[test]
@@ -288,13 +296,19 @@ pub(crate) mod tests {
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("switchboard.toml.tmp"), "stale").unwrap();
 
-        save_joined(&path, "linq", "chat-123", true).unwrap();
-        save_joined(&path, "linq", "chat-456", true).unwrap();
-        save_joined(&path, "linq", "chat-123", false).unwrap();
+        let at = "2026-12-05T09:00:00Z";
+        save_joined(&path, "linq", "chat-123", Some(at)).unwrap();
+        save_joined(&path, "linq", "chat-456", Some(at)).unwrap();
+        save_joined(&path, "linq", "chat-456", Some("2026-12-06T09:00:00Z")).unwrap();
+        save_joined(&path, "linq", "chat-123", None).unwrap();
 
         let new = old.replace("webhook\n", "webhook\njoined = [\"chat-456\"]\n");
+        let new = format!("{new}chat-456 = \"{at}\"\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), new);
-        assert_eq!(joined(&path, "linq"), ["chat-456"]);
+        assert_eq!(
+            joined(&path, "linq"),
+            [("chat-456".to_owned(), Some(at.to_owned()))]
+        );
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let folder = fs::read_dir(path.parent().unwrap()).unwrap();
@@ -311,7 +325,7 @@ pub(crate) mod tests {
             std::thread::spawn(move || {
                 for chat in 0..10 {
                     let chat_id = format!("chat-{writer}-{chat}");
-                    save_joined(&path, "linq", &chat_id, true).unwrap();
+                    save_joined(&path, "linq", &chat_id, Some(&now())).unwrap();
                 }
             })
         });

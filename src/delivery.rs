@@ -75,7 +75,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// messages that arrived while the listener was starting, or missed by
     /// it, or late.
     pub async fn catch_up(&mut self) {
-        for chat_id in self.joined.to_catch_up() {
+        for chat_id in self.joined.saved() {
             let page = Page {
                 limit: CATCH_UP_PAGE,
                 cursor: None,

@@ -282,7 +282,8 @@ async fn every_session_in_the_folder_receives_its_saved_chats() {
     let delivered = sessions.map(|(_, delivery)| delivery.agent().delivered());
     assert_eq!(delivered, [["msg-1", "msg-2"], ["msg-1", "msg-2"]]);
     let config = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(config, "[linq]\njoined = [\"chat-123\", \"chat-456\"]\n");
+    let saved = "[linq]\njoined = [\"chat-123\", \"chat-456\"]\n\n[linq.joined_at]\n";
+    assert!(config.starts_with(saved), "{config}");
 }
 
 #[tokio::test]
@@ -319,7 +320,8 @@ async fn a_text_sent_just_before_the_join_does_not_wake() {
         let before = from_them("msg-before", &config::now());
         tokio::time::sleep(Duration::from_millis(10)).await;
         if saved_elsewhere {
-            switchboard::config::save_joined(&path, "linq", "chat-123", true).unwrap();
+            switchboard::config::save_joined(&path, "linq", "chat-123", Some(&config::now()))
+                .unwrap();
         }
         join_chat(&tools, "chat-123").await;
 
@@ -415,6 +417,9 @@ async fn the_receiving_session_catches_up_a_chat_another_session_joined() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     let missed = from_them("msg-missed", &config::now());
     receiving.service().push("chat-123", missed);
+    // A later join of another chat leaves the first chat's time alone.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    join_chat(&other, "chat-456").await;
     delivery.catch_up().await;
     delivery.catch_up().await;
     assert_eq!(delivery.agent().delivered(), ["msg-missed"]);

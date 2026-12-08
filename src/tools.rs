@@ -1,7 +1,5 @@
 //! The six tools the agent calls, the same for every chat service.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -18,73 +16,46 @@ const LIST_CHATS_LIMIT: usize = 50;
 const HISTORY_LIMIT: usize = 20;
 
 /// The chats the folder has joined, saved in its `switchboard.toml` for
-/// every session there, and when each counts from in this session.
+/// every session there with when each was joined, read afresh each time so
+/// another session's join or leave counts at once.
 pub struct Joined {
     path: PathBuf,
     provider: String,
-    /// When this session started, which the chats saved then count from.
+    /// When this session started: no chat counts from earlier.
     started: String,
-    /// The saved chats, each caught up, by when each counts from.
-    since: RefCell<BTreeMap<String, String>>,
 }
 
 impl Joined {
     pub fn new(path: &Path, provider: &str, started: &str) -> Joined {
-        let saved = config::joined(path, provider).into_iter();
-        let since = saved.map(|id| (id, started.to_owned())).collect();
         Joined {
             path: path.to_owned(),
             provider: provider.to_owned(),
             started: started.to_owned(),
-            since: RefCell::new(since),
         }
     }
 
-    /// The saved chats, read afresh, so another session's join or leave
-    /// counts at once. Chats no longer saved are no longer caught up; one
-    /// another session saved counts from when the file last changed, no
-    /// earlier than that join, so nothing from before it comes.
     pub fn saved(&self) -> Vec<String> {
-        let saved = config::joined(&self.path, &self.provider);
-        let mut since = self.since.borrow_mut();
-        since.retain(|id, _| saved.contains(id));
-        for id in &saved {
-            if !since.contains_key(id) {
-                let changed = config::modified(&self.path);
-                let changed = changed.filter(|at| instant(at) > instant(&self.started));
-                since.insert(id.clone(), changed.unwrap_or_else(|| self.started.clone()));
-            }
-        }
-        saved
+        let saved = config::joined(&self.path, &self.provider).into_iter();
+        saved.map(|(id, _)| id).collect()
     }
 
-    /// When a chat's messages count from; `None` for a chat not saved.
+    /// When a chat's messages count from: its join, or this session's start
+    /// if later or the join's time isn't saved; `None` for a chat not saved.
     pub fn since(&self, chat_id: &str) -> Option<String> {
-        self.saved();
-        self.since.borrow().get(chat_id).cloned()
-    }
-
-    /// Every chat saved in the file.
-    pub fn to_catch_up(&self) -> Vec<String> {
-        self.saved();
-        self.since.borrow().keys().cloned().collect()
+        let saved = config::joined(&self.path, &self.provider);
+        let (_, at) = saved.into_iter().find(|(id, _)| id == chat_id)?;
+        let at = at.filter(|at| instant(at) > instant(&self.started));
+        Some(at.unwrap_or_else(|| self.started.clone()))
     }
 
     /// Save a join made at `at`, which the chat counts from unless it is
     /// saved already.
     pub fn join(&self, chat_id: &str, at: &str) -> Result<(), ToolError> {
-        self.saved();
-        let since = self.since.borrow().get(chat_id).cloned();
-        let since = since.unwrap_or_else(|| at.to_owned());
-        config::save_joined(&self.path, &self.provider, chat_id, true)?;
-        self.since.borrow_mut().insert(chat_id.to_owned(), since);
-        Ok(())
+        config::save_joined(&self.path, &self.provider, chat_id, Some(at))
     }
 
     pub fn leave(&self, chat_id: &str) -> Result<(), ToolError> {
-        config::save_joined(&self.path, &self.provider, chat_id, false)?;
-        self.since.borrow_mut().remove(chat_id);
-        Ok(())
+        config::save_joined(&self.path, &self.provider, chat_id, None)
     }
 }
 
