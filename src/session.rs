@@ -46,7 +46,7 @@ pub async fn bare(folder: &Path) -> Result<(), String> {
         let tools = Rc::new(Tools::new(PROVIDER, NoProvider, config));
         return until_signal(serve_tools(tools, Mode::Bare)).await;
     }
-    let service = LinqProvider::connect(folder.join(STATE).join("downloads"))?;
+    let service = LinqProvider::connect(folder.join(STATE).join("downloads"), &path)?;
     let tools = Rc::new(Tools::new(PROVIDER, service, config));
     until_signal(serve_tools(tools, Mode::Bare)).await
 }

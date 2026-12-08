@@ -26,6 +26,8 @@ pub struct Listener {
     messages: mpsc::UnboundedReceiver<Received>,
     /// The Linq CLI, run again to delete the subscription.
     program: String,
+    /// The Linq CLI profile it runs with, if not the current one.
+    profile: Option<String>,
     /// The subscription's id, once the CLI has said it.
     subscription: Option<String>,
 }
@@ -34,7 +36,7 @@ impl Listener {
     /// Start receiving on a free local port and start `program` (the Linq
     /// CLI, `linq`) forwarding to it. Returns once the CLI says its webhook
     /// subscription is live, so nothing sent after that is missed.
-    pub async fn start(program: &str) -> io::Result<Listener> {
+    pub async fn start(program: &str, profile: Option<&str>) -> io::Result<Listener> {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let forward_to = format!("http://{}", socket.local_addr()?);
 
@@ -43,6 +45,7 @@ impl Listener {
         // `shown` lets through are passed on.
         let mut child = tokio::process::Command::new(program)
             .args(["webhooks", "listen", "--forward-to", &forward_to])
+            .args(profile.into_iter().flat_map(|name| ["--profile", name]))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -61,6 +64,7 @@ impl Listener {
             server,
             messages,
             program: program.to_string(),
+            profile: profile.map(str::to_owned),
             subscription: None,
         };
 
@@ -119,9 +123,9 @@ fn notice(line: &str) -> Option<&'static str> {
     .map(|(_, notice)| notice)
 }
 
-/// Deletes subscription `$2` with the Linq CLI `$1`, showing a fixed line
-/// instead of the CLI's output if that fails.
-const DELETE: &str = "\"$1\" webhooks delete \"$2\" >/dev/null 2>&1 || \
+/// Deletes subscription `$2` with the Linq CLI `$1`, in profile `$3` if set,
+/// showing a fixed line instead of the CLI's output if that fails.
+const DELETE: &str = "\"$1\" webhooks delete \"$2\" ${3:+--profile \"$3\"} >/dev/null 2>&1 || \
     echo \"switchboard: couldn't delete the Linq listener's webhook\" >&2";
 
 /// Every event that reaches here gets a 200, even one we skip.
@@ -149,6 +153,7 @@ impl Drop for Listener {
         if let Some(subscription) = &self.subscription {
             let deleting = Command::new("sh")
                 .args(["-c", DELETE, "sh", &self.program, subscription])
+                .args(&self.profile)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .process_group(0)
@@ -192,6 +197,7 @@ pub(crate) mod tests {
              if [ \"$2\" = delete ]; then\n\
                  echo \"$$ $(ps -o pgid= -p $$)\" > delete-group\n\
                  echo \"$3\" > deleted\n\
+                 echo \"$@\" > delete-args\n\
                  exit 0\n\
              fi\n\
              trap 'echo yes > interrupted; exit 0' INT\n\
@@ -274,7 +280,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn forwarded_messages_arrive_and_other_posts_are_skipped() {
         let folder = test_folder("forward");
-        let mut listener = Listener::start(fake_linq(&folder).to_str().unwrap())
+        let mut listener = Listener::start(fake_linq(&folder).to_str().unwrap(), None)
             .await
             .unwrap();
         let args = read_when_written(folder.join("args")).await;
@@ -300,15 +306,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dropping_the_listener_interrupts_the_cli_and_deletes_its_subscription() {
         let folder = test_folder("interrupt");
-        let listener = Listener::start(fake_linq(&folder).to_str().unwrap())
+        let listener = Listener::start(fake_linq(&folder).to_str().unwrap(), Some("work"))
             .await
             .unwrap();
-        read_when_written(folder.join("args")).await;
+        let args = read_when_written(folder.join("args")).await;
+        assert!(args.ends_with(" --profile work\n"), "{args}");
 
         drop(listener);
 
         assert_eq!(read_when_written(folder.join("interrupted")).await, "yes\n");
-        assert_eq!(read_when_written(folder.join("deleted")).await, "sub-123\n");
+        let deleted = read_when_written(folder.join("delete-args")).await;
+        assert_eq!(deleted, "webhooks delete sub-123 --profile work\n");
         // Not in switchboard's process group.
         let group = read_when_written(folder.join("delete-group")).await;
         let delete_group = group.split_whitespace().nth(1).unwrap();
@@ -340,7 +348,7 @@ pub(crate) mod tests {
         };
         tokio::select! {
             biased;
-            _ = Listener::start(never_listening.to_str().unwrap()) => panic!("started without listening"),
+            _ = Listener::start(never_listening.to_str().unwrap(), None) => panic!("started without listening"),
             () = subscribed => {}
         }
 
@@ -356,9 +364,10 @@ pub(crate) mod tests {
             "{LISTENING}\ncurl -s -o /dev/null --data-binary '{}' \"$4\"\nexit 1",
             received_event("msg-1")
         );
-        let mut listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap())
-            .await
-            .unwrap();
+        let mut listener =
+            Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap(), None)
+                .await
+                .unwrap();
 
         assert_eq!(listener.next().await.unwrap().message.id, "msg-1");
         assert_eq!(listener.next().await, None);
@@ -369,7 +378,7 @@ pub(crate) mod tests {
         let folder = test_folder("subscribe");
         let rest = format!("sleep 0.2\ntouch subscribed\n{LISTENING}\nsleep 5");
 
-        let _listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap())
+        let _listener = Listener::start(fake_linq_running(&folder, &rest).to_str().unwrap(), None)
             .await
             .unwrap();
 
@@ -380,7 +389,8 @@ pub(crate) mod tests {
     async fn a_cli_that_exits_before_listening_is_an_error() {
         let folder = test_folder("no-subscription");
 
-        let started = Listener::start(fake_linq_running(&folder, "exit 1").to_str().unwrap()).await;
+        let started =
+            Listener::start(fake_linq_running(&folder, "exit 1").to_str().unwrap(), None).await;
 
         assert!(started.is_err());
     }

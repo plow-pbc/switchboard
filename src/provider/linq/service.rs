@@ -116,6 +116,9 @@ pub struct LinqProvider {
     /// `switchboard.toml`, read for the webhook settings at each start and
     /// on each catch-up. None in tests that don't need one.
     config: Option<PathBuf>,
+    /// The Linq CLI profile the config file names, used instead of the
+    /// CLI's current one for the API key and the listener.
+    profile: Option<String>,
     /// Set once `listen` has started it.
     listener: OnceCell<Mutex<Source>>,
     mode: Cell<Option<Mode>>,
@@ -152,8 +155,8 @@ impl LinqProvider {
 
     /// Linq through the Linq CLI's API key, never listening: actions and
     /// reads work, and `receive` never returns.
-    pub fn connect(downloads: PathBuf) -> Result<LinqProvider, String> {
-        LinqProvider::with(Lazy::new(), None, downloads, None)
+    pub fn connect(downloads: PathBuf, config: &Path) -> Result<LinqProvider, String> {
+        LinqProvider::with(Lazy::new(), None, downloads, Some(config))
     }
 
     fn with(
@@ -163,11 +166,13 @@ impl LinqProvider {
         config: Option<&Path>,
     ) -> Result<LinqProvider, String> {
         std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
+        let profile = config.map(|path| crate::config::setting(path, "linq", "profile"));
         Ok(LinqProvider {
             client,
             program: program.map(str::to_owned),
             cloudflared: "cloudflared".to_owned(),
             config: config.map(Path::to_owned),
+            profile: profile.transpose()?.flatten(),
             listener: OnceCell::new(),
             mode: Cell::new(None),
             subscription: RefCell::new(None),
@@ -188,7 +193,7 @@ impl LinqProvider {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = Client::from_cli_config()?;
+        let client = Client::from_cli_config(self.profile.as_deref())?;
         Ok(self.client.get_or_init(|| client))
     }
 
@@ -250,16 +255,18 @@ impl LinqProvider {
                 ),
             }
         }
-        let listener = Listener::start(program).await.map_err(|error| {
-            failed(format!(
-                "Couldn't start `{program} webhooks listen`: {error}."
-            ))
-            .with_next(
-                "Check that the Linq CLI is installed, then run `linq signup` for a new \
+        let listener = Listener::start(program, self.profile.as_deref())
+            .await
+            .map_err(|error| {
+                failed(format!(
+                    "Couldn't start `{program} webhooks listen`: {error}."
+                ))
+                .with_next(
+                    "Check that the Linq CLI is installed, then run `linq signup` for a new \
                  account or `linq login --token YOUR_API_TOKEN` (replacing YOUR_API_TOKEN) \
                  for an existing one.",
-            )
-        })?;
+                )
+            })?;
         self.mode.set(Some(Mode::Relay));
         Ok(Source::Relay(Box::new(listener)))
     }
@@ -1244,6 +1251,17 @@ mod tests {
             assert_eq!(put.json(), json!({"target_url": target(2)}), "{name}");
             assert!(!folder.join("runs").exists(), "{name}: no relay");
         }
+    }
+
+    #[tokio::test]
+    async fn the_folder_s_linq_profile_runs_the_listener() {
+        let api = fake_api(StatusCode::OK).await;
+        let config = "[linq]\nprofile = \"work\"\n";
+        let (service, folder) = configured_service("profile", &api.url, config);
+
+        service.listen().await.unwrap();
+        let args = std::fs::read_to_string(folder.join("args")).unwrap();
+        assert!(args.ends_with(" --profile work\n"), "{args}");
     }
 
     #[tokio::test]
