@@ -76,6 +76,8 @@ subscription itself.)*
 switchboard run a Cloudflare quick tunnel and follow its URL as it changes.
 Needs `cloudflared`; can't be combined with `webhook_url`.)*
 
+*(To use a Linq CLI profile other than the current one in this folder, add `profile = "work"` under `[linq]`.)*
+
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any
   POST on its port without verifying signatures (`webhook_url` verifies Linq's

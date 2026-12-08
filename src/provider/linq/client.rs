@@ -56,11 +56,12 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client using the API key the Linq CLI saved with `linq login`.
-    pub fn from_cli_config() -> Result<Client, ToolError> {
+    /// A client using the API key the Linq CLI saved with `linq login`, in
+    /// `profile` or else the CLI's current profile.
+    pub fn from_cli_config(profile: Option<&str>) -> Result<Client, ToolError> {
         let home = std::env::home_dir()
             .ok_or_else(|| failed("no home folder to find the Linq CLI config in"))?;
-        let api_key = read_api_key(&home.join(".linq/config.json"))?;
+        let api_key = read_api_key(&home.join(".linq/config.json"), profile)?;
         Ok(Client::new(BASE_URL, api_key, TIMEOUT))
     }
 
@@ -459,12 +460,20 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, ToolErr
 const SIGNED_OUT: &str = "no Linq API key found: run `linq signup` for a new account, \
      or `linq login --token YOUR_API_TOKEN` (replacing YOUR_API_TOKEN) for an existing one";
 
-/// Read the current profile's API key from the Linq CLI's config file.
-fn read_api_key(path: &Path) -> Result<String, ToolError> {
-    let not_logged_in = || failed(SIGNED_OUT);
+/// Read the API key of `profile`, or else of the current profile, from the
+/// Linq CLI's config file.
+fn read_api_key(path: &Path, profile: Option<&str>) -> Result<String, ToolError> {
+    let not_logged_in = || match profile {
+        Some(name) => failed(format!(
+            "no Linq API key in profile \"{name}\": run `linq profile create {name} \
+             --token YOUR_API_TOKEN` (replacing YOUR_API_TOKEN)"
+        )),
+        None => failed(SIGNED_OUT),
+    };
     let text = std::fs::read_to_string(path).map_err(|_| not_logged_in())?;
     let config: Value = serde_json::from_str(&text).map_err(|_| not_logged_in())?;
-    let profile = config["profile"].as_str().unwrap_or("default");
+    let current = config["profile"].as_str().unwrap_or("default");
+    let profile = profile.unwrap_or(current);
     config["profiles"][profile]["token"]
         .as_str()
         .map(String::from)
@@ -1087,14 +1096,22 @@ pub(crate) mod tests {
         });
         let path = temp_file("config.json", config.to_string().as_bytes());
 
-        assert_eq!(read_api_key(&path), Ok("work-key".to_string()));
+        assert_eq!(read_api_key(&path, None), Ok("work-key".to_string()));
+        let named = read_api_key(&path, Some("default"));
+        assert_eq!(named, Ok("default-key".to_string()), "a folder's profile");
+        let missing = read_api_key(&path, Some("home")).unwrap_err();
+        assert!(
+            missing.message.contains("profile \"home\""),
+            "{}",
+            missing.message
+        );
     }
 
     #[test]
     fn a_config_without_a_key_says_to_log_in() {
         let path = temp_file("empty-config.json", br#"{"profiles": {"default": {}}}"#);
 
-        let error = read_api_key(&path).unwrap_err();
+        let error = read_api_key(&path, None).unwrap_err();
 
         assert_eq!(error.message, SIGNED_OUT);
     }

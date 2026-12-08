@@ -6,6 +6,7 @@
 //! webhook_url = "https://…"  # optional: receive through a real Linq webhook
 //! port = 8787                 # the local port that URL reaches
 //! listener = "tunnel"         # or instead: through a Cloudflare quick tunnel
+//! profile = "work"            # the Linq CLI profile to use, not its current one
 //!
 //! [board]
 //! scope = "my-team"  # the Vercel team, unless the folder is a linked project
