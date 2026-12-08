@@ -329,13 +329,13 @@ fn bare_mcp_with_a_saved_chat_never_listens() {
 #[tokio::test]
 async fn one_session_in_a_folder_receives_until_it_exits_and_the_next_one_started_takes_over() {
     // A stand-in for npx, which runs the Board CLI: its `tail` gives where
-    // it starts, then a post a second later.
+    // it starts, then a post two seconds later.
     let script = r#"#!/bin/sh
 echo "$*" >> "$HOME/runs"
 case "$*" in
 *whoami*) echo '{"actor":"user-123+bot"}';;
 *tail*) echo '{"cursor":"cursor-0","type":"channel.created","message":null}'
-  sleep 1
+  sleep 2
   printf '{"cursor":"cursor-1","type":"message.posted","message":{"id":"msg-1","channel":"room","text":"hi","re":null,"replyTo":null,"createdAt":"%s","by":{"actor":"user-456"},"author":{"handle":"user-456"},"attachments":[]}}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   sleep 5;;
 *read*) echo '{"threads":[]}';;
@@ -346,11 +346,8 @@ esac
     let (home, path) = linq_home("board-one", script);
     fs::copy(home.join("bin/linq"), home.join("bin/npx")).unwrap();
     let project = home.join("project");
-    fs::write(
-        project.join(config::FILE_NAME),
-        "[board]\njoined = [\"room\"]\n",
-    )
-    .unwrap();
+    // No chat saved: the first session listens anyway, for another's join.
+    fs::write(project.join(config::FILE_NAME), "[board]\n").unwrap();
     // Each through a shell of its own, so each has its own plugin socket.
     // Started once the one before answers, by when it has tried the lock.
     let start = || {
@@ -392,8 +389,8 @@ esac
     assert!(!said.contains(elsewhere), "{said}");
     let (mut second, mut second_out, said) = start();
     assert!(said.contains(elsewhere), "{said}");
-    receives(&first).await;
-    // The second's tools work, its join saved, but it never listens.
+    // The second's tools work, and its join reaches the first, which listened
+    // with nothing saved; the second never listens itself.
     let call = |id: u32, name: &str, arguments: Value| {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}})
@@ -404,11 +401,11 @@ esac
         call(2, "list_chats", json!({})),
     );
     assert_eq!(listed["result"]["isError"], false, "{listed}");
-    let lobby = json!({"provider": "board", "chat_id": "lobby"});
-    let joined = request(&mut second, &mut second_out, call(3, "join", lobby));
-    assert_eq!(joined["result"]["isError"], false, "{joined}");
-    let saved = fs::read_to_string(project.join(config::FILE_NAME)).unwrap();
-    assert!(saved.contains("\"lobby\""), "{saved}");
+    let room = json!({"provider": "board", "chat_id": "room"});
+    let joined = request(&mut second, &mut second_out, call(3, "join", room));
+    let text = joined["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(elsewhere), "{joined}");
+    receives(&first).await;
     assert_eq!(tails(), 1);
 
     // Once the first exits, the second still doesn't take over; a session

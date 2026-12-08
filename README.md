@@ -257,9 +257,9 @@ Every chat service exposes the same six MCP tools:
 
 `switchboard.toml` turns switchboard on for a folder, picks its single provider
 (`[linq]` or `[board]`), and saves the folder's joined chats (`joined = [...]`).
-Folders without `switchboard.toml` stay idle. A session that starts with no
-saved chat runs no listener until it joins one; once running, its listener keeps
-going even after the last chat is left. Downloaded attachments are saved in
+Folders without `switchboard.toml` stay idle. The session that receives for a
+folder starts its listener at once, even with no saved chat, so a chat another
+session joins reaches it. Downloaded attachments are saved in
 `.switchboard` next to `switchboard.toml`.
 
 ## Known limits
@@ -272,12 +272,11 @@ going even after the last chat is left. Downloaded attachments are saved in
   an MCP Events stream) holds `.switchboard/receiver.lock` until it exits.
   Other sessions in the folder get every tool but no messages, and are told
   so. Once the receiving session exits, the next session started receives; one
-  already running doesn't take over. A receiving session that started with no
-  saved chat receives once it joins. A tool that starts the server only to
+  already running doesn't take over. A tool that starts the server only to
   check it (such as `claude mcp list`) holds the lock while it runs, so a
-  session started at that instant doesn't receive. Only messages sent after a session started (or joined) arrive as
-  new turns—nothing replays from downtime (use `history` for messages sent in
-  between). While running, a catch-up reads the latest ~50 messages per joined
+  session started at that instant doesn't receive. Only messages sent after a
+  session started (or joined) arrive as new turns—nothing replays from
+  downtime (use `history` for messages sent in between). While running, a catch-up reads the latest ~50 messages per joined
   chat: on Linq when the listener starts or reconnects and every two minutes, on
   Board when its `tail` starts (Board lists each thread's first message and
   latest reply only).

@@ -2,7 +2,7 @@
 //! tool switchboard can wake, the delivery of the folder's joined chats'
 //! messages to it, running side by side until the agent goes away.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -39,7 +39,13 @@ pub(crate) const STATE: &str = ".switchboard";
 /// at all doesn't stop this one receiving.
 pub(crate) fn receiver_lock(config: &Path) -> Option<io::Result<File>> {
     let state = config.with_file_name(STATE);
-    let file = fs::create_dir_all(&state).and_then(|()| File::create(state.join("receiver.lock")));
+    // Not truncated: the lock file may be a link to some other file.
+    let open = || {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        options.open(state.join("receiver.lock"))
+    };
+    let file = fs::create_dir_all(&state).and_then(|()| open());
     match file.as_ref().map(File::try_lock) {
         Ok(Err(TryLockError::WouldBlock)) => None,
         _ => Some(file),
@@ -85,9 +91,9 @@ pub async fn codex(folder: &Path) -> Result<(), String> {
 
 /// The session in `folder`, waking the agent tool `agent` makes. A folder
 /// whose `switchboard.toml` doesn't set up Linq gets the tools but no
-/// listener and no delivery; otherwise a chat saved at startup, or else the
-/// first join, starts the Linq listener. Only the session holding the
-/// folder's receiver lock, which it keeps until it ends, listens at all.
+/// listener and no delivery; otherwise the Linq listener starts at once, in
+/// the session holding the folder's receiver lock alone, which it keeps
+/// until it ends.
 /// Ends once the agent tool closes stdin, or on SIGINT or SIGTERM; ending
 /// stops the Linq listener and deletes its webhook subscription.
 async fn serve_folder<A: AgentTool + 'static>(
@@ -230,5 +236,28 @@ impl Provider for NoProvider {
 
     async fn receive(&self) -> Inbound {
         std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::config_file;
+
+    #[test]
+    fn the_receiver_lock_is_one_holder_s_and_never_empties_a_linked_file() {
+        let path = config_file("receiver-lock", "[linq]\n");
+        let state = path.with_file_name(STATE);
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        let other = path.with_file_name("other.txt");
+        fs::write(&other, "kept").unwrap();
+        std::os::unix::fs::symlink(&other, state.join("receiver.lock")).unwrap();
+
+        let held = receiver_lock(&path).unwrap().unwrap();
+        assert!(receiver_lock(&path).is_none(), "one holder");
+        drop(held);
+        assert!(receiver_lock(&path).is_some(), "free once it closes");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "kept");
     }
 }

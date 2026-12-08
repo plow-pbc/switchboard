@@ -51,16 +51,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Start listening if the folder has joined chats (else, or if that
-    /// fails, `join` starts it), then deliver messages as they arrive and
+    /// Start listening (if that fails, `join` tries again), then deliver messages as they arrive and
     /// catch up when the service says to, which it does once it listens,
     /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
     /// attachments.
     pub async fn run(&mut self) {
-        if !self.joined.to_catch_up().is_empty()
-            && let Err(error) = self.service.listen().await
-        {
+        // Even with no chat saved: another session in the folder may save
+        // one, and only this one receives.
+        if let Err(error) = self.service.listen().await {
             eprintln!("switchboard: can't receive yet: {}", error.message);
         }
         loop {

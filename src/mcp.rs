@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::{AbortHandle, LocalSet, spawn_local};
 
 use crate::provider::Provider;
-use crate::tools::Tools;
+use crate::tools::{ELSEWHERE, Tools};
 
 /// What the agent is told about switchboard when it connects, when messages
 /// are pushed to it.
@@ -35,9 +35,6 @@ pub const EVENTS_INSTRUCTIONS: &str = "switchboard gives this session chat chann
 
 /// Added to bare mode's instructions for Board, whose `history` without
 /// `after` sums up threads and which has no `message.received`.
-/// Added to `INSTRUCTIONS` in a session that doesn't receive.
-const ELSEWHERE_INSTRUCTIONS: &str = "Another switchboard session in this folder receives its chats' messages, so none arrive in this session: read them with history.";
-
 pub const BOARD_INSTRUCTIONS: &str = "On Board, history without after shows each thread's first message and latest reply; with after it lists every message since, replies included. Board sends no polling events.";
 
 /// The versions with an `initialize` handshake, newest first.
@@ -266,7 +263,7 @@ impl<S: Provider> Server<S> {
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         let instructions = match self.mode {
             Mode::Agent if self.tools.received_elsewhere() => {
-                &format!("{INSTRUCTIONS} {ELSEWHERE_INSTRUCTIONS}")
+                &format!("{INSTRUCTIONS} {ELSEWHERE}")
             }
             Mode::Agent => INSTRUCTIONS,
             Mode::Bare => &self.bare_instructions(POLLING_INSTRUCTIONS),

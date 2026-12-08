@@ -85,6 +85,10 @@ impl Joined {
     }
 }
 
+/// What a session that doesn't receive tells its agent, in its instructions
+/// and in each join's result (which Pi, dropping instructions, keeps).
+pub const ELSEWHERE: &str = "Another switchboard session in this folder receives its chats' messages, so none arrive in this session: read them with history.";
+
 /// The tools of one switchboard session, acting on one chat service.
 pub struct Tools<S> {
     /// The service's name as the agent sees it, such as `"linq"`.
@@ -328,7 +332,12 @@ impl<S: Provider> Tools<S> {
         let at = config::now();
         self.service.listen().await?;
         self.joined.join(&args.chat_id, &at)?;
-        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true}))
+        let mut joined =
+            json!({"provider": self.provider, "chat_id": args.chat_id, "joined": true});
+        if self.elsewhere {
+            joined["note"] = json!(ELSEWHERE);
+        }
+        Ok(joined)
     }
 
     fn leave(&self, args: &Value) -> Result<Value, ToolError> {
