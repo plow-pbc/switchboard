@@ -107,7 +107,7 @@ async fn the_tools_answer_while_a_saved_chat_s_listener_starts() {
     let session = run(tools.clone(), claude, input, output);
     let agent_and_chat = async {
         let listed = agent.request("tools/list", json!({})).await;
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(tools.service().calls(), 1, "still starting");
         started.notify_one();
         tools.service().push("chat-123", from_them("msg-1"));
@@ -318,7 +318,7 @@ fn bare_mcp_with_a_saved_chat_never_listens() {
 
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let tools = &request(&mut child, &mut stdout, list)["result"]["tools"];
-        assert_eq!(tools.as_array().unwrap().len(), 6, "{provider}");
+        assert_eq!(tools.as_array().unwrap().len(), 7, "{provider}");
 
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success(), "{provider}");

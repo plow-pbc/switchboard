@@ -99,8 +99,7 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
     let joined = joins(JOINED, true);
     let mut delivery = start(&service, &joined);
 
-    // It comes in live, again live, and in history. The fake refuses
-    // typing, as Linq does in groups; the wake still goes.
+    // It comes in live, again live, and in history.
     let hello = from_them("msg-456", "2026-12-04T18:02:11Z");
     arrive(&mut delivery, &service, "chat-123", hello.clone()).await;
     delivery.arrived("chat-123", &hello).await;
@@ -111,6 +110,7 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
             "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"false\" sent=\"2026-12-04T18:02:11Z\">\n  <text>hi</text>\n</switchboard>"
         ]
     );
+    assert!(service.typing_calls().is_empty(), "no reply may come");
 }
 
 #[tokio::test]

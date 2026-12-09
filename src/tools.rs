@@ -1,4 +1,4 @@
-//! The six tools the agent calls, the same for every chat service.
+//! The seven tools the agent calls, the same for every chat service.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -256,6 +256,13 @@ impl<S: Provider> Tools<S> {
                 &remote,
             ),
             tool(
+                "typing",
+                "Show a typing indicator in a chat once (Linq only); sending or reacting there clears it. Call it when about to reply, and again if still working after about a minute; never for a reaction-only response or when staying silent.",
+                json!({"provider": provider, "chat_id": string}),
+                &["provider", "chat_id"],
+                &remote,
+            ),
+            tool(
                 "history",
                 "Read recent messages oldest first, with local file paths (or unavailable: true). In results, from is the sender, or \"me\" for this account.",
                 json!({
@@ -277,6 +284,7 @@ impl<S: Provider> Tools<S> {
             "leave" => self.leave(args),
             "send" => self.send(args).await,
             "react" => self.react(args).await,
+            "typing" => self.typing(args).await,
             "history" => self.history(args).await,
             _ => return None,
         };
@@ -351,6 +359,7 @@ impl<S: Provider> Tools<S> {
             }
             _ => error,
         })?;
+        self.stop_typing(&args.chat_id).await;
         Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "message_id": message_id}))
     }
 
@@ -369,6 +378,7 @@ impl<S: Provider> Tools<S> {
             }
             _ => error,
         })?;
+        self.stop_typing(&args.chat_id).await;
         Ok(json!({
             "provider": self.provider,
             "chat_id": args.chat_id,
@@ -376,6 +386,21 @@ impl<S: Provider> Tools<S> {
             "emoji": args.emoji,
             "removed": args.remove,
         }))
+    }
+
+    async fn typing(&self, args: &Value) -> Result<Value, ToolError> {
+        let args: ChatArgs = parse(args)?;
+        self.check_provider(&args.provider)?;
+        self.service.typing(&args.chat_id, true).await?;
+        Ok(json!({"provider": self.provider, "chat_id": args.chat_id, "typing": true}))
+    }
+
+    /// Clear the chat's typing indicator, now that a reply or reaction is
+    /// out; failing only logs, as what was sent is sent.
+    async fn stop_typing(&self, chat_id: &str) {
+        if let Err(error) = self.service.typing(chat_id, false).await {
+            eprintln!("switchboard: can't stop typing: {}", error.message);
+        }
     }
 
     async fn history(&self, args: &Value) -> Result<Value, ToolError> {

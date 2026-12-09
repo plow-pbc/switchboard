@@ -155,8 +155,9 @@ pub trait Provider {
         newer_than(after, limit, read, |message| &message.id).await
     }
 
-    /// Show a typing indicator once; the service clears it on its own.
-    async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError>;
+    /// Show a typing indicator once, or with `on` false clear it; the
+    /// service also clears it on its own.
+    async fn typing(&self, chat_id: &str, on: bool) -> Result<(), ToolError>;
 
     /// Start receiving, if this service receives at all; once started, do
     /// nothing. Fails with `operation_failed` if it can't start.

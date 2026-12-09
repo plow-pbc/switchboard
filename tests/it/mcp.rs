@@ -106,14 +106,14 @@ async fn initialize_gives_the_server_instructions() {
 }
 
 #[tokio::test]
-async fn tools_list_gives_the_six_definitions() {
+async fn tools_list_gives_the_seven_definitions() {
     with_server(
         Mode::Agent,
         FakeProvider::new(),
         async |mut agent, tools| {
             let reply = agent.request("tools/list", json!({})).await;
             assert_eq!(reply["result"]["tools"], json!(tools.definitions()));
-            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 6);
+            assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 7);
         },
     )
     .await;
@@ -187,7 +187,7 @@ async fn a_held_call_does_not_block_later_requests() {
         let release = tools.service().hold_next_call();
         agent.write(&history_call("held")).await;
         let list = agent.request("tools/list", json!({})).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
 
         release.notify_one();
         let held = agent.read().await.unwrap();

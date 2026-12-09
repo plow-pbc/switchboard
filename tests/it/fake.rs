@@ -19,6 +19,8 @@ pub struct FakeProvider {
     /// How many times `list_chats`, `send`, `react`, `history` or `listen`
     /// was called.
     calls: Cell<usize>,
+    /// Each `typing` call, as chat and whether it showed the indicator.
+    typing: RefCell<Vec<(String, bool)>>,
     inbound: mpsc::UnboundedSender<Inbound>,
     received: Mutex<mpsc::UnboundedReceiver<Inbound>>,
 }
@@ -39,6 +41,7 @@ impl Default for FakeProvider {
             hold: RefCell::default(),
             sent: Cell::new(0),
             calls: Cell::new(0),
+            typing: RefCell::default(),
             inbound,
             received: Mutex::new(received),
         }
@@ -94,6 +97,10 @@ impl FakeProvider {
     /// was called.
     pub fn calls(&self) -> usize {
         self.calls.get()
+    }
+
+    pub fn typing_calls(&self) -> Vec<(String, bool)> {
+        self.typing.borrow().clone()
     }
 
     /// What every action does first: count the call, wait if held, fail if
@@ -211,11 +218,13 @@ impl Provider for FakeProvider {
         self.with_chat(chat_id, |chat| history_page(&chat.messages, &page))
     }
 
-    async fn start_typing(&self, _chat_id: &str) -> Result<(), ToolError> {
-        Err(ToolError::new(
-            Code::NotSupported,
-            "This chat service has no typing indicator.",
-        ))
+    /// Refused in a group, as Linq does.
+    async fn typing(&self, chat_id: &str, on: bool) -> Result<(), ToolError> {
+        self.typing.borrow_mut().push((chat_id.to_owned(), on));
+        match self.with_chat(chat_id, |chat| chat.chat.group)? {
+            true => Err(ToolError::new(Code::NotSupported, "No typing in groups.")),
+            false => Ok(()),
+        }
     }
 
     async fn listen(&self) -> Result<(), ToolError> {

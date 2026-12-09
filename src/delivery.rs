@@ -109,13 +109,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             return;
         }
         let wake = wake::render(&self.provider, chat_id, group, message);
-        // Typing starts with the wake, as an ACP turn ends only after the
-        // reply. A service may refuse it (Linq does in groups).
-        let (taken, _) = tokio::join!(
-            self.agent.deliver(&wake),
-            self.service.start_typing(chat_id)
-        );
-        if taken {
+        if self.agent.deliver(&wake).await {
             let ids = self.delivered.entry(chat_id.to_owned()).or_default();
             ids.insert(message.id.clone());
         }
