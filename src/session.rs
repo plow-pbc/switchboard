@@ -196,7 +196,7 @@ impl Provider for NoProvider {
         Err(no_service())
     }
 
-    async fn start_typing(&self, _: &str) -> Result<(), ToolError> {
+    async fn typing(&self, _: &str, _: bool) -> Result<(), ToolError> {
         Err(no_service())
     }
 

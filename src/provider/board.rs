@@ -406,8 +406,11 @@ impl Provider for BoardProvider {
         Ok(items)
     }
 
-    async fn start_typing(&self, _chat_id: &str) -> Result<(), ToolError> {
-        Err(ToolError::new(Code::NotSupported, "Board has no typing."))
+    async fn typing(&self, _chat_id: &str, on: bool) -> Result<(), ToolError> {
+        match on {
+            true => Err(ToolError::new(Code::NotSupported, "Board has no typing.")),
+            false => Ok(()),
+        }
     }
 
     /// Starts `tail` once, in a receiving service, after checking with

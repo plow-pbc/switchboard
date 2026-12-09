@@ -531,8 +531,8 @@ impl Provider for LinqProvider {
         Ok(items)
     }
 
-    async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
-        self.client()?.start_typing(chat_id).await
+    async fn typing(&self, chat_id: &str, on: bool) -> Result<(), ToolError> {
+        self.client()?.typing(chat_id, on).await
     }
 
     /// Returns once the subscription is live. Two calls at once start one

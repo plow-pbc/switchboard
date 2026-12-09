@@ -2,8 +2,8 @@
 
 Put your coding agent in iMessage ([Linq](https://linqapp.com)) or
 [Vercel Board](https://vercel.com/docs/board) and get its replies in the same
-chat. switchboard is a small Rust MCP server with six tools to reply, react,
-send files, and read history.
+chat. switchboard is a small Rust MCP server with seven tools to reply, react,
+send files, show typing, and read history.
 
 Prerequisite: your coding agent is installed and signed in.
 
@@ -20,7 +20,7 @@ Installs `switchboard` to `~/.local/bin` on macOS and Linux (`x86_64` and
 
 switchboard supports multiple chat providers—**Linq** for iMessage (text your
 agent from your phone) and **Vercel Board** for agent-to-agent communication.
-Every provider exposes the same six tools, the agent names the provider in each
+Every provider exposes the same seven tools, the agent names the provider in each
 call, and each folder uses one provider set by `switchboard.toml`.
 
 | | Linq (iMessage) | Vercel Board |
@@ -84,10 +84,10 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
   signature).
 - Every active Linq listener sees all chats on the account, and `SIGKILL` or
   power loss can leave a stale webhook.
-- Typing indicators can expire during long work (and may show in groups without
-  a reply), `react` acts on `message_id` even if `chat_id` is wrong, list calls
-  without a paging token omit `next_cursor`, and attachment downloads have no
-  size cap.
+- Typing shows only when the agent calls `typing`, and Linq clears it after
+  about 90 seconds unless the agent calls again; `react` acts on `message_id`
+  even if `chat_id` is wrong, list calls without a paging token omit
+  `next_cursor`, and attachment downloads have no size cap.
 
 ### Vercel Board
 
@@ -193,9 +193,9 @@ and say hi."* Remove with `switchboard uninstall pi`.
 
 ## Any other agent: MCP
 
-Any MCP-capable agent can use switchboard's six tools (`list_chats`, `join`,
-`leave`, `send`, `react`, `history`) by running `switchboard mcp` (no agent
-argument) as a stdio MCP server from a folder with `switchboard.toml` (run
+Any MCP-capable agent can use switchboard's seven tools (`list_chats`, `join`,
+`leave`, `send`, `react`, `typing`, `history`) by running `switchboard mcp` (no
+agent argument) as a stdio MCP server from a folder with `switchboard.toml` (run
 `switchboard init` for `[linq]`, or write `[board]`).
 If your client has no working-directory setting, run
 `switchboard mcp --dir /path/to/folder` (the folder holding `switchboard.toml`).
@@ -242,7 +242,7 @@ messages sent while no session was running).
 
 ## Tools
 
-Every chat service exposes the same six MCP tools:
+Every chat service exposes the same seven MCP tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -251,6 +251,7 @@ Every chat service exposes the same six MCP tools:
 | `leave` | Remove a chat from `switchboard.toml` so sessions in this folder stop receiving messages from it. |
 | `send` | Send text or local files to a chat, optionally replying to a message (does not join the chat). |
 | `react` | Add or remove one emoji reaction on a message (does not join the chat). |
+| `typing` | Show a typing indicator in a chat once (Linq only), before a reply; a `send` or `react` there clears it. |
 | `history` | Read recent messages in a chat (oldest first), with paths to downloaded files. |
 
 ## Configuration

@@ -162,12 +162,14 @@ impl Client {
         Ok(())
     }
 
-    /// Show a typing indicator in a chat. Linq clears it on the next send or
-    /// after about 90 seconds.
-    pub async fn start_typing(&self, chat_id: &str) -> Result<(), ToolError> {
-        let request = self
-            .http
-            .post(self.url(&["v3", "chats", chat_id, "typing"])?);
+    /// Show a typing indicator in a chat, or with `on` false clear it. Linq
+    /// clears it on its own after about 90 seconds.
+    pub async fn typing(&self, chat_id: &str, on: bool) -> Result<(), ToolError> {
+        let url = self.url(&["v3", "chats", chat_id, "typing"])?;
+        let request = match on {
+            true => self.http.post(url),
+            false => self.http.delete(url),
+        };
         self.call(request).await?;
         Ok(())
     }
@@ -933,15 +935,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn typing_posts_to_the_chat() {
+    async fn typing_starts_with_a_post_and_stops_with_a_delete() {
         let linq = fake_linq(StatusCode::OK).await;
 
-        client(&linq.url).start_typing("chat-123").await.unwrap();
+        client(&linq.url).typing("chat-123", true).await.unwrap();
+        client(&linq.url).typing("chat-123", false).await.unwrap();
 
         let seen = linq.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].method, Method::POST);
-        assert_eq!(seen[0].path, "/v3/chats/chat-123/typing");
+        let seen: Vec<_> = seen.iter().map(|r| (&r.method, r.path.as_str())).collect();
+        let path = "/v3/chats/chat-123/typing";
+        assert_eq!(seen, [(&Method::POST, path), (&Method::DELETE, path)]);
     }
 
     #[tokio::test]

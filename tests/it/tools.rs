@@ -39,17 +39,25 @@ fn one_chat() -> FakeProvider {
 }
 
 #[tokio::test]
-async fn definitions_are_exactly_the_six_tools() {
+async fn definitions_are_exactly_the_seven_tools() {
     let tools = linq_tools(FakeProvider::new()).definitions();
     let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["list_chats", "join", "leave", "send", "react", "history"]
+        [
+            "list_chats",
+            "join",
+            "leave",
+            "send",
+            "react",
+            "typing",
+            "history"
+        ]
     );
     let schema =
         |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"].clone();
     assert_eq!(schema("list_chats")["required"], json!([]));
-    for name in ["join", "leave", "send", "history"] {
+    for name in ["join", "leave", "send", "typing", "history"] {
         assert_eq!(
             schema(name)["required"],
             json!(["provider", "chat_id"]),
@@ -332,6 +340,35 @@ async fn react_adds_and_removes() {
     let mut removal = reaction.clone();
     removal["remove"] = json!(true);
     assert_eq!(ok(&tools, "react", removal).await["removed"], true);
+}
+
+#[tokio::test]
+async fn typing_shows_once_and_a_send_or_reaction_clears_it() {
+    let service = one_chat();
+    service.push("chat-123", message("msg-1", "hi"));
+    service.add_chat("group-456", None, true);
+    let tools = linq_tools(service);
+    let chat = json!({"provider": "linq", "chat_id": "chat-123"});
+    let shown = ok(&tools, "typing", chat).await;
+    assert_eq!(shown["typing"], true);
+    let text = json!({"provider": "linq", "chat_id": "chat-123", "text": "hi"});
+    ok(&tools, "send", text).await;
+    let reaction =
+        json!({"provider": "linq", "chat_id": "chat-123", "message_id": "msg-1", "emoji": "👍"});
+    ok(&tools, "react", reaction).await;
+    // Clearing it fails in a group, which the send doesn't.
+    let group = json!({"provider": "linq", "chat_id": "group-456", "text": "hi"});
+    ok(&tools, "send", group).await;
+
+    let calls = tools.service().typing_calls();
+    let calls: Vec<_> = calls.iter().map(|(id, on)| (id.as_str(), *on)).collect();
+    let expected = [
+        ("chat-123", true),
+        ("chat-123", false),
+        ("chat-123", false),
+        ("group-456", false),
+    ];
+    assert_eq!(calls, expected);
 }
 
 #[tokio::test]
