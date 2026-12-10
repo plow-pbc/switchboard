@@ -454,7 +454,7 @@ fn tool(
     required: &[&str],
     annotations: &Value,
 ) -> Value {
-    json!({
+    let mut tool = json!({
         "name": name,
         "description": description,
         "inputSchema": {
@@ -464,7 +464,13 @@ fn tool(
             "additionalProperties": false,
         },
         "annotations": annotations,
-    })
+    });
+    // Claude Code defers MCP tools until searched for, and an agent never
+    // searches for typing; these two load upfront so it sees them together.
+    if matches!(name, "send" | "typing") {
+        tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+    }
+    tool
 }
 
 fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
