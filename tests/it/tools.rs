@@ -85,6 +85,12 @@ async fn definitions_are_exactly_the_seven_tools() {
     let effects = &schema("send")["properties"]["effect"]["enum"];
     assert_eq!(effects.as_array().unwrap().len(), 15);
 
+    for tool in &tools {
+        let upfront = matches!(tool["name"].as_str(), Some("send" | "typing"));
+        let meta = upfront.then(|| json!({"anthropic/alwaysLoad": true}));
+        assert_eq!(tool.get("_meta"), meta.as_ref(), "{}", tool["name"]);
+    }
+
     let hints =
         |name: &str| tools.iter().find(|t| t["name"] == name).unwrap()["annotations"].clone();
     for name in ["list_chats", "history"] {
