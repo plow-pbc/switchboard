@@ -430,7 +430,7 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
     assert_eq!(
         *delivery.agent().wakes.borrow(),
         [
-            "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">Shall I book it?</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing."
+            "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">Shall I book it?</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send."
         ]
     );
 }

@@ -4,8 +4,6 @@ use crate::provider::{Attachment, Message, Reacted};
 
 /// How many characters of the message reacted to a reaction's wake quotes.
 const QUOTED: usize = 80;
-/// Follows a reaction's tag.
-const REACTION_NOTE: &str = "This is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing.";
 
 /// Render one incoming message as a `<switchboard>` tag. Attribute values
 /// and text are XML-escaped, so a message can't forge or close a tag. A
@@ -43,7 +41,7 @@ pub fn render(provider: &str, chat_id: &str, group: bool, message: &Message) -> 
 }
 
 /// Render a reaction added as a `<switchboard>` tag quoting the start of
-/// the message reacted to, then a line saying no reply is needed.
+/// the message reacted to, then how to answer it, if at all.
 pub fn reaction(provider: &str, chat_id: &str, group: bool, reacted: &Reacted) -> String {
     let group = group.to_string();
     let attributes = [
@@ -56,7 +54,11 @@ pub fn reaction(provider: &str, chat_id: &str, group: bool, reacted: &Reacted) -
     ];
     let quoted: String = reacted.text.chars().take(QUOTED).collect();
     let tag = open(&attributes);
-    format!("{tag}{}</switchboard>\n{REACTION_NOTE}", escape(&quoted))
+    let chat_id = escape(chat_id);
+    format!(
+        "{tag}{}</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id {chat_id}); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
+        escape(&quoted)
+    )
 }
 
 /// The opening `<switchboard>` tag with these attributes.
@@ -149,7 +151,7 @@ mod tests {
         assert_eq!(
             reaction("linq", "chat-123", true, &reacted),
             format!(
-                "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\n{REACTION_NOTE}",
+                "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
                 "a".repeat(78)
             )
         );
