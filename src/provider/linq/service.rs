@@ -586,14 +586,26 @@ impl Provider for LinqProvider {
                     received
                 }
             };
-            if let Some(Received {
-                chat_id,
-                mut message,
-                files,
-            }) = received
-            {
-                message.files = self.attachments(&chat_id, &message.id, &files).await;
-                return Inbound::Message { chat_id, message };
+            match received {
+                Some(Received::Message {
+                    chat_id,
+                    mut message,
+                    files,
+                }) => {
+                    message.files = self.attachments(&chat_id, &message.id, &files).await;
+                    return Inbound::Message { chat_id, message };
+                }
+                Some(Received::Reaction {
+                    chat_id,
+                    mut reaction,
+                }) => {
+                    // Quoted if Linq gives the message; it comes either way.
+                    let client = self.client.get().expect("a listener has a Linq client");
+                    let text = client.message_text(&chat_id, &reaction.message_id).await;
+                    reaction.text = text.unwrap_or_default();
+                    return Inbound::Reaction { chat_id, reaction };
+                }
+                None => {}
             }
             if Instant::now() >= self.catch_up_at.get() {
                 self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
@@ -860,6 +872,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reaction_quotes_its_message_only_if_linq_gives_it_from_its_chat() {
+        let api = fake_api(StatusCode::OK).await;
+        let reactions = [
+            ("chat-123", "msg-gone"),
+            ("chat-other", "msg-457"),
+            ("chat-123", "msg-photo"),
+            ("chat-123", "msg-457"),
+        ];
+        let mut forward = LISTENING.to_owned();
+        for (chat_id, message_id) in reactions {
+            let event = json!({"event_type": "reaction.added", "event_id": "event-1", "data": {
+                "chat_id": chat_id, "message_id": message_id, "reaction_type": "like",
+                "from_handle": {"handle": "+15555550100"}, "reacted_at": "2026-12-04T18:05:00Z",
+            }});
+            forward += &format!("\ncurl -s --data-binary '{event}' \"$4\"");
+        }
+        let (service, _) = service("reaction", &api.url, &(forward + "\nsleep 5")).await;
+
+        let mut quoted = Vec::new();
+        for _ in reactions {
+            let Inbound::Reaction { reaction, .. } = service.receive().await else {
+                panic!("expected a reaction");
+            };
+            quoted.push(reaction.text);
+        }
+        // Only a first part's text is quoted, not text after a photo.
+        assert_eq!(quoted, ["", "", "", "On it"]);
+    }
+
+    #[tokio::test]
     async fn the_same_message_id_in_two_chats_keeps_two_attachments() {
         let api = fake_api(StatusCode::OK).await;
         let event = |chat_id: &str| {
@@ -1024,7 +1066,7 @@ mod tests {
             let seen = api.seen.lock().unwrap();
             if let Some(created) = seen.iter().find(|s| s.method == "POST") {
                 let marked = format!("{URL}?switchboard=1");
-                let events = json!(["message.received"]);
+                let events = json!(["message.received", "reaction.added"]);
                 let body = json!({"target_url": marked, "subscribed_events": events});
                 assert_eq!(created.json(), body);
             }

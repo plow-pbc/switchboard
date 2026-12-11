@@ -1,6 +1,6 @@
-//! The wake: how an incoming message is shown to the agent.
+//! The wake: how an incoming message or reaction is shown to the agent.
 
-use crate::provider::{Attachment, Message};
+use crate::provider::{Attachment, Message, Reaction};
 
 /// Render one incoming message as a `<switchboard>` tag. Attribute values
 /// and text are XML-escaped, so a message can't forge or close a tag. A
@@ -19,11 +19,7 @@ pub fn render(provider: &str, chat_id: &str, group: bool, message: &Message) -> 
         attributes.push(("reply_to", reply_to));
     }
 
-    let mut wake = String::from("<switchboard");
-    for (name, value) in attributes {
-        wake += &format!(" {name}=\"{}\"", escape(value));
-    }
-    wake += ">\n";
+    let mut wake = open(&attributes) + "\n";
     if !message.text.is_empty() {
         wake += &format!("  <text>{}</text>\n", escape(&message.text));
     }
@@ -39,6 +35,36 @@ pub fn render(provider: &str, chat_id: &str, group: bool, message: &Message) -> 
         };
     }
     wake + "</switchboard>"
+}
+
+/// Render a reaction added as a `<switchboard>` tag quoting the first 80
+/// characters of the message reacted to, then how to answer it, if at all.
+pub fn reaction(provider: &str, chat_id: &str, group: bool, reaction: &Reaction) -> String {
+    let group = group.to_string();
+    let attributes = [
+        ("provider", provider),
+        ("chat_id", chat_id),
+        ("message_id", &reaction.message_id),
+        ("from", &reaction.from),
+        ("group", &group),
+        ("reaction", &reaction.emoji),
+    ];
+    let quoted: String = reaction.text.chars().take(80).collect();
+    let tag = open(&attributes);
+    let chat_id = escape(chat_id);
+    format!(
+        "{tag}{}</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id {chat_id}); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
+        escape(&quoted)
+    )
+}
+
+/// The opening `<switchboard>` tag with these attributes.
+fn open(attributes: &[(&str, &str)]) -> String {
+    let mut tag = String::from("<switchboard");
+    for (name, value) in attributes {
+        tag += &format!(" {name}=\"{}\"", escape(value));
+    }
+    tag + ">"
 }
 
 fn escape(text: &str) -> String {
@@ -70,6 +96,7 @@ mod tests {
             text: text.to_owned(),
             reply_to: None,
             files,
+            reactions: Vec::new(),
         }
     }
 

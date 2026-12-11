@@ -144,6 +144,7 @@ pub fn message(id: &str, text: &str) -> Message {
         text: text.to_owned(),
         reply_to: None,
         files: Vec::new(),
+        reactions: vec![],
     }
 }
 
@@ -197,6 +198,7 @@ impl Provider for FakeProvider {
                 text: text.unwrap_or_default().to_owned(),
                 reply_to: reply_to.map(str::to_owned),
                 files: files.iter().cloned().map(Attachment::Downloaded).collect(),
+                reactions: vec![],
             });
             id
         })

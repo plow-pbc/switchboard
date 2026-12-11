@@ -5,8 +5,9 @@
 //! message is only dropped when it has no id or no time.
 
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::provider::Message;
+use crate::provider::{Message, Reaction};
 
 /// An attachment still on Linq's servers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,14 +16,29 @@ pub struct RemoteFile {
     pub filename: String,
 }
 
-/// A new message in a chat, from a `message.received` event. Its
-/// attachments are still on Linq's servers, so `message.files` is empty.
+/// Something new in a chat, from a webhook event.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Received {
-    pub chat_id: String,
-    pub message: Message,
-    pub files: Vec<RemoteFile>,
+pub enum Received {
+    /// From `message.received`. Its attachments are still on Linq's
+    /// servers, so `message.files` is empty.
+    Message {
+        chat_id: String,
+        message: Message,
+        files: Vec<RemoteFile>,
+    },
+    /// From `reaction.added`, its `text` not yet read.
+    Reaction { chat_id: String, reaction: Reaction },
 }
+
+/// Linq's tapback types and the emoji each shows as.
+pub(super) const TAPBACKS: [(&str, &str); 6] = [
+    ("love", "❤️"),
+    ("like", "👍"),
+    ("dislike", "👎"),
+    ("laugh", "😂"),
+    ("emphasize", "‼️"),
+    ("question", "❓"),
+];
 
 /// Read the body of one event forwarded by `linq webhooks listen`. Returns
 /// `None` for any other event type and for an event that can't be read.
@@ -30,8 +46,9 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
     #[derive(Deserialize)]
     struct Event {
         event_type: Option<String>,
+        event_id: Option<String>,
         created_at: Option<String>,
-        data: Option<Data>,
+        data: Option<Value>,
     }
     #[derive(Deserialize)]
     struct Data {
@@ -45,25 +62,55 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
     }
 
     let event: Event = serde_json::from_slice(body).ok()?;
+    if event.event_type.as_deref() == Some("reaction.added") {
+        let mut data: LinqReaction = serde_json::from_value(event.data?).ok()?;
+        // Only the first part of a message is addressed, as in `react`.
+        if data.part_index.unwrap_or(0) != 0 {
+            return None;
+        }
+        let chat_id = data.chat_id.take()?;
+        let (message_id, sent) = (data.message_id.take()?, data.reacted_at.take());
+        let (emoji, from) = data.shown()?;
+        let reaction = Reaction {
+            id: event.event_id?,
+            from,
+            sent: sent.or(event.created_at)?,
+            emoji,
+            message_id,
+            text: String::new(),
+        };
+        return Some(Received::Reaction { chat_id, reaction });
+    }
     if event.event_type.as_deref() != Some("message.received") {
         return None;
     }
-    let data = event.data?;
+    let data: Data = serde_json::from_value(event.data?).ok()?;
     let mut message = data.message;
     // Fall back to when the event was created if the message has no time.
     message.created_at = message.created_at.or(event.created_at);
     let (message, files) = message.into_message()?;
-    Some(Received {
+    Some(Received::Message {
         chat_id: data.chat?.id?,
         message,
         files,
     })
 }
 
+/// `"me"` for the connected account, else the handle.
+fn sender(is_from_me: Option<bool>, handle: Option<Handle>) -> String {
+    let handle = handle.unwrap_or_default();
+    if is_from_me.or(handle.is_me) == Some(true) {
+        "me".to_string()
+    } else {
+        handle.handle.unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
 /// A message as Linq sends it, in history and in events.
 #[derive(Deserialize)]
 pub(super) struct LinqMessage {
     id: Option<String>,
+    pub(super) chat_id: Option<String>,
     is_from_me: Option<bool>,
     // History calls the sender `from_handle`; events call it `sender_handle`.
     #[serde(alias = "sender_handle")]
@@ -87,6 +134,38 @@ struct Part {
     value: Option<String>,
     url: Option<String>,
     filename: Option<String>,
+    reactions: Option<Vec<Value>>,
+}
+
+/// A reaction as Linq sends it, on a message part or in a `reaction.added`
+/// event, which names some fields differently and adds where it is.
+#[derive(Deserialize)]
+struct LinqReaction {
+    #[serde(rename = "type", alias = "reaction_type")]
+    kind: Option<String>,
+    custom_emoji: Option<String>,
+    #[serde(alias = "is_from_me")]
+    is_me: Option<bool>,
+    #[serde(alias = "from_handle")]
+    handle: Option<Handle>,
+    chat_id: Option<String>,
+    message_id: Option<String>,
+    part_index: Option<u64>,
+    reacted_at: Option<String>,
+}
+
+impl LinqReaction {
+    /// Its emoji and who left it; `None` for a sticker. A tapback shows as
+    /// its emoji, anything else as its custom emoji, else `?` (an image).
+    fn shown(self) -> Option<(String, String)> {
+        let kind = self.kind.filter(|kind| kind != "sticker")?;
+        let tapback = TAPBACKS.iter().find(|(tapback, _)| *tapback == kind);
+        let emoji = tapback
+            .map(|(_, emoji)| emoji.to_string())
+            .or(self.custom_emoji);
+        let emoji = emoji.unwrap_or_else(|| "?".to_string());
+        Some((emoji, sender(self.is_me, self.handle)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -95,19 +174,29 @@ struct ReplyTo {
 }
 
 impl LinqMessage {
+    /// Its first part's text, if that part is text.
+    pub(super) fn into_first_part_text(self) -> Option<String> {
+        let part = self.parts?.into_iter().next()?;
+        match part.kind.as_deref() {
+            Some("text" | "link") => part.value,
+            _ => None,
+        }
+    }
+
     /// The message, with no files yet, and its attachments still on Linq's
     /// servers for the caller to download.
     pub(super) fn into_message(self) -> Option<(Message, Vec<RemoteFile>)> {
-        let sender = self.from_handle.unwrap_or_default();
-        let from = if self.is_from_me.or(sender.is_me) == Some(true) {
-            "me".to_string()
-        } else {
-            sender.handle.unwrap_or_else(|| "unknown".to_string())
-        };
-
         let mut text = Vec::new();
         let mut files = Vec::new();
+        let mut reactions = Vec::new();
         for part in self.parts.into_iter().flatten() {
+            let shown = part
+                .reactions
+                .into_iter()
+                .flatten()
+                .filter_map(|reaction| serde_json::from_value::<LinqReaction>(reaction).ok())
+                .filter_map(LinqReaction::shown);
+            reactions.extend(shown.map(|(emoji, from)| format!("{emoji} {from}")));
             match (part.kind.as_deref(), part.value, part.url) {
                 (Some("text" | "link"), Some(value), _) => text.push(value),
                 (Some("media"), _, Some(url)) => files.push(RemoteFile {
@@ -120,11 +209,12 @@ impl LinqMessage {
 
         let message = Message {
             id: self.id?,
-            from,
+            from: sender(self.is_from_me, self.from_handle),
             sent: self.sent_at.or(self.created_at)?,
             text: text.join("\n"),
             reply_to: self.reply_to.and_then(|reply_to| reply_to.message_id),
             files: Vec::new(),
+            reactions,
         };
         Some((message, files))
     }
@@ -181,7 +271,7 @@ mod tests {
 
         assert_eq!(
             received,
-            Received {
+            Received::Message {
                 chat_id: "chat-123".into(),
                 message: Message {
                     id: "msg-456".into(),
@@ -190,6 +280,7 @@ mod tests {
                     text: "Can you send me the slides?".into(),
                     reply_to: Some("msg-100".into()),
                     files: vec![],
+                    reactions: vec![],
                 },
                 files: vec![RemoteFile {
                     url: "https://cdn.example.com/photo.jpg".into(),
@@ -208,7 +299,9 @@ mod tests {
         data["sender_handle"]["handle"] = Value::Null;
         data["sent_at"] = Value::Null;
 
-        let Received { message, files, .. } = parse(&event).unwrap();
+        let Some(Received::Message { message, files, .. }) = parse(&event) else {
+            panic!("not a message");
+        };
 
         assert_eq!(message.text, "");
         assert_eq!(files, []);
@@ -224,10 +317,15 @@ mod tests {
             "data": {"id": "msg-456", "chat": {"id": "chat-123"}, "sent_at": "2026-12-04T18:02:11Z"},
         });
 
-        let received = parse(&event).unwrap();
+        let Some(Received::Message {
+            chat_id, message, ..
+        }) = parse(&event)
+        else {
+            panic!("not a message");
+        };
 
-        assert_eq!(received.chat_id, "chat-123");
-        assert_eq!(received.message.from, "unknown");
+        assert_eq!(chat_id, "chat-123");
+        assert_eq!(message.from, "unknown");
     }
 
     #[test]
@@ -238,7 +336,9 @@ mod tests {
             {"type": "text", "value": "hello"},
         ]);
 
-        let Received { message, files, .. } = parse(&event).unwrap();
+        let Some(Received::Message { message, files, .. }) = parse(&event) else {
+            panic!("not a message");
+        };
 
         assert_eq!(message.text, "hello");
         assert_eq!(files, []);
@@ -257,5 +357,48 @@ mod tests {
             assert_eq!(parse(&event), None, "changed {field}");
         }
         assert_eq!(parse_received(b"not json"), None);
+    }
+
+    /// A `reaction.added` event as Linq's docs give it, with fake values.
+    fn reaction_event(kind: &str, custom_emoji: Option<&str>) -> Value {
+        json!({"event_type": "reaction.added", "event_id": "event-789", "data": {
+            "chat_id": "chat-123", "message_id": "msg-456", "part_index": 0,
+            "reaction_type": kind, "custom_emoji": custom_emoji, "is_from_me": false,
+            "from_handle": {"handle": "+15555550100"}, "reacted_at": "2026-12-04T18:05:00Z",
+        }})
+    }
+
+    #[test]
+    fn an_added_reaction_is_read_with_its_emoji_unless_skipped() {
+        let reaction = |emoji: &str, from: &str| {
+            let reaction = Reaction {
+                id: "event-789".into(),
+                from: from.into(),
+                sent: "2026-12-04T18:05:00Z".into(),
+                emoji: emoji.into(),
+                message_id: "msg-456".into(),
+                text: String::new(),
+            };
+            let chat_id = "chat-123".into();
+            Some(Received::Reaction { chat_id, reaction })
+        };
+        let them = "+15555550100";
+        let mut mine = reaction_event("love", None);
+        mine["data"]["is_from_me"] = json!(true);
+        let mut removed = reaction_event("love", None);
+        removed["event_type"] = json!("reaction.removed");
+        let mut later_part = reaction_event("love", None);
+        later_part["data"]["part_index"] = json!(1);
+        for (event, read) in [
+            (reaction_event("emphasize", None), reaction("‼️", them)),
+            (reaction_event("custom", Some("🙌")), reaction("🙌", them)),
+            (reaction_event("custom", None), reaction("?", them)),
+            (mine, reaction("❤️", "me")),
+            (removed, None),
+            (reaction_event("sticker", None), None),
+            (later_part, None),
+        ] {
+            assert_eq!(parse(&event), read, "{event}");
+        }
     }
 }

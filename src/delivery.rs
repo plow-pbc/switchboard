@@ -4,12 +4,13 @@
 //! folder has joined, sent no earlier than the chat counts from in this
 //! session, and not delivered since. It is recorded as delivered only once
 //! the agent tool has taken it. The record is kept in memory: a restarted
-//! session receives the folder's chats from when it started.
+//! session receives the folder's chats from when it started. A reaction
+//! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::AgentTool;
-use crate::provider::{Inbound, Message, Page, Provider, instant};
+use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
 use crate::tools::Joined;
 use crate::wake;
 
@@ -26,8 +27,8 @@ pub struct Delivery<'a, S, A> {
     /// The folder's joined chats.
     joined: &'a Joined,
     agent: A,
-    /// The ids of the messages delivered, by chat id. An id is unique within
-    /// its chat, so a set outlives leaving and joining again.
+    /// The ids of the messages and reactions delivered, by chat id. An id is
+    /// unique within its chat, so a set outlives leaving and joining again.
     delivered: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -66,6 +67,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         loop {
             match self.service.receive().await {
                 Inbound::Message { chat_id, message } => self.arrived(&chat_id, &message).await,
+                Inbound::Reaction { chat_id, reaction } => self.reacted(&chat_id, &reaction).await,
                 Inbound::CatchUp => self.catch_up().await,
             }
         }
@@ -96,35 +98,55 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     }
 
     /// Deliver a message, live or from a catch-up, if it wakes the agent.
-    /// That is checked before the service is asked whether the chat is a
-    /// group, since a catch-up sees mostly messages already delivered, and
-    /// again last thing before the wake: the chat may have been left while a
-    /// service call waited.
     pub async fn arrived(&mut self, chat_id: &str, message: &Message) {
-        if !self.is_new(chat_id, message) {
+        let render = |provider: &str, group| wake::render(provider, chat_id, group, message);
+        let (id, from, sent) = (&message.id, &message.from, &message.sent);
+        self.wake(chat_id, id, from, sent, render).await;
+    }
+
+    /// Deliver a reaction added, live, if it wakes the agent.
+    pub async fn reacted(&mut self, chat_id: &str, reaction: &Reaction) {
+        let render = |provider: &str, group| wake::reaction(provider, chat_id, group, reaction);
+        // With its message's id, as an event id is unique within its chat only.
+        let id = &format!("{}/{}", reaction.message_id, reaction.id);
+        self.wake(chat_id, id, &reaction.from, &reaction.sent, render)
+            .await;
+    }
+
+    /// Wake the agent with what `render` gives if `id` wakes it, and record
+    /// it delivered once the agent tool has taken it. That is checked before
+    /// the service is asked whether the chat is a group, since a catch-up sees
+    /// mostly messages already delivered, and again last thing before the
+    /// wake: the chat may have been left while a service call waited.
+    async fn wake(
+        &mut self,
+        chat_id: &str,
+        id: &str,
+        from: &str,
+        sent: &str,
+        render: impl FnOnce(&str, bool) -> String,
+    ) {
+        if !self.is_new(chat_id, id, from, sent) {
             return;
         }
         let group = self.is_group(chat_id).await;
-        if !self.is_new(chat_id, message) {
-            return;
-        }
-        let wake = wake::render(&self.provider, chat_id, group, message);
-        if self.agent.deliver(&wake).await {
+        let text = render(&self.provider, group);
+        if self.is_new(chat_id, id, from, sent) && self.agent.deliver(&text).await {
             let ids = self.delivered.entry(chat_id.to_owned()).or_default();
-            ids.insert(message.id.clone());
+            ids.insert(id.to_owned());
         }
     }
 
-    /// Whether a message wakes the agent: it is from someone else, in a
-    /// joined chat, sent no earlier than the chat counts from, and not
-    /// delivered yet.
-    fn is_new(&self, chat_id: &str, message: &Message) -> bool {
+    /// Whether `id`, from `from` at `sent`, wakes the agent: it is from
+    /// someone else, in a joined chat, no earlier than the chat counts from,
+    /// and not delivered yet.
+    fn is_new(&self, chat_id: &str, id: &str, from: &str, sent: &str) -> bool {
         let Some(since) = self.joined.since(chat_id) else {
             return false;
         };
         let delivered = self.delivered.get(chat_id);
-        let delivered = delivered.is_some_and(|ids| ids.contains(&message.id));
-        message.from != "me" && instant(&message.sent) >= instant(&since) && !delivered
+        let delivered = delivered.is_some_and(|ids| ids.contains(id));
+        from != "me" && instant(sent) >= instant(&since) && !delivered
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the

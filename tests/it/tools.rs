@@ -244,10 +244,15 @@ async fn history_pages_back_and_marks_missing_files() {
         ("msg-2", "middle", vec![photo]),
         ("msg-3", "newest", vec![]),
     ] {
+        let reactions = match id {
+            "msg-2" => vec!["❤️ +1 555 0100".to_owned(), "👍 me".to_owned()],
+            _ => vec![],
+        };
         service.push(
             "chat-123",
             Message {
                 files,
+                reactions,
                 ..message(id, text)
             },
         );
@@ -267,6 +272,9 @@ async fn history_pages_back_and_marks_missing_files() {
         json!([{"path": "/tmp/photo.jpg"}])
     );
     assert_eq!(newest["messages"][1].get("reply_to"), None);
+    let reactions = json!(["❤️ +1 555 0100", "👍 me"]);
+    assert_eq!(newest["messages"][0]["reactions"], reactions);
+    assert_eq!(newest["messages"][1].get("reactions"), None);
 
     let mut older = chat.clone();
     older["cursor"] = newest["next_cursor"].clone();

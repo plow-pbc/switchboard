@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::markdown;
-use super::message::{Handle, LinqMessage, RemoteFile};
+use super::message::{Handle, LinqMessage, RemoteFile, TAPBACKS};
 use crate::error::{Code, ToolError};
 use crate::provider::{Chat, Listing, Message, Page};
 
@@ -191,10 +191,11 @@ impl Client {
         Ok(pairs.map(|w| (w.id, w.target_url)).collect())
     }
 
-    /// Subscribe `target_url` to new messages. Linq gives the signing secret
-    /// only now.
+    /// Subscribe `target_url` to new messages and reactions. Linq gives the
+    /// signing secret only now.
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
-        let body = json!({"target_url": target_url, "subscribed_events": ["message.received"]});
+        let events = ["message.received", "reaction.added"];
+        let body = json!({"target_url": target_url, "subscribed_events": events});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
         read_json(self.call_targeting(request).await?).await
     }
@@ -262,6 +263,17 @@ impl Client {
             items: messages.collect(),
             next_cursor: rows.next_cursor,
         })
+    }
+
+    /// The text of message `message_id`'s first part, if Linq gives the
+    /// message, it is in chat `chat_id` and that part is text.
+    /// Given up on after 3 seconds, so it can't hold up the messages behind it.
+    pub async fn message_text(&self, chat_id: &str, message_id: &str) -> Option<String> {
+        let url = self.url(&["v3", "messages", message_id]).ok()?;
+        let request = self.http.get(url).timeout(Duration::from_secs(3));
+        let message: LinqMessage = read_json(self.call(request).await.ok()?).await.ok()?;
+        (message.chat_id.as_deref() == Some(chat_id)).then_some(())?;
+        message.into_first_part_text()
     }
 
     /// Read one page of a list, its rows still to be decoded one by one so
@@ -485,15 +497,10 @@ fn read_api_key(path: &Path, profile: Option<&str>) -> Result<String, ToolError>
 /// The iMessage tapback for an emoji, if it has one. The emoji may come with
 /// or without the U+FE0F variation selector.
 fn tapback(emoji: &str) -> Option<&'static str> {
-    match emoji.trim_end_matches('\u{FE0F}') {
-        "❤" => Some("love"),
-        "👍" => Some("like"),
-        "👎" => Some("dislike"),
-        "😂" => Some("laugh"),
-        "‼" => Some("emphasize"),
-        "❓" => Some("question"),
-        _ => None,
-    }
+    let emoji = emoji.trim_end_matches('\u{FE0F}');
+    TAPBACKS
+        .iter()
+        .find_map(|&(kind, glyph)| (glyph.trim_end_matches('\u{FE0F}') == emoji).then_some(kind))
 }
 
 /// Linq needs a declared content type for each upload; it accepts a fixed
@@ -633,6 +640,16 @@ pub(crate) mod tests {
                 (StatusCode::CREATED, created)
             }
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),
+            ("GET", "/v3/messages/msg-457") => (
+                StatusCode::OK,
+                messages_page(&fake.url)["messages"][0].take(),
+            ),
+            ("GET", "/v3/messages/msg-photo") => (
+                StatusCode::OK,
+                json!({"id": "msg-photo", "chat_id": "chat-123", "sent_at": "2026-12-04T18:04:00Z",
+                    "parts": [{"type": "media", "url": "https://cdn.example.com/a.jpg"},
+                        {"type": "text", "value": "Book it?"}]}),
+            ),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             ("GET", "/v3/chats/chat-odd/messages") => (StatusCode::OK, json!(["not a page"])),
             _ => (StatusCode::OK, json!({})),
@@ -677,7 +694,11 @@ pub(crate) mod tests {
                     "chat_id": "chat-123",
                     "is_from_me": true,
                     "from_handle": {"handle": "+15555550199", "is_me": true},
-                    "parts": [{"type": "text", "value": "On it", "reactions": null}],
+                    "parts": [{"type": "text", "value": "On it", "reactions": [
+                        {"type": "love", "is_me": false, "handle": {"handle": "+15555550100"}},
+                        {"type": "sticker", "is_me": false, "handle": {"handle": "+15555550100"}},
+                        null,
+                    ]}],
                     "sent_at": "2026-12-04T18:03:00Z",
                     "created_at": "2026-12-04T18:03:00Z",
                 },
@@ -1004,6 +1025,8 @@ pub(crate) mod tests {
                         text: "On it".into(),
                         reply_to: None,
                         files: vec![],
+                        // Neither a sticker nor an unreadable entry is shown.
+                        reactions: vec!["❤️ +15555550100".into()],
                     },
                     vec![]
                 ),
@@ -1015,6 +1038,7 @@ pub(crate) mod tests {
                         text: String::new(),
                         reply_to: None,
                         files: vec![],
+                        reactions: vec![],
                     },
                     vec![RemoteFile {
                         url: format!("{}/cdn/photo.jpg", linq.url),

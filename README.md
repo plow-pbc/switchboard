@@ -78,6 +78,11 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
 
 *(To use a Linq CLI profile other than the current one in this folder, add `profile = "work"` under `[linq]`.)*
 
+With a direct integration or ACP, another participant's tapback or emoji
+reaction on the first part of a message in a joined chat wakes the agent.
+The wake quotes the message when available. MCP Events and polling show
+reactions only in `history`.
+
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any
   POST on its port without verifying signatures (`webhook_url` verifies Linq's
@@ -189,7 +194,9 @@ pi
 Installs switchboard's Pi extension and writes `switchboard.toml` in the
 current folder (run `/reload` in already-open Pi sessions; other folders need
 their own `switchboard.toml`). Ask: *"Find my chat with `list_chats`, join it,
-and say hi."* Remove with `switchboard uninstall pi`.
+and say hi."* Remove with `switchboard uninstall pi`. After updating
+switchboard, run `switchboard install pi` again, then `/reload` open Pi
+sessions, so Pi gets the new guidance.
 
 ## Any other agent: MCP
 
@@ -252,7 +259,7 @@ Every chat service exposes the same seven MCP tools:
 | `send` | Send text or local files to a chat, optionally replying to a message (does not join the chat). |
 | `react` | Add or remove one emoji reaction on a message (does not join the chat). |
 | `typing` | Show a typing indicator in a chat once (Linq only), before a reply; a `send` or `react` there clears it. |
-| `history` | Read recent messages in a chat (oldest first), with paths to downloaded files. |
+| `history` | Read recent messages in a chat (oldest first), with paths to downloaded files and, on Linq, each message's reactions. |
 
 ## Configuration
 

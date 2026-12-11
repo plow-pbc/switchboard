@@ -234,6 +234,20 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// Check that `received` is message `message_id` in `received_event`'s chat.
+    fn assert_message(received: Option<Received>, message_id: &str) {
+        let Some(Received::Message {
+            chat_id, message, ..
+        }) = received
+        else {
+            panic!("not a message: {received:?}");
+        };
+        assert_eq!(
+            (chat_id.as_str(), message.id.as_str()),
+            ("chat-123", message_id)
+        );
+    }
+
     fn received_event(message_id: &str) -> String {
         serde_json::json!({
             "event_type": "message.received",
@@ -297,10 +311,8 @@ pub(crate) mod tests {
         for response in [other, garbage, first, second] {
             assert_eq!(response.status(), 200);
         }
-        let first = listener.next().await.unwrap();
-        assert_eq!(first.chat_id, "chat-123");
-        assert_eq!(first.message.id, "msg-1");
-        assert_eq!(listener.next().await.unwrap().message.id, "msg-2");
+        assert_message(listener.next().await, "msg-1");
+        assert_message(listener.next().await, "msg-2");
     }
 
     #[tokio::test]
@@ -369,7 +381,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(listener.next().await.unwrap().message.id, "msg-1");
+        assert_message(listener.next().await, "msg-1");
         assert_eq!(listener.next().await, None);
     }
 

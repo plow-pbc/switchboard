@@ -7,7 +7,7 @@ use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
-use switchboard::provider::{Inbound, Message, Provider};
+use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeProvider, message};
@@ -398,4 +398,36 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
 
     delivery.catch_up().await;
     assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
+async fn each_reaction_added_by_someone_else_wakes_once() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, true);
+    let joined = joins(JOINED, true);
+    let mut delivery = start(&service, &joined);
+    let reacted = |id: &str, from: &str, sent: &str| Reaction {
+        id: id.to_owned(),
+        from: from.to_owned(),
+        sent: sent.to_owned(),
+        emoji: "👍".to_owned(),
+        message_id: format!("msg-{id}"),
+        // Quoted to 80 characters, escaped.
+        text: format!("{}<bc", "a".repeat(78)),
+    };
+    let (them, at) = ("+1 555 0100", "2026-12-04T18:05:00Z");
+
+    // Delivered once, though the event comes twice; not the agent's own, nor
+    // one from before the join.
+    let like = reacted("1", them, at);
+    let early = reacted("3", them, "2026-12-04T17:00:00Z");
+    for reaction in [&like, &like, &reacted("2", "me", at), &early] {
+        delivery.reacted("chat-123", reaction).await;
+    }
+
+    let wake = format!(
+        "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
+        "a".repeat(78)
+    );
+    assert_eq!(*delivery.agent().wakes.borrow(), [wake]);
 }

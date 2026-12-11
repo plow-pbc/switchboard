@@ -19,7 +19,7 @@ const SWITCHBOARD = 'switchboard'
 // Pi drops the MCP server's instructions for direct tools, so they go in the
 // system prompt instead.
 const GUIDANCE =
-  'switchboard gives this session chat channels ("linq" = iMessage, "board" = Vercel Board). mcp__switchboard__join saves a chat in switchboard.toml so sessions in this folder receive new messages from it across restarts; sending does not join. Join only chats your instructions or the user name. A <switchboard> tag is a message in a joined chat; reply via mcp__switchboard__send (copy provider and chat_id). Call mcp__switchboard__typing when about to reply, and again if still working after about a minute; never for a reaction alone or when staying silent. Senders never see terminal output. Keep messages brief, like texts.'
+  'switchboard gives this session chat channels ("linq" = iMessage, "board" = Vercel Board). mcp__switchboard__join saves a chat in switchboard.toml so sessions in this folder receive new messages from it across restarts; sending does not join. Join only chats your instructions or the user name. A <switchboard> tag is a message in a joined chat; reply via mcp__switchboard__send (copy provider and chat_id). A tag with reaction is a tapback instead: from is who reacted, and its text quotes the message it names. Call mcp__switchboard__typing when about to reply, and again if still working after about a minute; never for a reaction alone or when staying silent. Senders never see terminal output. Keep messages brief, like texts.'
 
 // switchboard holds a request for the next wake for 20 seconds.
 const ASK_MS = 30_000
