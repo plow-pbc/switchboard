@@ -174,6 +174,15 @@ struct ReplyTo {
 }
 
 impl LinqMessage {
+    /// Its first part's text, if that part is text.
+    pub(super) fn into_first_part_text(self) -> Option<String> {
+        let part = self.parts?.into_iter().next()?;
+        match part.kind.as_deref() {
+            Some("text" | "link") => part.value,
+            _ => None,
+        }
+    }
+
     /// The message, with no files yet, and its attachments still on Linq's
     /// servers for the caller to download.
     pub(super) fn into_message(self) -> Option<(Message, Vec<RemoteFile>)> {

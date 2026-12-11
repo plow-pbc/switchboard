@@ -194,7 +194,9 @@ pi
 Installs switchboard's Pi extension and writes `switchboard.toml` in the
 current folder (run `/reload` in already-open Pi sessions; other folders need
 their own `switchboard.toml`). Ask: *"Find my chat with `list_chats`, join it,
-and say hi."* Remove with `switchboard uninstall pi`.
+and say hi."* Remove with `switchboard uninstall pi`. After updating
+switchboard, run `switchboard install pi` again, then `/reload` open Pi
+sessions, so Pi gets the new guidance.
 
 ## Any other agent: MCP
 

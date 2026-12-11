@@ -265,15 +265,15 @@ impl Client {
         })
     }
 
-    /// The text of message `message_id`, if Linq gives it and it is in chat
-    /// `chat_id`.
+    /// The text of message `message_id`'s first part, if Linq gives the
+    /// message, it is in chat `chat_id` and that part is text.
     pub async fn message_text(&self, chat_id: &str, message_id: &str) -> Option<String> {
         let request = self
             .http
             .get(self.url(&["v3", "messages", message_id]).ok()?);
         let message: LinqMessage = read_json(self.call(request).await.ok()?).await.ok()?;
         (message.chat_id.as_deref() == Some(chat_id)).then_some(())?;
-        Some(message.into_message()?.0.text)
+        message.into_first_part_text()
     }
 
     /// Read one page of a list, its rows still to be decoded one by one so
@@ -643,6 +643,12 @@ pub(crate) mod tests {
             ("GET", "/v3/messages/msg-457") => (
                 StatusCode::OK,
                 messages_page(&fake.url)["messages"][0].take(),
+            ),
+            ("GET", "/v3/messages/msg-photo") => (
+                StatusCode::OK,
+                json!({"id": "msg-photo", "chat_id": "chat-123", "sent_at": "2026-12-04T18:04:00Z",
+                    "parts": [{"type": "media", "url": "https://cdn.example.com/a.jpg"},
+                        {"type": "text", "value": "Book it?"}]}),
             ),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             ("GET", "/v3/chats/chat-odd/messages") => (StatusCode::OK, json!(["not a page"])),

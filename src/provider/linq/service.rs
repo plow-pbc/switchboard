@@ -877,6 +877,7 @@ mod tests {
         let reactions = [
             ("chat-123", "msg-gone"),
             ("chat-other", "msg-457"),
+            ("chat-123", "msg-photo"),
             ("chat-123", "msg-457"),
         ];
         let mut forward = LISTENING.to_owned();
@@ -896,7 +897,8 @@ mod tests {
             };
             quoted.push(reaction.text);
         }
-        assert_eq!(quoted, ["", "", "On it"]);
+        // Only a first part's text is quoted, not text after a photo.
+        assert_eq!(quoted, ["", "", "", "On it"]);
     }
 
     #[tokio::test]
