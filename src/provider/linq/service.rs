@@ -586,14 +586,41 @@ impl Provider for LinqProvider {
                     received
                 }
             };
-            if let Some(Received {
-                chat_id,
-                mut message,
-                files,
-            }) = received
-            {
-                message.files = self.attachments(&chat_id, &message.id, &files).await;
-                return Inbound::Message { chat_id, message };
+            match received {
+                Some(Received::Message {
+                    chat_id,
+                    mut message,
+                    files,
+                }) => {
+                    message.files = self.attachments(&chat_id, &message.id, &files).await;
+                    return Inbound::Message { chat_id, message };
+                }
+                Some(Received::Reaction {
+                    chat_id,
+                    id,
+                    sent,
+                    reaction,
+                    message_id,
+                }) => {
+                    let read = async { self.client()?.get_message(&message_id).await };
+                    match read.await {
+                        Ok(message) => {
+                            return Inbound::Reaction {
+                                chat_id,
+                                id,
+                                sent,
+                                reaction,
+                                message,
+                            };
+                        }
+                        Err(error) => eprintln!(
+                            "switchboard: can't read the message reacted to: {}",
+                            error.message
+                        ),
+                    }
+                    continue;
+                }
+                None => {}
             }
             if Instant::now() >= self.catch_up_at.get() {
                 self.catch_up_at.set(Instant::now() + CATCH_UP_EVERY);
@@ -860,6 +887,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reaction_arrives_with_the_message_it_is_on() {
+        let api = fake_api(StatusCode::OK).await;
+        let event = |message_id: &str| {
+            json!({
+                "event_type": "reaction.added",
+                "event_id": format!("event-{message_id}"),
+                "data": {
+                    "chat_id": "chat-123",
+                    "message_id": message_id,
+                    "reaction_type": "like",
+                    "from_handle": {"handle": "+15555550100"},
+                    "reacted_at": "2026-12-04T18:05:00Z",
+                },
+            })
+        };
+        // The first is on a message Linq can't give, so it is skipped.
+        let forward = format!(
+            "{LISTENING}\ncurl -s --data-binary '{}' \"$4\"\ncurl -s --data-binary '{}' \"$4\"\nsleep 5",
+            event("msg-gone"),
+            event("msg-457"),
+        );
+        let (service, _) = service("reaction", &api.url, &forward).await;
+
+        let Inbound::Reaction {
+            id,
+            reaction,
+            message,
+            ..
+        } = service.receive().await
+        else {
+            panic!("expected a reaction");
+        };
+
+        assert_eq!(id, "event-msg-457");
+        assert_eq!(reaction.emoji, "👍");
+        assert_eq!(
+            (message.from.as_str(), message.text.as_str()),
+            ("me", "On it")
+        );
+    }
+
+    #[tokio::test]
     async fn the_same_message_id_in_two_chats_keeps_two_attachments() {
         let api = fake_api(StatusCode::OK).await;
         let event = |chat_id: &str| {
@@ -1024,7 +1093,7 @@ mod tests {
             let seen = api.seen.lock().unwrap();
             if let Some(created) = seen.iter().find(|s| s.method == "POST") {
                 let marked = format!("{URL}?switchboard=1");
-                let events = json!(["message.received"]);
+                let events = json!(["message.received", "reaction.added"]);
                 let body = json!({"target_url": marked, "subscribed_events": events});
                 assert_eq!(created.json(), body);
             }
@@ -1157,7 +1226,8 @@ mod tests {
 
         std::fs::write(&path, webhook_config("https://new.example.com/linq", port)).unwrap();
         assert_eq!(service.receive().await, Inbound::CatchUp);
-        let target = json!({"target_url": "https://new.example.com/linq?switchboard=1"});
+        let events = ["message.received", "reaction.added"];
+        let target = json!({"target_url": "https://new.example.com/linq?switchboard=1", "subscribed_events": events});
         let put = ("/v3/webhook-subscriptions/sub-new".to_owned(), target);
         assert_eq!(pointed(&api), std::slice::from_ref(&put));
 
@@ -1248,7 +1318,7 @@ mod tests {
             let seen = api.seen.lock().unwrap();
             let put = seen.iter().find(|s| s.method == "PUT").expect(name);
             assert_eq!(put.path, "/v3/webhook-subscriptions/sub-new");
-            assert_eq!(put.json(), json!({"target_url": target(2)}), "{name}");
+            assert_eq!(put.json()["target_url"], target(2), "{name}");
             assert!(!folder.join("runs").exists(), "{name}: no relay");
         }
     }

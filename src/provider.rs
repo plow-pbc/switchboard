@@ -47,6 +47,15 @@ pub struct Message {
     pub text: String,
     pub reply_to: Option<String>,
     pub files: Vec<Attachment>,
+    pub reactions: Vec<Reaction>,
+}
+
+/// An emoji reaction on a message, and who left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    /// The reactor's handle, or `"me"` for the connected account.
+    pub from: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +110,15 @@ pub async fn newer_than<T>(
 pub enum Inbound {
     /// A new message, its attachments already downloaded.
     Message { chat_id: String, message: Message },
+    /// A reaction left on `message`. `id` is unique to this reaction event
+    /// and `sent` is when it was left.
+    Reaction {
+        chat_id: String,
+        id: String,
+        sent: String,
+        reaction: Reaction,
+        message: Message,
+    },
     /// Messages may have been missed, so the caller reads recent history to
     /// catch up: the connection to the service was lost and is back, or may
     /// have stopped delivering without saying so.

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::markdown;
-use super::message::{Handle, LinqMessage, RemoteFile};
+use super::message::{Handle, LinqMessage, RemoteFile, TAPBACKS};
 use crate::error::{Code, ToolError};
 use crate::provider::{Chat, Listing, Message, Page};
 
@@ -35,6 +35,8 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
 }
 
 const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
+/// The events switchboard's webhook subscriptions receive.
+const EVENTS: [&str; 2] = ["message.received", "reaction.added"];
 
 /// What a webhook call fails with while Linq can't resolve a new host yet.
 pub const UNRESOLVED: &str = "Linq can't resolve the webhook host yet.";
@@ -191,18 +193,20 @@ impl Client {
         Ok(pairs.map(|w| (w.id, w.target_url)).collect())
     }
 
-    /// Subscribe `target_url` to new messages. Linq gives the signing secret
-    /// only now.
+    /// Subscribe `target_url` to new messages and reactions. Linq gives the
+    /// signing secret only now.
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
-        let body = json!({"target_url": target_url, "subscribed_events": ["message.received"]});
+        let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
         read_json(self.call_targeting(request).await?).await
     }
 
-    /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
+    /// Send subscription `id`'s deliveries to `target_url`, keeping its
+    /// secret, and subscribe it to the events `create_webhook` does.
     pub async fn point_webhook(&self, id: &str, target_url: &str) -> Result<(), ToolError> {
         let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
-        let request = self.http.put(url).json(&json!({"target_url": target_url}));
+        let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
+        let request = self.http.put(url).json(&body);
         self.call_targeting(request).await?;
         Ok(())
     }
@@ -262,6 +266,15 @@ impl Client {
             items: messages.collect(),
             next_cursor: rows.next_cursor,
         })
+    }
+
+    /// One message, its attachments not downloaded.
+    pub async fn get_message(&self, message_id: &str) -> Result<Message, ToolError> {
+        let request = self.http.get(self.url(&["v3", "messages", message_id])?);
+        let read = async { read_json::<LinqMessage>(self.call(request).await?).await };
+        let message = read.await.map_err(|error| failed(error.message))?;
+        let message = message.into_message().map(|(message, _)| message);
+        message.ok_or_else(|| failed("Linq's message has no id or time"))
     }
 
     /// Read one page of a list, its rows still to be decoded one by one so
@@ -485,15 +498,11 @@ fn read_api_key(path: &Path, profile: Option<&str>) -> Result<String, ToolError>
 /// The iMessage tapback for an emoji, if it has one. The emoji may come with
 /// or without the U+FE0F variation selector.
 fn tapback(emoji: &str) -> Option<&'static str> {
-    match emoji.trim_end_matches('\u{FE0F}') {
-        "❤" => Some("love"),
-        "👍" => Some("like"),
-        "👎" => Some("dislike"),
-        "😂" => Some("laugh"),
-        "‼" => Some("emphasize"),
-        "❓" => Some("question"),
-        _ => None,
-    }
+    let plain = |emoji: &str| emoji.trim_end_matches('\u{FE0F}').to_owned();
+    let found = TAPBACKS
+        .iter()
+        .find(|(_, tapback)| plain(tapback) == plain(emoji));
+    found.map(|(kind, _)| *kind)
 }
 
 /// Linq needs a declared content type for each upload; it accepts a fixed
@@ -633,6 +642,10 @@ pub(crate) mod tests {
                 (StatusCode::CREATED, created)
             }
             ("GET", "/v3/chats/chat-123/messages") => (StatusCode::OK, messages_page(&fake.url)),
+            ("GET", "/v3/messages/msg-457") => (
+                StatusCode::OK,
+                messages_page(&fake.url)["messages"][0].take(),
+            ),
             ("GET", "/v3/chats/chat-down/messages") => (StatusCode::BAD_GATEWAY, json!({})),
             ("GET", "/v3/chats/chat-odd/messages") => (StatusCode::OK, json!(["not a page"])),
             _ => (StatusCode::OK, json!({})),
@@ -1004,6 +1017,7 @@ pub(crate) mod tests {
                         text: "On it".into(),
                         reply_to: None,
                         files: vec![],
+                        reactions: vec![],
                     },
                     vec![]
                 ),
@@ -1015,6 +1029,7 @@ pub(crate) mod tests {
                         text: String::new(),
                         reply_to: None,
                         files: vec![],
+                        reactions: vec![],
                     },
                     vec![RemoteFile {
                         url: format!("{}/cdn/photo.jpg", linq.url),

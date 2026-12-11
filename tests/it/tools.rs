@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use switchboard::config::Config;
 use switchboard::error::{Code, ToolError};
-use switchboard::provider::{Attachment, Message};
+use switchboard::provider::{Attachment, Message, Reaction};
 use switchboard::tools::Tools;
 
 use crate::fake::{FakeProvider, message};
@@ -244,10 +244,19 @@ async fn history_pages_back_and_marks_missing_files() {
         ("msg-2", "middle", vec![photo]),
         ("msg-3", "newest", vec![]),
     ] {
+        let reaction = |emoji: &str, from: &str| Reaction {
+            emoji: emoji.to_owned(),
+            from: from.to_owned(),
+        };
+        let reactions = match id {
+            "msg-2" => vec![reaction("❤️", "+1 555 0100"), reaction("👍", "me")],
+            _ => vec![],
+        };
         service.push(
             "chat-123",
             Message {
                 files,
+                reactions,
                 ..message(id, text)
             },
         );
@@ -267,6 +276,9 @@ async fn history_pages_back_and_marks_missing_files() {
         json!([{"path": "/tmp/photo.jpg"}])
     );
     assert_eq!(newest["messages"][1].get("reply_to"), None);
+    let reactions = json!(["❤️ +1 555 0100", "👍 me"]);
+    assert_eq!(newest["messages"][0]["reactions"], reactions);
+    assert_eq!(newest["messages"][1].get("reactions"), None);
 
     let mut older = chat.clone();
     older["cursor"] = newest["next_cursor"].clone();

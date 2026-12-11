@@ -129,6 +129,7 @@ impl BoardProvider {
             reply_to: posted.reply_to.or(posted.re),
             // Attachments aren't downloaded.
             files: vec![Attachment::Unavailable; posted.attachments.len()],
+            reactions: vec![],
         })
     }
 }

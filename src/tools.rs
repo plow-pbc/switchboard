@@ -264,7 +264,7 @@ impl<S: Provider> Tools<S> {
             ),
             tool(
                 "history",
-                "Read recent messages oldest first, with local file paths (or unavailable: true). In results, from is the sender, or \"me\" for this account.",
+                "Read recent messages oldest first, with local file paths (or unavailable: true) and reactions (\"emoji from\"). In results, from is the sender, or \"me\" for this account.",
                 json!({
                     "provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT),
                     "cursor": cursor("next_cursor from a previous history call for older messages."),
@@ -518,6 +518,13 @@ fn message_json(message: &Message) -> Value {
     });
     if let Some(reply_to) = &message.reply_to {
         result["reply_to"] = json!(reply_to);
+    }
+    if !message.reactions.is_empty() {
+        let reactions = message.reactions.iter();
+        let reactions: Vec<String> = reactions
+            .map(|r| format!("{} {}", r.emoji, r.from))
+            .collect();
+        result["reactions"] = json!(reactions);
     }
     result
 }

@@ -7,7 +7,7 @@ use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
-use switchboard::provider::{Inbound, Message, Provider};
+use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeProvider, message};
@@ -398,4 +398,51 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
 
     delivery.catch_up().await;
     assert!(delivery.agent().delivered().is_empty());
+}
+
+#[tokio::test]
+async fn a_reaction_wakes_in_one_to_one_and_in_a_group_only_on_our_message() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    service.add_chat("chat-group", None, true);
+    let joined = joins(JOINED, true);
+    joined.join("chat-group", JOINED).unwrap();
+    let mut delivery = start(&service, &joined);
+    let like = Reaction {
+        emoji: "👍".to_owned(),
+        from: "+1 555 0100".to_owned(),
+    };
+    let mine = Reaction {
+        from: "me".to_owned(),
+        ..like.clone()
+    };
+    let at = "2026-12-04T18:05:00Z";
+    let theirs = from_them("msg-1", "2026-12-04T18:01:00Z");
+    let ours = |id: &str| from_me(id, "2026-12-04T18:01:00Z");
+
+    // Delivered once, though the event comes twice.
+    delivery
+        .reacted("chat-123", "event-1", at, &like, &theirs)
+        .await;
+    delivery
+        .reacted("chat-123", "event-1", at, &like, &theirs)
+        .await;
+    // The agent's own reaction, and one from before the join.
+    let early = "2026-12-04T17:00:00Z";
+    delivery
+        .reacted("chat-123", "event-2", at, &mine, &theirs)
+        .await;
+    delivery
+        .reacted("chat-123", "event-3", early, &like, &ours("msg-2"))
+        .await;
+    // In a group, only the one on the agent's message.
+    let theirs_in_group = from_them("msg-3", "2026-12-04T18:01:00Z");
+    delivery
+        .reacted("chat-group", "event-4", at, &like, &theirs_in_group)
+        .await;
+    delivery
+        .reacted("chat-group", "event-5", at, &like, &ours("msg-4"))
+        .await;
+
+    assert_eq!(delivery.agent().delivered(), ["msg-1", "msg-4"]);
 }

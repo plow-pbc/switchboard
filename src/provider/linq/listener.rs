@@ -234,6 +234,16 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// The chat and message ids of a received message.
+    fn ids(received: Option<Received>) -> (String, String) {
+        match received {
+            Some(Received::Message {
+                chat_id, message, ..
+            }) => (chat_id, message.id),
+            other => panic!("not a message: {other:?}"),
+        }
+    }
+
     fn received_event(message_id: &str) -> String {
         serde_json::json!({
             "event_type": "message.received",
@@ -297,10 +307,11 @@ pub(crate) mod tests {
         for response in [other, garbage, first, second] {
             assert_eq!(response.status(), 200);
         }
-        let first = listener.next().await.unwrap();
-        assert_eq!(first.chat_id, "chat-123");
-        assert_eq!(first.message.id, "msg-1");
-        assert_eq!(listener.next().await.unwrap().message.id, "msg-2");
+        assert_eq!(
+            ids(listener.next().await),
+            ("chat-123".into(), "msg-1".into())
+        );
+        assert_eq!(ids(listener.next().await).1, "msg-2");
     }
 
     #[tokio::test]
@@ -369,7 +380,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(listener.next().await.unwrap().message.id, "msg-1");
+        assert_eq!(ids(listener.next().await).1, "msg-1");
         assert_eq!(listener.next().await, None);
     }
 
