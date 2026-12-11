@@ -8,6 +8,7 @@
 //! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -18,6 +19,8 @@ use crate::wake;
 const CATCH_UP_PAGE: usize = 50;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
+/// How long to wait before trying again to listen, after it failed.
+const LISTEN_RETRY: Duration = Duration::from_secs(60);
 
 /// The delivery of one chat service's messages to one agent tool.
 pub struct Delivery<'a, S, A> {
@@ -52,17 +55,25 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Start listening if the folder has joined chats (else, or if that
-    /// fails, `join` starts it), then deliver messages as they arrive and
-    /// catch up when the service says to, which it does once it listens,
-    /// until the process ends. Each `receive` runs to the end, never
-    /// cancelled: it may be partway through downloading a message's
-    /// attachments.
+    /// Start listening if the folder has joined chats (else `join` starts
+    /// it), then deliver messages as they arrive and catch up when the
+    /// service says to, which it does once it listens, until the process
+    /// ends. While listening fails, the agent is told once, and the joined
+    /// chats are caught up and listening tried again every `LISTEN_RETRY`.
+    /// Each `receive` runs to the end, never cancelled: it may be partway
+    /// through downloading a message's attachments.
     pub async fn run(&mut self) {
-        if !self.joined.to_catch_up().is_empty()
+        let mut told = false;
+        while !self.joined.to_catch_up().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
+            if !told {
+                let notice = wake::not_receiving(&self.provider, &error.message);
+                told = self.agent.deliver(&notice).await;
+            }
+            self.catch_up().await;
+            tokio::time::sleep(LISTEN_RETRY).await;
         }
         loop {
             match self.service.receive().await {
