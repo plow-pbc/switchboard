@@ -134,7 +134,7 @@ struct Part {
     value: Option<String>,
     url: Option<String>,
     filename: Option<String>,
-    reactions: Option<Vec<LinqReaction>>,
+    reactions: Option<Vec<Value>>,
 }
 
 /// A reaction as Linq sends it, on a message part or in a `reaction.added`
@@ -185,6 +185,7 @@ impl LinqMessage {
                 .reactions
                 .into_iter()
                 .flatten()
+                .filter_map(|reaction| serde_json::from_value::<LinqReaction>(reaction).ok())
                 .filter_map(LinqReaction::shown);
             reactions.extend(shown.map(|(emoji, from)| format!("{emoji} {from}")));
             match (part.kind.as_deref(), part.value, part.url) {

@@ -497,11 +497,10 @@ fn read_api_key(path: &Path, profile: Option<&str>) -> Result<String, ToolError>
 /// The iMessage tapback for an emoji, if it has one. The emoji may come with
 /// or without the U+FE0F variation selector.
 fn tapback(emoji: &str) -> Option<&'static str> {
-    let plain = |emoji: &str| emoji.trim_end_matches('\u{FE0F}').to_owned();
-    let found = TAPBACKS
+    let emoji = emoji.trim_end_matches('\u{FE0F}');
+    TAPBACKS
         .iter()
-        .find(|(_, tapback)| plain(tapback) == plain(emoji));
-    found.map(|(kind, _)| *kind)
+        .find_map(|&(kind, glyph)| (glyph.trim_end_matches('\u{FE0F}') == emoji).then_some(kind))
 }
 
 /// Linq needs a declared content type for each upload; it accepts a fixed
@@ -692,6 +691,7 @@ pub(crate) mod tests {
                     "parts": [{"type": "text", "value": "On it", "reactions": [
                         {"type": "love", "is_me": false, "handle": {"handle": "+15555550100"}},
                         {"type": "sticker", "is_me": false, "handle": {"handle": "+15555550100"}},
+                        null,
                     ]}],
                     "sent_at": "2026-12-04T18:03:00Z",
                     "created_at": "2026-12-04T18:03:00Z",
@@ -1019,7 +1019,7 @@ pub(crate) mod tests {
                         text: "On it".into(),
                         reply_to: None,
                         files: vec![],
-                        // A sticker isn't shown.
+                        // Neither a sticker nor an unreadable entry is shown.
                         reactions: vec!["❤️ +15555550100".into()],
                     },
                     vec![]

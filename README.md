@@ -78,10 +78,10 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
 
 *(To use a Linq CLI profile other than the current one in this folder, add `profile = "work"` under `[linq]`.)*
 
-With a direct integration or ACP, a tapback or emoji reaction someone adds in a
-joined chat wakes the agent too, quoting the start of the message reacted to;
-removed reactions and stickers don't. MCP Events and polling see reactions
-only in `history`.
+With a direct integration or ACP, another participant's tapback or emoji
+reaction on the first part of a message in a joined chat wakes the agent.
+The wake quotes the message when available. MCP Events and polling show
+reactions only in `history`.
 
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any
