@@ -58,20 +58,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// Start listening if the folder has joined chats (else `join` starts
     /// it), then deliver messages as they arrive and catch up when the
     /// service says to, which it does once it listens, until the process
-    /// ends. While listening fails, the agent is told once, and the joined
-    /// chats are caught up and listening tried again every `LISTEN_RETRY`.
+    /// ends. While listening fails, the joined chats are caught up and
+    /// listening is tried again `LISTEN_RETRY` later.
     /// Each `receive` runs to the end, never cancelled: it may be partway
     /// through downloading a message's attachments.
     pub async fn run(&mut self) {
-        let mut told = false;
         while !self.joined.to_catch_up().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
-            if !told {
-                let notice = wake::not_receiving(&self.provider, &error.message);
-                told = self.agent.deliver(&notice).await;
-            }
             self.catch_up().await;
             tokio::time::sleep(LISTEN_RETRY).await;
         }

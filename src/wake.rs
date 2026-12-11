@@ -67,13 +67,6 @@ fn open(attributes: &[(&str, &str)]) -> String {
     tag + ">"
 }
 
-/// Tell the agent that switchboard can't receive messages yet, and why.
-pub fn not_receiving(provider: &str, error: &str) -> String {
-    format!(
-        "switchboard can't receive new {provider} messages yet: {error}\nIt tries again every minute and reads the joined chats' history meanwhile, so messages may arrive late. No reply is needed."
-    )
-}
-
 fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {

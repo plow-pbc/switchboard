@@ -434,7 +434,7 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_start_is_told_caught_up_and_tried_again() {
+async fn a_failed_start_is_caught_up_and_tried_again() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
@@ -445,9 +445,11 @@ async fn a_failed_start_is_told_caught_up_and_tried_again() {
     let running = tokio::time::timeout(Duration::from_secs(90), delivery.run());
     assert!(running.await.is_err(), "run never ends");
 
-    let wakes = delivery.agent().wakes.borrow();
-    assert!(wakes[0].starts_with("switchboard can't receive new linq messages yet: no tunnel"));
-    assert_eq!(wakes.len(), 2, "told once, then msg-1 from history");
+    assert_eq!(
+        delivery.agent().delivered(),
+        ["msg-1"],
+        "from history, once"
+    );
     // The failed listen, the catch-up's history and group lookup, and the
     // listen tried again a minute later.
     assert_eq!(service.calls(), 4);
