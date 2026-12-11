@@ -1,12 +1,11 @@
 //! The wake: how an incoming message or reaction is shown to the agent.
 
-use crate::provider::{Attachment, Message, Reaction};
+use crate::provider::{Attachment, Message, Reacted};
 
 /// How many characters of the message reacted to a reaction's wake quotes.
 const QUOTED: usize = 80;
-/// Follows a reaction's tag, since a reaction rarely needs an answer.
-const REACTION_NOTE: &str =
-    "A reaction, not a message: no reply needed unless it changes what you're doing.";
+/// Follows a reaction's tag.
+const REACTION_NOTE: &str = "This is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing.";
 
 /// Render one incoming message as a `<switchboard>` tag. Attribute values
 /// and text are XML-escaped, so a message can't forge or close a tag. A
@@ -43,20 +42,19 @@ pub fn render(provider: &str, chat_id: &str, group: bool, message: &Message) -> 
     wake + "</switchboard>"
 }
 
-/// Render a reaction as a `<switchboard>` tag holding the start of the
-/// message reacted to, then a line saying no reply is needed.
-pub fn reaction(provider: &str, chat_id: &str, reaction: &Reaction, message: &Message) -> String {
-    let mut quoted: String = message.text.chars().take(QUOTED).collect();
-    if message.text.chars().nth(QUOTED).is_some() {
-        quoted.push('…');
-    }
+/// Render a reaction added as a `<switchboard>` tag quoting the start of
+/// the message reacted to, then a line saying no reply is needed.
+pub fn reaction(provider: &str, chat_id: &str, group: bool, reacted: &Reacted) -> String {
+    let group = group.to_string();
     let attributes = [
         ("provider", provider),
         ("chat_id", chat_id),
-        ("message_id", &message.id),
-        ("from", &reaction.from),
-        ("reaction", &reaction.emoji),
+        ("message_id", &reacted.message_id),
+        ("from", &reacted.reaction.from),
+        ("group", &group),
+        ("reaction", &reacted.reaction.emoji),
     ];
+    let quoted: String = reacted.text.chars().take(QUOTED).collect();
     let tag = open(&attributes);
     format!("{tag}{}</switchboard>\n{REACTION_NOTE}", escape(&quoted))
 }
@@ -138,16 +136,20 @@ mod tests {
 
     #[test]
     fn a_reaction_quotes_the_start_of_its_message() {
-        let reaction = Reaction {
-            emoji: "👍".to_owned(),
-            from: "+1 555 0100".to_owned(),
+        let reacted = Reacted {
+            id: "event-1".to_owned(),
+            sent: "2026-12-04T18:05:00Z".to_owned(),
+            reaction: crate::provider::Reaction {
+                emoji: "👍".to_owned(),
+                from: "+1 555 0100".to_owned(),
+            },
+            message_id: "msg-456".to_owned(),
+            text: format!("{}<bc", "a".repeat(78)),
         };
-        let mut message = message(&format!("{}<bc", "a".repeat(78)), Vec::new());
-        message.from = "me".to_owned();
         assert_eq!(
-            super::reaction("linq", "chat-123", &reaction, &message),
+            reaction("linq", "chat-123", true, &reacted),
             format!(
-                "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" reaction=\"👍\">{}&lt;b…</switchboard>\n{REACTION_NOTE}",
+                "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\n{REACTION_NOTE}",
                 "a".repeat(78)
             )
         );

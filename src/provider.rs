@@ -58,6 +58,18 @@ pub struct Reaction {
     pub from: String,
 }
 
+/// A reaction added to message `message_id`, whose text is `text` (empty if
+/// it couldn't be read). `id` is unique to this reaction event and `sent` is
+/// when the reaction was added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reacted {
+    pub id: String,
+    pub sent: String,
+    pub reaction: Reaction,
+    pub message_id: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attachment {
     /// Downloaded to this local path.
@@ -110,15 +122,8 @@ pub async fn newer_than<T>(
 pub enum Inbound {
     /// A new message, its attachments already downloaded.
     Message { chat_id: String, message: Message },
-    /// A reaction left on `message`. `id` is unique to this reaction event
-    /// and `sent` is when it was left.
-    Reaction {
-        chat_id: String,
-        id: String,
-        sent: String,
-        reaction: Reaction,
-        message: Message,
-    },
+    /// A reaction added to a message.
+    Reaction { chat_id: String, reacted: Reacted },
     /// Messages may have been missed, so the caller reads recent history to
     /// catch up: the connection to the service was lost and is back, or may
     /// have stopped delivering without saying so.

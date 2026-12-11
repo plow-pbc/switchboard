@@ -78,9 +78,9 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
 
 *(To use a Linq CLI profile other than the current one in this folder, add `profile = "work"` under `[linq]`.)*
 
-A tapback or emoji reaction in a joined chat wakes the agent too (in a group,
-only one on the agent's own message), quoting the start of the message reacted
-to; removed reactions and stickers don't.
+A tapback or emoji reaction someone adds in a joined chat wakes the agent too,
+quoting the start of the message reacted to; removed reactions and stickers
+don't.
 
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any

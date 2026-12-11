@@ -75,6 +75,7 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
         from_handle: Option<Handle>,
         reaction_type: Option<String>,
         custom_emoji: Option<String>,
+        part_index: Option<u64>,
     }
 
     let event: Event = serde_json::from_slice(body).ok()?;
@@ -93,6 +94,10 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
         }
         "reaction.added" => {
             let data: ReactionData = serde_json::from_value(event.data?).ok()?;
+            // Only the first part of a message is addressed, as in `react`.
+            if data.part_index.unwrap_or(0) != 0 {
+                return None;
+            }
             Some(Received::Reaction {
                 chat_id: data.chat_id?,
                 id: event.event_id?,
@@ -108,16 +113,15 @@ pub fn parse_received(body: &[u8]) -> Option<Received> {
     }
 }
 
-/// The emoji a reaction of Linq type `kind` shows as; `None` for a sticker
-/// or an image.
+/// The emoji a reaction of Linq type `kind` shows as: a tapback's, else its
+/// custom emoji, else `?` (an image). `None` for a sticker.
 fn emoji(kind: &str, custom_emoji: Option<String>) -> Option<String> {
-    match kind {
-        "custom" => custom_emoji,
-        _ => TAPBACKS
-            .iter()
-            .find(|(tapback, _)| *tapback == kind)
-            .map(|(_, emoji)| emoji.to_string()),
+    if kind == "sticker" {
+        return None;
     }
+    let tapback = TAPBACKS.iter().find(|(tapback, _)| *tapback == kind);
+    let emoji = tapback.map(|(_, emoji)| emoji.to_string()).or(custom_emoji);
+    Some(emoji.unwrap_or_else(|| "?".to_string()))
 }
 
 /// `"me"` for the connected account, else the handle.
@@ -405,12 +409,20 @@ mod tests {
     }
 
     #[test]
-    fn removed_sticker_and_image_reactions_are_skipped() {
+    fn an_image_is_a_question_mark_and_removals_stickers_and_later_parts_are_skipped() {
+        let Some(Received::Reaction { reaction, .. }) = parse(&reaction_event("custom", None))
+        else {
+            panic!("not a reaction");
+        };
+        assert_eq!(reaction.emoji, "?");
+
         let mut removed = reaction_event("love", None);
         removed["event_type"] = json!("reaction.removed");
-        assert_eq!(parse(&removed), None);
-        assert_eq!(parse(&reaction_event("sticker", None)), None);
-        assert_eq!(parse(&reaction_event("custom", None)), None);
+        let mut later_part = reaction_event("love", None);
+        later_part["data"]["part_index"] = json!(1);
+        for event in [removed, reaction_event("sticker", None), later_part] {
+            assert_eq!(parse(&event), None, "{event}");
+        }
     }
 
     #[test]

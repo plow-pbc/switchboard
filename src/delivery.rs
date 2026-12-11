@@ -2,15 +2,15 @@
 //!
 //! A message wakes the agent when it is from someone else, in a chat the
 //! folder has joined, sent no earlier than the chat counts from in this
-//! session, and not delivered since. So does a reaction, if in a group it is
-//! on one of the agent's own messages. It is recorded as delivered only once
+//! session, and not delivered since; so does each reaction added. It is
+//! recorded as delivered only once
 //! the agent tool has taken it. The record is kept in memory: a restarted
 //! session receives the folder's chats from when it started.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::agent::AgentTool;
-use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
+use crate::provider::{Inbound, Message, Page, Provider, Reacted, instant};
 use crate::tools::Joined;
 use crate::wake;
 
@@ -68,16 +68,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         loop {
             match self.service.receive().await {
                 Inbound::Message { chat_id, message } => self.arrived(&chat_id, &message).await,
-                Inbound::Reaction {
-                    chat_id,
-                    id,
-                    sent,
-                    reaction,
-                    message,
-                } => {
-                    let reacted = self.reacted(&chat_id, &id, &sent, &reaction, &message);
-                    reacted.await;
-                }
+                Inbound::Reaction { chat_id, reacted } => self.reacted(&chat_id, &reacted).await,
                 Inbound::CatchUp => self.catch_up().await,
             }
         }
@@ -126,28 +117,22 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         self.wake(chat_id, &message.id, &wake).await;
     }
 
-    /// Deliver reaction event `id`, left on `message`, if it wakes the
-    /// agent: in a group, only one on the agent's own message does.
-    pub async fn reacted(
-        &mut self,
-        chat_id: &str,
-        id: &str,
-        sent: &str,
-        reaction: &Reaction,
-        message: &Message,
-    ) {
-        let new = |delivery: &Self| delivery.is_new(chat_id, id, &reaction.from, sent);
+    /// Deliver a reaction added, live, if it wakes the agent: checked as for
+    /// a message.
+    pub async fn reacted(&mut self, chat_id: &str, reacted: &Reacted) {
+        // Keyed by its message too, as an id is unique within its chat only.
+        let key = format!("{}/{}", reacted.message_id, reacted.id);
+        let new =
+            |delivery: &Self| delivery.is_new(chat_id, &key, &reacted.reaction.from, &reacted.sent);
         if !new(self) {
             return;
         }
-        if message.from != "me" && self.is_group(chat_id).await {
-            return;
-        }
+        let group = self.is_group(chat_id).await;
         if !new(self) {
             return;
         }
-        let wake = wake::reaction(&self.provider, chat_id, reaction, message);
-        self.wake(chat_id, id, &wake).await;
+        let wake = wake::reaction(&self.provider, chat_id, group, reacted);
+        self.wake(chat_id, &key, &wake).await;
     }
 
     /// Wake the agent, and once it has taken the wake record `id` delivered.

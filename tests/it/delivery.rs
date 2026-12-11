@@ -7,7 +7,7 @@ use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
-use switchboard::provider::{Inbound, Message, Provider, Reaction};
+use switchboard::provider::{Inbound, Message, Provider, Reacted, Reaction};
 use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeProvider, message};
@@ -401,48 +401,36 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
 }
 
 #[tokio::test]
-async fn a_reaction_wakes_in_one_to_one_and_in_a_group_only_on_our_message() {
+async fn each_reaction_added_by_someone_else_wakes_once() {
     let service = FakeProvider::new();
-    service.add_chat("chat-123", None, false);
-    service.add_chat("chat-group", None, true);
+    service.add_chat("chat-123", None, true);
     let joined = joins(JOINED, true);
-    joined.join("chat-group", JOINED).unwrap();
     let mut delivery = start(&service, &joined);
-    let like = Reaction {
-        emoji: "👍".to_owned(),
-        from: "+1 555 0100".to_owned(),
-    };
-    let mine = Reaction {
-        from: "me".to_owned(),
-        ..like.clone()
+    let reacted = |id: &str, from: &str, sent: &str| Reacted {
+        id: id.to_owned(),
+        sent: sent.to_owned(),
+        reaction: Reaction {
+            emoji: "👍".to_owned(),
+            from: from.to_owned(),
+        },
+        message_id: format!("msg-{id}"),
+        text: "Shall I book it?".to_owned(),
     };
     let at = "2026-12-04T18:05:00Z";
-    let theirs = from_them("msg-1", "2026-12-04T18:01:00Z");
-    let ours = |id: &str| from_me(id, "2026-12-04T18:01:00Z");
 
     // Delivered once, though the event comes twice.
-    delivery
-        .reacted("chat-123", "event-1", at, &like, &theirs)
-        .await;
-    delivery
-        .reacted("chat-123", "event-1", at, &like, &theirs)
-        .await;
-    // The agent's own reaction, and one from before the join.
-    let early = "2026-12-04T17:00:00Z";
-    delivery
-        .reacted("chat-123", "event-2", at, &mine, &theirs)
-        .await;
-    delivery
-        .reacted("chat-123", "event-3", early, &like, &ours("msg-2"))
-        .await;
-    // In a group, only the one on the agent's message.
-    let theirs_in_group = from_them("msg-3", "2026-12-04T18:01:00Z");
-    delivery
-        .reacted("chat-group", "event-4", at, &like, &theirs_in_group)
-        .await;
-    delivery
-        .reacted("chat-group", "event-5", at, &like, &ours("msg-4"))
-        .await;
+    let like = reacted("1", "+1 555 0100", at);
+    delivery.reacted("chat-123", &like).await;
+    delivery.reacted("chat-123", &like).await;
+    // The agent's own, and one from before the join.
+    delivery.reacted("chat-123", &reacted("2", "me", at)).await;
+    let early = reacted("3", "+1 555 0100", "2026-12-04T17:00:00Z");
+    delivery.reacted("chat-123", &early).await;
 
-    assert_eq!(delivery.agent().delivered(), ["msg-1", "msg-4"]);
+    assert_eq!(
+        *delivery.agent().wakes.borrow(),
+        [
+            "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">Shall I book it?</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing."
+        ]
+    );
 }

@@ -22,7 +22,7 @@ use super::tunnel::Tunnel;
 use super::webhook::{self, Receiver};
 use crate::error::{Code, ToolError};
 use crate::provider::{
-    Attachment, Chat, Inbound, Listing, Message, Page, Provider, instant, newer_than,
+    Attachment, Chat, Inbound, Listing, Message, Page, Provider, Reacted, instant, newer_than,
 };
 
 /// How long to wait before starting the listener again after it exits, so a
@@ -602,23 +602,17 @@ impl Provider for LinqProvider {
                     reaction,
                     message_id,
                 }) => {
+                    // Quoted if it can be read; the reaction comes either way.
                     let read = async { self.client()?.get_message(&message_id).await };
-                    match read.await {
-                        Ok(message) => {
-                            return Inbound::Reaction {
-                                chat_id,
-                                id,
-                                sent,
-                                reaction,
-                                message,
-                            };
-                        }
-                        Err(error) => eprintln!(
-                            "switchboard: can't read the message reacted to: {}",
-                            error.message
-                        ),
-                    }
-                    continue;
+                    let text = read.await.map(|message| message.text).unwrap_or_default();
+                    let reacted = Reacted {
+                        id,
+                        sent,
+                        reaction,
+                        message_id,
+                        text,
+                    };
+                    return Inbound::Reaction { chat_id, reacted };
                 }
                 None => {}
             }
@@ -902,7 +896,7 @@ mod tests {
                 },
             })
         };
-        // The first is on a message Linq can't give, so it is skipped.
+        // The first is on a message Linq can't give, so it quotes nothing.
         let forward = format!(
             "{LISTENING}\ncurl -s --data-binary '{}' \"$4\"\ncurl -s --data-binary '{}' \"$4\"\nsleep 5",
             event("msg-gone"),
@@ -910,22 +904,17 @@ mod tests {
         );
         let (service, _) = service("reaction", &api.url, &forward).await;
 
-        let Inbound::Reaction {
-            id,
-            reaction,
-            message,
-            ..
-        } = service.receive().await
-        else {
-            panic!("expected a reaction");
-        };
+        let mut quoted = Vec::new();
+        for _ in 0..2 {
+            let Inbound::Reaction { reacted, .. } = service.receive().await else {
+                panic!("expected a reaction");
+            };
+            assert_eq!(reacted.reaction.emoji, "👍");
+            quoted.push((reacted.message_id, reacted.text));
+        }
 
-        assert_eq!(id, "event-msg-457");
-        assert_eq!(reaction.emoji, "👍");
-        assert_eq!(
-            (message.from.as_str(), message.text.as_str()),
-            ("me", "On it")
-        );
+        let quote = |id: &str, text: &str| (id.to_owned(), text.to_owned());
+        assert_eq!(quoted, [quote("msg-gone", ""), quote("msg-457", "On it")]);
     }
 
     #[tokio::test]
