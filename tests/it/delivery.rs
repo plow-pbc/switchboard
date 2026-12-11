@@ -7,7 +7,7 @@ use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
-use switchboard::provider::{Inbound, Message, Provider, Reacted, Reaction};
+use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
 
 use crate::fake::{FakeProvider, message};
@@ -406,13 +406,11 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
     service.add_chat("chat-123", None, true);
     let joined = joins(JOINED, true);
     let mut delivery = start(&service, &joined);
-    let reacted = |id: &str, from: &str, sent: &str| Reacted {
+    let reacted = |id: &str, from: &str, sent: &str| Reaction {
         id: id.to_owned(),
+        from: from.to_owned(),
         sent: sent.to_owned(),
-        reaction: Reaction {
-            emoji: "👍".to_owned(),
-            from: from.to_owned(),
-        },
+        emoji: "👍".to_owned(),
         message_id: format!("msg-{id}"),
         text: "Shall I book it?".to_owned(),
     };

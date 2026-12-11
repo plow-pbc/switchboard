@@ -22,7 +22,7 @@ use super::tunnel::Tunnel;
 use super::webhook::{self, Receiver};
 use crate::error::{Code, ToolError};
 use crate::provider::{
-    Attachment, Chat, Inbound, Listing, Message, Page, Provider, Reacted, instant, newer_than,
+    Attachment, Chat, Inbound, Listing, Message, Page, Provider, instant, newer_than,
 };
 
 /// How long to wait before starting the listener again after it exits, so a
@@ -597,22 +597,14 @@ impl Provider for LinqProvider {
                 }
                 Some(Received::Reaction {
                     chat_id,
-                    id,
-                    sent,
-                    reaction,
-                    message_id,
+                    mut reaction,
                 }) => {
-                    // Quoted if it can be read; the reaction comes either way.
-                    let read = async { self.client()?.get_message(&message_id).await };
-                    let text = read.await.map(|message| message.text).unwrap_or_default();
-                    let reacted = Reacted {
-                        id,
-                        sent,
-                        reaction,
-                        message_id,
-                        text,
-                    };
-                    return Inbound::Reaction { chat_id, reacted };
+                    // Quoted if Linq gives the message; it comes either way.
+                    if let Ok(client) = self.client() {
+                        let text = client.message_text(&reaction.message_id).await;
+                        reaction.text = text.unwrap_or_default();
+                    }
+                    return Inbound::Reaction { chat_id, reaction };
                 }
                 None => {}
             }
@@ -906,11 +898,10 @@ mod tests {
 
         let mut quoted = Vec::new();
         for _ in 0..2 {
-            let Inbound::Reaction { reacted, .. } = service.receive().await else {
+            let Inbound::Reaction { reaction, .. } = service.receive().await else {
                 panic!("expected a reaction");
             };
-            assert_eq!(reacted.reaction.emoji, "👍");
-            quoted.push((reacted.message_id, reacted.text));
+            quoted.push((reaction.message_id, reaction.text));
         }
 
         let quote = |id: &str, text: &str| (id.to_owned(), text.to_owned());

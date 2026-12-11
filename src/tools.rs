@@ -520,11 +520,7 @@ fn message_json(message: &Message) -> Value {
         result["reply_to"] = json!(reply_to);
     }
     if !message.reactions.is_empty() {
-        let reactions = message.reactions.iter();
-        let reactions: Vec<String> = reactions
-            .map(|r| format!("{} {}", r.emoji, r.from))
-            .collect();
-        result["reactions"] = json!(reactions);
+        result["reactions"] = json!(message.reactions);
     }
     result
 }

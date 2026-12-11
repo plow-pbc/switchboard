@@ -35,7 +35,7 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
 }
 
 const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
-/// The events switchboard's webhook subscriptions receive.
+/// What switchboard's webhook subscriptions receive: messages and reactions.
 const EVENTS: [&str; 2] = ["message.received", "reaction.added"];
 
 /// What a webhook call fails with while Linq can't resolve a new host yet.
@@ -193,16 +193,15 @@ impl Client {
         Ok(pairs.map(|w| (w.id, w.target_url)).collect())
     }
 
-    /// Subscribe `target_url` to new messages and reactions. Linq gives the
-    /// signing secret only now.
+    /// Subscribe `target_url` to new messages. Linq gives the signing secret
+    /// only now.
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
         let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
         read_json(self.call_targeting(request).await?).await
     }
 
-    /// Send subscription `id`'s deliveries to `target_url`, keeping its
-    /// secret, and subscribe it to the events `create_webhook` does.
+    /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
     pub async fn point_webhook(&self, id: &str, target_url: &str) -> Result<(), ToolError> {
         let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
         let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
@@ -268,13 +267,13 @@ impl Client {
         })
     }
 
-    /// One message, its attachments not downloaded.
-    pub async fn get_message(&self, message_id: &str) -> Result<Message, ToolError> {
-        let request = self.http.get(self.url(&["v3", "messages", message_id])?);
-        let read = async { read_json::<LinqMessage>(self.call(request).await?).await };
-        let message = read.await.map_err(|error| failed(error.message))?;
-        let message = message.into_message().map(|(message, _)| message);
-        message.ok_or_else(|| failed("Linq's message has no id or time"))
+    /// A message's text, if Linq gives the message.
+    pub async fn message_text(&self, message_id: &str) -> Option<String> {
+        let request = self
+            .http
+            .get(self.url(&["v3", "messages", message_id]).ok()?);
+        let message: LinqMessage = read_json(self.call(request).await.ok()?).await.ok()?;
+        Some(message.into_message()?.0.text)
     }
 
     /// Read one page of a list, its rows still to be decoded one by one so

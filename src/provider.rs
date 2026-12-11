@@ -47,25 +47,19 @@ pub struct Message {
     pub text: String,
     pub reply_to: Option<String>,
     pub files: Vec<Attachment>,
-    pub reactions: Vec<Reaction>,
+    /// Its reactions now, each its emoji and who left it, such as `"👍 me"`.
+    pub reactions: Vec<String>,
 }
 
-/// An emoji reaction on a message, and who left it.
+/// A reaction added to message `message_id` by `from` (`"me"` for the
+/// connected account) at `sent`, quoting the message's `text` (empty if it
+/// can't be read). `id` is the reaction event's, unique within its chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reaction {
-    pub emoji: String,
-    /// The reactor's handle, or `"me"` for the connected account.
-    pub from: String,
-}
-
-/// A reaction added to message `message_id`, whose text is `text` (empty if
-/// it couldn't be read). `id` is unique to this reaction event and `sent` is
-/// when the reaction was added.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reacted {
     pub id: String,
+    pub from: String,
     pub sent: String,
-    pub reaction: Reaction,
+    pub emoji: String,
     pub message_id: String,
     pub text: String,
 }
@@ -123,7 +117,7 @@ pub enum Inbound {
     /// A new message, its attachments already downloaded.
     Message { chat_id: String, message: Message },
     /// A reaction added to a message.
-    Reaction { chat_id: String, reacted: Reacted },
+    Reaction { chat_id: String, reaction: Reaction },
     /// Messages may have been missed, so the caller reads recent history to
     /// catch up: the connection to the service was lost and is back, or may
     /// have stopped delivering without saying so.
