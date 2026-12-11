@@ -78,9 +78,10 @@ Needs `cloudflared`; can't be combined with `webhook_url`.)*
 
 *(To use a Linq CLI profile other than the current one in this folder, add `profile = "work"` under `[linq]`.)*
 
-A tapback or emoji reaction someone adds in a joined chat wakes the agent too,
-quoting the start of the message reacted to; removed reactions and stickers
-don't.
+With a direct integration or ACP, a tapback or emoji reaction someone adds in a
+joined chat wakes the agent too, quoting the start of the message reacted to;
+removed reactions and stickers don't. MCP Events and polling see reactions
+only in `history`.
 
 **Limits:**
 - With the default `linq webhooks listen` relay, the local receiver accepts any
@@ -256,7 +257,7 @@ Every chat service exposes the same seven MCP tools:
 | `send` | Send text or local files to a chat, optionally replying to a message (does not join the chat). |
 | `react` | Add or remove one emoji reaction on a message (does not join the chat). |
 | `typing` | Show a typing indicator in a chat once (Linq only), before a reply; a `send` or `react` there clears it. |
-| `history` | Read recent messages in a chat (oldest first), with paths to downloaded files and each message's reactions. |
+| `history` | Read recent messages in a chat (oldest first), with paths to downloaded files and, on Linq, each message's reactions. |
 
 ## Configuration
 

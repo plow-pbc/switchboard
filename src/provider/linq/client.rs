@@ -35,8 +35,6 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
 }
 
 const WEBHOOKS: [&str; 2] = ["v3", "webhook-subscriptions"];
-/// What switchboard's webhook subscriptions receive: messages and reactions.
-const EVENTS: [&str; 2] = ["message.received", "reaction.added"];
 
 /// What a webhook call fails with while Linq can't resolve a new host yet.
 pub const UNRESOLVED: &str = "Linq can't resolve the webhook host yet.";
@@ -193,10 +191,11 @@ impl Client {
         Ok(pairs.map(|w| (w.id, w.target_url)).collect())
     }
 
-    /// Subscribe `target_url` to new messages. Linq gives the signing secret
-    /// only now.
+    /// Subscribe `target_url` to new messages and reactions. Linq gives the
+    /// signing secret only now.
     pub async fn create_webhook(&self, target_url: &str) -> Result<Subscription, ToolError> {
-        let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
+        let events = ["message.received", "reaction.added"];
+        let body = json!({"target_url": target_url, "subscribed_events": events});
         let request = self.http.post(self.url(&WEBHOOKS)?).json(&body);
         read_json(self.call_targeting(request).await?).await
     }
@@ -204,8 +203,7 @@ impl Client {
     /// Send subscription `id`'s deliveries to `target_url`, keeping its secret.
     pub async fn point_webhook(&self, id: &str, target_url: &str) -> Result<(), ToolError> {
         let url = self.url(&[WEBHOOKS[0], WEBHOOKS[1], id])?;
-        let body = json!({"target_url": target_url, "subscribed_events": EVENTS});
-        let request = self.http.put(url).json(&body);
+        let request = self.http.put(url).json(&json!({"target_url": target_url}));
         self.call_targeting(request).await?;
         Ok(())
     }
@@ -267,12 +265,14 @@ impl Client {
         })
     }
 
-    /// A message's text, if Linq gives the message.
-    pub async fn message_text(&self, message_id: &str) -> Option<String> {
+    /// The text of message `message_id`, if Linq gives it and it is in chat
+    /// `chat_id`.
+    pub async fn message_text(&self, chat_id: &str, message_id: &str) -> Option<String> {
         let request = self
             .http
             .get(self.url(&["v3", "messages", message_id]).ok()?);
         let message: LinqMessage = read_json(self.call(request).await.ok()?).await.ok()?;
+        (message.chat_id.as_deref() == Some(chat_id)).then_some(())?;
         Some(message.into_message()?.0.text)
     }
 
@@ -689,7 +689,10 @@ pub(crate) mod tests {
                     "chat_id": "chat-123",
                     "is_from_me": true,
                     "from_handle": {"handle": "+15555550199", "is_me": true},
-                    "parts": [{"type": "text", "value": "On it", "reactions": null}],
+                    "parts": [{"type": "text", "value": "On it", "reactions": [
+                        {"type": "love", "is_me": false, "handle": {"handle": "+15555550100"}},
+                        {"type": "sticker", "is_me": false, "handle": {"handle": "+15555550100"}},
+                    ]}],
                     "sent_at": "2026-12-04T18:03:00Z",
                     "created_at": "2026-12-04T18:03:00Z",
                 },
@@ -1016,7 +1019,8 @@ pub(crate) mod tests {
                         text: "On it".into(),
                         reply_to: None,
                         files: vec![],
-                        reactions: vec![],
+                        // A sticker isn't shown.
+                        reactions: vec!["❤️ +15555550100".into()],
                     },
                     vec![]
                 ),

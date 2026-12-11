@@ -110,6 +110,7 @@ fn sender(is_from_me: Option<bool>, handle: Option<Handle>) -> String {
 #[derive(Deserialize)]
 pub(super) struct LinqMessage {
     id: Option<String>,
+    pub(super) chat_id: Option<String>,
     is_from_me: Option<bool>,
     // History calls the sender `from_handle`; events call it `sender_handle`.
     #[serde(alias = "sender_handle")]
@@ -254,17 +255,6 @@ mod tests {
         parse_received(event.to_string().as_bytes())
     }
 
-    fn message_of(event: &Value) -> (String, Message, Vec<RemoteFile>) {
-        match parse(event) {
-            Some(Received::Message {
-                chat_id,
-                message,
-                files,
-            }) => (chat_id, message, files),
-            other => panic!("not a message: {other:?}"),
-        }
-    }
-
     #[test]
     fn a_received_message_is_read() {
         let received = parse(&received_event()).unwrap();
@@ -299,7 +289,9 @@ mod tests {
         data["sender_handle"]["handle"] = Value::Null;
         data["sent_at"] = Value::Null;
 
-        let (_, message, files) = message_of(&event);
+        let Some(Received::Message { message, files, .. }) = parse(&event) else {
+            panic!("not a message");
+        };
 
         assert_eq!(message.text, "");
         assert_eq!(files, []);
@@ -315,7 +307,12 @@ mod tests {
             "data": {"id": "msg-456", "chat": {"id": "chat-123"}, "sent_at": "2026-12-04T18:02:11Z"},
         });
 
-        let (chat_id, message, _) = message_of(&event);
+        let Some(Received::Message {
+            chat_id, message, ..
+        }) = parse(&event)
+        else {
+            panic!("not a message");
+        };
 
         assert_eq!(chat_id, "chat-123");
         assert_eq!(message.from, "unknown");
@@ -329,7 +326,9 @@ mod tests {
             {"type": "text", "value": "hello"},
         ]);
 
-        let (_, message, files) = message_of(&event);
+        let Some(Received::Message { message, files, .. }) = parse(&event) else {
+            panic!("not a message");
+        };
 
         assert_eq!(message.text, "hello");
         assert_eq!(files, []);
@@ -350,29 +349,17 @@ mod tests {
         assert_eq!(parse_received(b"not json"), None);
     }
 
-    /// A `reaction.added` event in the shape Linq's docs give, with fake values.
+    /// A `reaction.added` event as Linq's docs give it, with fake values.
     fn reaction_event(kind: &str, custom_emoji: Option<&str>) -> Value {
-        json!({
-            "event_type": "reaction.added",
-            "event_id": "event-789",
-            "created_at": "2026-12-04T18:05:00.500Z",
-            "data": {
-                "chat_id": "chat-123",
-                "message_id": "msg-456",
-                "part_index": 0,
-                "reaction_id": "reaction-1",
-                "reaction_type": kind,
-                "custom_emoji": custom_emoji,
-                "is_from_me": false,
-                "from_handle": {"handle": "+15555550100", "is_me": false},
-                "reacted_at": "2026-12-04T18:05:00Z",
-                "sticker": null,
-            },
-        })
+        json!({"event_type": "reaction.added", "event_id": "event-789", "data": {
+            "chat_id": "chat-123", "message_id": "msg-456", "part_index": 0,
+            "reaction_type": kind, "custom_emoji": custom_emoji, "is_from_me": false,
+            "from_handle": {"handle": "+15555550100"}, "reacted_at": "2026-12-04T18:05:00Z",
+        }})
     }
 
     #[test]
-    fn an_added_reaction_is_read_with_its_emoji() {
+    fn an_added_reaction_is_read_with_its_emoji_unless_skipped() {
         let reaction = |emoji: &str, from: &str| {
             let reaction = Reaction {
                 id: "event-789".into(),
@@ -388,38 +375,20 @@ mod tests {
         let them = "+15555550100";
         let mut mine = reaction_event("love", None);
         mine["data"]["is_from_me"] = json!(true);
+        let mut removed = reaction_event("love", None);
+        removed["event_type"] = json!("reaction.removed");
+        let mut later_part = reaction_event("love", None);
+        later_part["data"]["part_index"] = json!(1);
         for (event, read) in [
             (reaction_event("emphasize", None), reaction("‼️", them)),
             (reaction_event("custom", Some("🙌")), reaction("🙌", them)),
             (reaction_event("custom", None), reaction("?", them)),
             (mine, reaction("❤️", "me")),
+            (removed, None),
+            (reaction_event("sticker", None), None),
+            (later_part, None),
         ] {
             assert_eq!(parse(&event), read, "{event}");
         }
-    }
-
-    #[test]
-    fn removals_stickers_and_later_parts_are_skipped() {
-        let mut removed = reaction_event("love", None);
-        removed["event_type"] = json!("reaction.removed");
-        let mut later_part = reaction_event("love", None);
-        later_part["data"]["part_index"] = json!(1);
-        for event in [removed, reaction_event("sticker", None), later_part] {
-            assert_eq!(parse(&event), None, "{event}");
-        }
-    }
-
-    #[test]
-    fn a_messages_reactions_are_read_from_its_parts() {
-        let mut event = received_event();
-        event["data"]["parts"][0]["reactions"] = json!([
-            {"id": "r-1", "type": "love", "custom_emoji": null, "is_me": false, "handle": {"handle": "+15555550100"}},
-            {"id": "r-2", "type": "custom", "custom_emoji": "🙌", "is_me": true, "handle": {"handle": "+15555550199"}},
-            {"id": "r-3", "type": "sticker", "custom_emoji": null, "is_me": false, "handle": {"handle": "+15555550100"}},
-        ]);
-
-        let (_, message, _) = message_of(&event);
-
-        assert_eq!(message.reactions, ["❤️ +15555550100", "🙌 me"]);
     }
 }

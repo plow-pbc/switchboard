@@ -132,23 +132,4 @@ mod tests {
         assert_eq!(wake.matches("<switchboard").count(), 1);
         assert_eq!(wake.matches("</switchboard>").count(), 1);
     }
-
-    #[test]
-    fn a_reaction_quotes_the_start_of_its_message() {
-        let liked = Reaction {
-            id: "event-1".to_owned(),
-            from: "+1 555 0100".to_owned(),
-            sent: "2026-12-04T18:05:00Z".to_owned(),
-            emoji: "👍".to_owned(),
-            message_id: "msg-456".to_owned(),
-            text: format!("{}<bc", "a".repeat(78)),
-        };
-        assert_eq!(
-            reaction("linq", "chat-123", true, &liked),
-            format!(
-                "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
-                "a".repeat(78)
-            )
-        );
-    }
 }

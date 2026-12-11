@@ -412,23 +412,22 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
         sent: sent.to_owned(),
         emoji: "👍".to_owned(),
         message_id: format!("msg-{id}"),
-        text: "Shall I book it?".to_owned(),
+        // Quoted to 80 characters, escaped.
+        text: format!("{}<bc", "a".repeat(78)),
     };
-    let at = "2026-12-04T18:05:00Z";
+    let (them, at) = ("+1 555 0100", "2026-12-04T18:05:00Z");
 
-    // Delivered once, though the event comes twice.
-    let like = reacted("1", "+1 555 0100", at);
-    delivery.reacted("chat-123", &like).await;
-    delivery.reacted("chat-123", &like).await;
-    // The agent's own, and one from before the join.
-    delivery.reacted("chat-123", &reacted("2", "me", at)).await;
-    let early = reacted("3", "+1 555 0100", "2026-12-04T17:00:00Z");
-    delivery.reacted("chat-123", &early).await;
+    // Delivered once, though the event comes twice; not the agent's own, nor
+    // one from before the join.
+    let like = reacted("1", them, at);
+    let early = reacted("3", them, "2026-12-04T17:00:00Z");
+    for reaction in [&like, &like, &reacted("2", "me", at), &early] {
+        delivery.reacted("chat-123", reaction).await;
+    }
 
-    assert_eq!(
-        *delivery.agent().wakes.borrow(),
-        [
-            "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">Shall I book it?</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send."
-        ]
+    let wake = format!(
+        "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-1\" from=\"+1 555 0100\" group=\"true\" reaction=\"👍\">{}&lt;b</switchboard>\nThis is a reaction to the message quoted, not a message: no reply is needed unless it changes what you are doing. To reply, use send (chat_id chat-123); text written here is not sent.\nIf you'll reply, call typing on this chat first, alone, before any other work; not alongside send.",
+        "a".repeat(78)
     );
+    assert_eq!(*delivery.agent().wakes.borrow(), [wake]);
 }

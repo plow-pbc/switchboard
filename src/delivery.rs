@@ -2,9 +2,10 @@
 //!
 //! A message wakes the agent when it is from someone else, in a chat the
 //! folder has joined, sent no earlier than the chat counts from in this
-//! session, and not delivered since; so does a reaction added. It is
-//! recorded as delivered only once the agent tool has taken it. The record is kept in memory: a restarted
-//! session receives the folder's chats from when it started.
+//! session, and not delivered since. It is recorded as delivered only once
+//! the agent tool has taken it. The record is kept in memory: a restarted
+//! session receives the folder's chats from when it started. A reaction
+//! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,9 +27,8 @@ pub struct Delivery<'a, S, A> {
     /// The folder's joined chats.
     joined: &'a Joined,
     agent: A,
-    /// The ids of the messages and reaction events delivered, by chat id. An
-    /// id is unique within its chat, so a set outlives leaving and joining
-    /// again.
+    /// The ids of the messages and reactions delivered, by chat id. An id is
+    /// unique within its chat, so a set outlives leaving and joining again.
     delivered: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -98,42 +98,36 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     }
 
     /// Deliver a message, live or from a catch-up, if it wakes the agent.
+    /// That is checked before the service is asked whether the chat is a
+    /// group, since a catch-up sees mostly messages already delivered, and
+    /// again last thing before the wake: the chat may have been left while a
+    /// service call waited.
     pub async fn arrived(&mut self, chat_id: &str, message: &Message) {
-        let wake = |provider: &str, group| wake::render(provider, chat_id, group, message);
         let (id, from, sent) = (&message.id, &message.from, &message.sent);
-        self.offer(chat_id, id, from, sent, wake).await;
+        if self.is_new(chat_id, id, from, sent) {
+            let group = self.is_group(chat_id).await;
+            let wake = wake::render(&self.provider, chat_id, group, message);
+            self.wake(chat_id, id, from, sent, &wake).await;
+        }
     }
 
-    /// Deliver a reaction added, live, if it wakes the agent.
+    /// Deliver a reaction added, live, if it wakes the agent, checked as a
+    /// message is.
     pub async fn reacted(&mut self, chat_id: &str, reaction: &Reaction) {
-        let wake = |provider: &str, group| wake::reaction(provider, chat_id, group, reaction);
         // With its message's id, as an event id is unique within its chat only.
-        let id = format!("{}/{}", reaction.message_id, reaction.id);
-        self.offer(chat_id, &id, &reaction.from, &reaction.sent, wake)
-            .await;
+        let id = &format!("{}/{}", reaction.message_id, reaction.id);
+        let (from, sent) = (&reaction.from, &reaction.sent);
+        if self.is_new(chat_id, id, from, sent) {
+            let group = self.is_group(chat_id).await;
+            let wake = wake::reaction(&self.provider, chat_id, group, reaction);
+            self.wake(chat_id, id, from, sent, &wake).await;
+        }
     }
 
-    /// Wake the agent with `wake` if `id` is new, and once the agent tool
-    /// has taken it record it delivered. That is checked before the service
-    /// is asked whether the chat is a group, since a catch-up sees mostly
-    /// messages already delivered, and again last thing before the wake: the
-    /// chat may have been left while a service call waited.
-    async fn offer(
-        &mut self,
-        chat_id: &str,
-        id: &str,
-        from: &str,
-        sent: &str,
-        wake: impl FnOnce(&str, bool) -> String,
-    ) {
-        if !self.is_new(chat_id, id, from, sent) {
-            return;
-        }
-        let group = self.is_group(chat_id).await;
-        if !self.is_new(chat_id, id, from, sent) {
-            return;
-        }
-        if self.agent.deliver(&wake(&self.provider, group)).await {
+    /// Wake the agent with `wake` if `id` still wakes it, and record it
+    /// delivered once the agent tool has taken it.
+    async fn wake(&mut self, chat_id: &str, id: &str, from: &str, sent: &str, wake: &str) {
+        if self.is_new(chat_id, id, from, sent) && self.agent.deliver(wake).await {
             let ids = self.delivered.entry(chat_id.to_owned()).or_default();
             ids.insert(id.to_owned());
         }

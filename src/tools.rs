@@ -264,7 +264,7 @@ impl<S: Provider> Tools<S> {
             ),
             tool(
                 "history",
-                "Read recent messages oldest first, with local file paths (or unavailable: true) and reactions (\"emoji from\"). In results, from is the sender, or \"me\" for this account.",
+                "Read recent messages oldest first, with local file paths (or unavailable: true) and Linq reactions (\"emoji from\"). In results, from is the sender, or \"me\" for this account.",
                 json!({
                     "provider": provider, "chat_id": string, "limit": limit(HISTORY_LIMIT),
                     "cursor": cursor("next_cursor from a previous history call for older messages."),

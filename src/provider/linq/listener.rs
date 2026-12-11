@@ -234,14 +234,9 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// The chat and message ids of a received message.
-    fn ids(received: Option<Received>) -> (String, String) {
-        match received {
-            Some(Received::Message {
-                chat_id, message, ..
-            }) => (chat_id, message.id),
-            other => panic!("not a message: {other:?}"),
-        }
+    /// What `received_event(message_id)` is read as.
+    fn read(message_id: &str) -> Option<Received> {
+        parse_received(received_event(message_id).as_bytes())
     }
 
     fn received_event(message_id: &str) -> String {
@@ -307,11 +302,8 @@ pub(crate) mod tests {
         for response in [other, garbage, first, second] {
             assert_eq!(response.status(), 200);
         }
-        assert_eq!(
-            ids(listener.next().await),
-            ("chat-123".into(), "msg-1".into())
-        );
-        assert_eq!(ids(listener.next().await).1, "msg-2");
+        assert_eq!(listener.next().await, read("msg-1"));
+        assert_eq!(listener.next().await, read("msg-2"));
     }
 
     #[tokio::test]
@@ -380,7 +372,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-        assert_eq!(ids(listener.next().await).1, "msg-1");
+        assert_eq!(listener.next().await, read("msg-1"));
         assert_eq!(listener.next().await, None);
     }
 
