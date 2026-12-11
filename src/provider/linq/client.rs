@@ -267,10 +267,10 @@ impl Client {
 
     /// The text of message `message_id`'s first part, if Linq gives the
     /// message, it is in chat `chat_id` and that part is text.
+    /// Given up on after 3 seconds, so it can't hold up the messages behind it.
     pub async fn message_text(&self, chat_id: &str, message_id: &str) -> Option<String> {
-        let request = self
-            .http
-            .get(self.url(&["v3", "messages", message_id]).ok()?);
+        let url = self.url(&["v3", "messages", message_id]).ok()?;
+        let request = self.http.get(url).timeout(Duration::from_secs(3));
         let message: LinqMessage = read_json(self.call(request).await.ok()?).await.ok()?;
         (message.chat_id.as_deref() == Some(chat_id)).then_some(())?;
         message.into_first_part_text()
