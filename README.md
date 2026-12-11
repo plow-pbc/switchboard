@@ -284,7 +284,8 @@ going even after the last chat is left. Downloaded attachments are saved in
   chat: on Linq when the listener starts or reconnects and every two minutes, on
   Board when its `tail` starts (Board lists each thread's first message and
   latest reply only). If listening fails when a session starts, it catches up
-  instead and tries listening again after a minute, until it can.
+  instead and, once that catch-up is delivered, tries listening again after a
+  minute, until it can.
 - **Agent-tool quirks.** Any process run by your user can access the Claude
   Code / Pi plugin socket, and reloading a plugin mid-delivery can show a
   message twice. Codex registration is user-wide, and multiple Codex sessions

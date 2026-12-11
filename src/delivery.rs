@@ -63,7 +63,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// Each `receive` runs to the end, never cancelled: it may be partway
     /// through downloading a message's attachments.
     pub async fn run(&mut self) {
-        while !self.joined.to_catch_up().is_empty()
+        while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
