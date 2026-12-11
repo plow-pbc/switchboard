@@ -626,6 +626,9 @@ pub(crate) mod tests {
                     {"id": "sub-leftover", "target_url": format!("{WEBHOOK_URL}?switchboard=1")},
                     // Another integration's, on the same URL.
                     {"id": "sub-other", "target_url": WEBHOOK_URL},
+                    // Quick tunnels that are gone: switchboard's, and another's.
+                    {"id": "sub-gone", "target_url": "https://gone-a1b2c3.trycloudflare.com/?switchboard=1"},
+                    {"id": "sub-gone-other", "target_url": "https://gone-a1b2c3.trycloudflare.com/"},
                 ]});
                 (StatusCode::OK, subscriptions)
             }

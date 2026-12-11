@@ -96,6 +96,14 @@ enum Mode {
 /// query.
 const MARK: (&str, &str) = ("switchboard", "1");
 
+/// A host that always resolves while DNS works; in tests, one that needs no
+/// network.
+const RESOLVES: &str = if cfg!(test) {
+    "localhost"
+} else {
+    "trycloudflare.com"
+};
+
 /// The webhook subscription this session created. It lasts as long as the
 /// service, whatever happens to the receiver, and is deleted by `close`.
 struct Subscribed {
@@ -316,13 +324,17 @@ impl LinqProvider {
     /// Create this session's subscription to `url`, returning its signing
     /// key. Linq accepts several subscriptions to one URL, so one switchboard
     /// left there when a session crashed is deleted first: it would deliver
-    /// every event a second time. Others' subscriptions are left alone.
+    /// every event a second time. So is any switchboard left on a quick
+    /// tunnel that's gone. Others' subscriptions are left alone.
     async fn subscribe(&self, url: &str) -> Result<Arc<[u8]>, ToolError> {
         let client = self.client()?;
         let target = marked(url)?;
         for (id, target_url) in client.webhooks().await? {
             if target_url == target {
                 client.delete_webhook(&id).await?;
+            } else if is_gone_tunnel(&target_url).await {
+                // Cleanup only: a failure here mustn't stop this session.
+                let _ = client.delete_webhook(&id).await;
             }
         }
         let created = client.create_webhook(&target).await?;
@@ -652,6 +664,24 @@ async fn until_resolved<T>(
         }
     }
     attempt().await
+}
+
+/// Whether `url` is switchboard's, to a quick tunnel that's gone: its host
+/// no longer resolves, while a host that always does still does, so DNS
+/// itself works. A live quick tunnel always resolves, and Linq subscribes
+/// a URL only once its host resolves.
+async fn is_gone_tunnel(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let ours = url
+        .query_pairs()
+        .any(|(key, value)| (&*key, &*value) == MARK);
+    let host = url.host_str().unwrap_or_default();
+    let resolves = async |host: &str| tokio::net::lookup_host((host, 443)).await.is_ok();
+    ours && host.ends_with(".trycloudflare.com")
+        && !resolves(host).await
+        && resolves(RESOLVES).await
 }
 
 /// `url` with switchboard's mark added to its query.
@@ -1040,8 +1070,10 @@ mod tests {
         let mut free = Some(free);
         let subscribed = [
             "GET /v3/webhook-subscriptions",
-            // switchboard's leftover on the URL, not another integration's.
+            // switchboard's leftover on the URL, not another integration's,
+            // and switchboard's to a quick tunnel that's gone.
             "DELETE /v3/webhook-subscriptions/sub-leftover",
+            "DELETE /v3/webhook-subscriptions/sub-gone",
             "POST /v3/webhook-subscriptions",
         ];
         let rows: [(&str, String, &[&str], bool); 3] = [
@@ -1275,11 +1307,12 @@ mod tests {
             );
             let calls = [
                 "GET /v3/webhook-subscriptions",
+                "DELETE /v3/webhook-subscriptions/sub-gone",
                 "POST /v3/webhook-subscriptions",
             ];
             assert_eq!(webhook_calls(&api), calls, "{name}");
             let target = |run| format!("https://run-{run}.trycloudflare.com/?switchboard=1");
-            let created = api.seen.lock().unwrap()[1].json();
+            let created = api.seen.lock().unwrap()[2].json();
             assert_eq!(created["target_url"], target(1), "{name}");
 
             assert_eq!(service.receive().await, Inbound::CatchUp);
