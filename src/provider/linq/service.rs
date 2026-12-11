@@ -95,14 +95,8 @@ enum Mode {
 /// subscriptions to it as switchboard's. The receiver serves any path and
 /// query.
 const MARK: (&str, &str) = ("switchboard", "1");
-
-/// A host that always resolves while DNS works; in tests, one that needs no
-/// network.
-const RESOLVES: &str = if cfg!(test) {
-    "localhost"
-} else {
-    "trycloudflare.com"
-};
+/// The mark on subscriptions to a quick tunnel switchboard runs itself.
+const TUNNEL_MARK: (&str, &str) = ("switchboard", "tunnel");
 
 /// The webhook subscription this session created. It lasts as long as the
 /// service, whatever happens to the receiver, and is deleted by `close`.
@@ -240,7 +234,7 @@ impl LinqProvider {
             match self.bind(port).await {
                 Ok(socket) => {
                     let key = match url {
-                        Some(url) => self.subscribe(&url).await?,
+                        Some(url) => self.subscribe(&url, MARK).await?,
                         None => self
                             .subscription
                             .borrow()
@@ -313,7 +307,9 @@ impl LinqProvider {
         let key = self.subscription.borrow().as_ref().map(|s| s.key.clone());
         let key = match key {
             Some(key) => key,
-            None => until_resolved(async || self.subscribe(tunnel.url()).await).await?,
+            None => {
+                until_resolved(async || self.subscribe(tunnel.url(), TUNNEL_MARK).await).await?
+            }
         };
         Ok(Source::Tunnel(
             Receiver::serve(socket, key),
@@ -325,10 +321,10 @@ impl LinqProvider {
     /// key. Linq accepts several subscriptions to one URL, so one switchboard
     /// left there when a session crashed is deleted first: it would deliver
     /// every event a second time. So is any switchboard left on a quick
-    /// tunnel that's gone. Others' subscriptions are left alone.
-    async fn subscribe(&self, url: &str) -> Result<Arc<[u8]>, ToolError> {
+    /// tunnel of its own that's gone. Others' subscriptions are left alone.
+    async fn subscribe(&self, url: &str, mark: (&str, &str)) -> Result<Arc<[u8]>, ToolError> {
         let client = self.client()?;
-        let target = marked(url)?;
+        let target = marked(url, mark)?;
         for (id, target_url) in client.webhooks().await? {
             if target_url == target {
                 client.delete_webhook(&id).await?;
@@ -351,7 +347,9 @@ impl LinqProvider {
     /// Point the subscription at `source`'s quick tunnel, or else at the
     /// config file's `webhook_url`, if that has changed. A file that can't be
     /// read, or no longer sets one, keeps the current URL and says so once.
-    /// One that fails is tried again on the next catch-up.
+    /// One that fails is tried again on the next catch-up. A tunnel's
+    /// subscription that Linq no longer has, as when another switchboard took
+    /// it for one left behind, is made again on a new tunnel.
     async fn follow(&self, source: &Source) {
         let Some((id, current)) = (self.subscription.borrow().as_ref())
             .map(|subscribed| (subscribed.id.clone(), subscribed.url.clone()))
@@ -375,12 +373,22 @@ impl LinqProvider {
         if url == current {
             return;
         }
-        let point = async { self.client()?.point_webhook(&id, &marked(&url)?).await };
+        let tunnel = matches!(source, Source::Tunnel(..));
+        let mark = if tunnel { TUNNEL_MARK } else { MARK };
+        let point = async {
+            self.client()?
+                .point_webhook(&id, &marked(&url, mark)?)
+                .await
+        };
         match point.await {
             Ok(()) => {
                 if let Some(subscribed) = self.subscription.borrow_mut().as_mut() {
                     subscribed.url = url;
                 }
+            }
+            Err(error) if tunnel && error.code == Code::NotFound => {
+                self.subscription.take();
+                self.restart_at.set(Some(Instant::now()));
             }
             Err(error) => eprintln!(
                 "switchboard: couldn't point the Linq webhook at the new URL: {}",
@@ -666,28 +674,40 @@ async fn until_resolved<T>(
     attempt().await
 }
 
-/// Whether `url` is switchboard's, to a quick tunnel that's gone: its host
-/// no longer resolves, while a host that always does still does, so DNS
-/// itself works. A live quick tunnel always resolves, and Linq subscribes
-/// a URL only once its host resolves.
+/// Whether `url` is to a quick tunnel switchboard ran itself that's gone:
+/// its host no longer resolves, while trycloudflare.com does, so DNS itself
+/// works. A live quick tunnel always resolves, and Linq subscribes a URL
+/// only once its host resolves. A `webhook_url` has a mark of its own, so
+/// it is never taken.
 async fn is_gone_tunnel(url: &str) -> bool {
     let Ok(url) = Url::parse(url) else {
         return false;
     };
     let ours = url
         .query_pairs()
-        .any(|(key, value)| (&*key, &*value) == MARK);
+        .any(|(key, value)| (&*key, &*value) == TUNNEL_MARK);
     let host = url.host_str().unwrap_or_default();
-    let resolves = async |host: &str| tokio::net::lookup_host((host, 443)).await.is_ok();
     ours && host.ends_with(".trycloudflare.com")
         && !resolves(host).await
-        && resolves(RESOLVES).await
+        && resolves("trycloudflare.com").await
 }
 
-/// `url` with switchboard's mark added to its query.
-fn marked(url: &str) -> Result<String, ToolError> {
+/// Whether `host` resolves.
+#[cfg(not(test))]
+async fn resolves(host: &str) -> bool {
+    tokio::net::lookup_host((host, 443)).await.is_ok()
+}
+
+/// In tests, every host resolves but those of tunnels that are gone.
+#[cfg(test)]
+async fn resolves(host: &str) -> bool {
+    !host.starts_with("gone-")
+}
+
+/// `url` with switchboard's `mark` added to its query.
+fn marked(url: &str, mark: (&str, &str)) -> Result<String, ToolError> {
     let mut url = Url::parse(url).map_err(|e| failed(format!("webhook_url isn't a URL: {e}")))?;
-    url.query_pairs_mut().append_pair(MARK.0, MARK.1);
+    url.query_pairs_mut().append_pair(mark.0, mark.1);
     Ok(url.into())
 }
 
@@ -1311,7 +1331,7 @@ mod tests {
                 "POST /v3/webhook-subscriptions",
             ];
             assert_eq!(webhook_calls(&api), calls, "{name}");
-            let target = |run| format!("https://run-{run}.trycloudflare.com/?switchboard=1");
+            let target = |run| format!("https://run-{run}.trycloudflare.com/?switchboard=tunnel");
             let created = api.seen.lock().unwrap()[2].json();
             assert_eq!(created["target_url"], target(1), "{name}");
 
@@ -1326,6 +1346,35 @@ mod tests {
             assert_eq!(put.json(), json!({"target_url": target(2)}), "{name}");
             assert!(!folder.join("runs").exists(), "{name}: no relay");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_s_subscription_linq_no_longer_has_is_made_again() {
+        let api = fake_api(StatusCode::OK).await;
+        // The first tunnel goes; Linq has no subscription to point at the
+        // second.
+        let rest = "host=run-$run; [ $run = 2 ] && host=unsubscribed\n\
+                    echo \"INF |  https://$host.trycloudflare.com  |\" >&2\n\
+                    echo 'INF Registered tunnel connection connIndex=0' >&2\n\
+                    sleep 0.1; [ $run = 1 ] && exit 0; sleep 5";
+        let (service, folder) = tunnel_service("unsubscribed", &api.url, rest);
+
+        service.listen().await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(service.receive().await, Inbound::CatchUp);
+        }
+
+        assert_eq!(tunnel_runs(&folder).len(), 3);
+        let subscribed = [
+            "GET /v3/webhook-subscriptions",
+            "DELETE /v3/webhook-subscriptions/sub-gone",
+            "POST /v3/webhook-subscriptions",
+        ];
+        let put = ["PUT /v3/webhook-subscriptions/sub-new"];
+        assert_eq!(
+            webhook_calls(&api),
+            [&subscribed[..], &put, &subscribed].concat()
+        );
     }
 
     #[tokio::test]

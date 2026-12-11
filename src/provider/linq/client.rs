@@ -209,10 +209,17 @@ impl Client {
     }
 
     /// `call` for a request that sets a subscription's target URL, which
-    /// Linq refuses while it can't resolve the URL's host.
+    /// Linq refuses while it can't resolve the URL's host. A subscription
+    /// Linq doesn't have is `NotFound`.
     async fn call_targeting(&self, request: RequestBuilder) -> Result<Response, ToolError> {
         let response = self.answer(request).await?;
         let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(ToolError::new(
+                Code::NotFound,
+                "Linq has no such subscription.",
+            ));
+        }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             if body.contains("failed to resolve host") {
@@ -626,11 +633,17 @@ pub(crate) mod tests {
                     {"id": "sub-leftover", "target_url": format!("{WEBHOOK_URL}?switchboard=1")},
                     // Another integration's, on the same URL.
                     {"id": "sub-other", "target_url": WEBHOOK_URL},
-                    // Quick tunnels that are gone: switchboard's, and another's.
-                    {"id": "sub-gone", "target_url": "https://gone-a1b2c3.trycloudflare.com/?switchboard=1"},
-                    {"id": "sub-gone-other", "target_url": "https://gone-a1b2c3.trycloudflare.com/"},
+                    // Quick tunnels: one of switchboard's that's gone, and one
+                    // that's live; a webhook_url and another's that are gone.
+                    {"id": "sub-gone", "target_url": "https://gone-a1.trycloudflare.com/?switchboard=tunnel"},
+                    {"id": "sub-live", "target_url": "https://live-b2.trycloudflare.com/?switchboard=tunnel"},
+                    {"id": "sub-gone-url", "target_url": "https://gone-c3.trycloudflare.com/?switchboard=1"},
+                    {"id": "sub-gone-other", "target_url": "https://gone-d4.trycloudflare.com/"},
                 ]});
                 (StatusCode::OK, subscriptions)
+            }
+            ("PUT", _) if body.windows(12).any(|w| w == b"unsubscribed") => {
+                (StatusCode::NOT_FOUND, json!({"error": {"code": 1004}}))
             }
             ("POST", "/v3/webhook-subscriptions")
                 if body.windows(10).any(|w| w == b"unresolved") =>
