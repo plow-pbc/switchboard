@@ -113,7 +113,6 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
     let hello = from_them("msg-456", "2026-12-04T18:02:11Z");
     arrive(&mut delivery, &service, "chat-123", hello.clone()).await;
     delivery.arrived("chat-123", &hello).await;
-    delivery.give().await;
     delivery.catch_up().await;
     delivery.give().await;
     assert_eq!(
@@ -223,7 +222,6 @@ async fn joining_again_skips_what_came_while_left() {
     joined.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
     service.push("chat-123", from_them("msg-2", "2026-12-04T18:04:00Z"));
     delivery.catch_up().await;
-    delivery.give().await;
     // Sent while left, and late: still not delivered.
     delivery.arrived("chat-123", &left).await;
     delivery.give().await;
@@ -494,6 +492,7 @@ async fn receiving_goes_on_while_the_agent_holds_a_wake() {
         // msg-1 is held by the agent while the rest arrive and a catch-up
         // sees all three again.
         service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
+        wait().await;
         service.push("chat-456", from_them("msg-x", "2026-12-04T18:02:00Z"));
         service.push("chat-123", from_them("msg-2", "2026-12-04T18:03:00Z"));
         service.catch_up();

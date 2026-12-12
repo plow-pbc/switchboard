@@ -188,4 +188,20 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
         delivery.give().await;
     };
     tokio::join!(again, session);
+
+    // One that comes again while offered, as a Board post in both startup
+    // history and the live tail does, is offered once more when not taken.
+    tokio::time::pause();
+    let third = from_them("msg-3");
+    delivery.arrived("chat-123", &third).await;
+    let again_then_taken = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        delivery.arrived("chat-123", &third).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains("msg-3"), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+    tokio::join!(delivery.give(), again_then_taken);
 }

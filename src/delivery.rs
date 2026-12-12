@@ -9,7 +9,7 @@
 //! arrive, so receiving never waits for the agent to take one.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -35,14 +35,14 @@ pub struct Delivery<'a, S, A> {
     /// The folder's joined chats.
     joined: &'a Joined,
     agent: A,
-    /// The ids of the messages and reactions delivered, by chat id. An id is
-    /// unique within its chat, so a set outlives leaving and joining again.
-    delivered: RefCell<BTreeMap<String, BTreeSet<String>>>,
+    /// The chat and id of each message and reaction queued, being given to
+    /// the agent, or delivered, and whether it came again while queued or
+    /// being given. An id is unique within its chat, so this outlives leaving
+    /// and joining again.
+    seen: RefCell<BTreeMap<(String, String), bool>>,
     /// The wakes not yet given to the agent, oldest first: each one's text,
-    /// and the chat, id, sender and time sent of a message or reaction's.
-    queued: RefCell<VecDeque<(String, Option<[String; 4]>)>>,
-    /// The chat and id of each wake queued or being given to the agent.
-    pending: RefCell<BTreeSet<(String, String)>>,
+    /// and the chat, id and time sent of a message or reaction's.
+    queued: RefCell<VecDeque<(String, Option<[String; 3]>)>>,
     /// Notified when a wake is queued.
     ready: Notify,
 }
@@ -59,9 +59,8 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             service,
             joined,
             agent,
-            delivered: RefCell::default(),
+            seen: RefCell::default(),
             queued: RefCell::default(),
-            pending: RefCell::default(),
             ready: Notify::new(),
         }
     }
@@ -156,8 +155,9 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             .await;
     }
 
-    /// Queue what `render` gives if `id` wakes the agent and isn't queued
-    /// already. That is checked before the service is asked whether the chat
+    /// Queue what `render` gives if `id`, from `from` at `sent`, wakes the
+    /// agent: it is from someone else, counts in its chat, and wasn't seen
+    /// before. That is checked before the service is asked whether the chat
     /// is a group, since a catch-up sees mostly messages already delivered.
     async fn wake(
         &self,
@@ -167,48 +167,55 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         sent: &str,
         render: impl FnOnce(&str, bool) -> String,
     ) {
-        let key = (chat_id.to_owned(), id.to_owned());
-        if !self.is_new(chat_id, id, from, sent) || !self.pending.borrow_mut().insert(key) {
+        if from == "me" || !self.counts(chat_id, sent) {
             return;
         }
+        let key = (chat_id.to_owned(), id.to_owned());
+        if let Some(again) = self.seen.borrow_mut().get_mut(&key) {
+            *again = true;
+            return;
+        }
+        self.seen.borrow_mut().insert(key, false);
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
-        let of = [chat_id, id, from, sent].map(str::to_owned);
+        let of = [chat_id, id, sent].map(str::to_owned);
         self.queued.borrow_mut().push_back((text, Some(of)));
         self.ready.notify_one();
     }
 
-    /// Give the queued wakes to the agent one at a time, and record each
-    /// delivered once the agent tool has taken it. Whether it wakes the agent
-    /// is checked again last thing before: the chat may have been left since.
+    /// Give the queued wakes to the agent one at a time. One the agent tool
+    /// takes stays seen, as delivered. Whether it still counts is checked
+    /// again last thing before: the chat may have been left since. One the
+    /// agent didn't take is forgotten, so it can come again, unless it
+    /// already came again while queued: then it's queued once more.
     pub async fn give(&self) {
         loop {
             let Some((text, of)) = self.queued.borrow_mut().pop_front() else {
                 return;
             };
-            let Some([chat_id, id, from, sent]) = of else {
+            let Some([chat_id, id, sent]) = of else {
                 self.agent.deliver(&text).await;
                 continue;
             };
-            if self.is_new(&chat_id, &id, &from, &sent) && self.agent.deliver(&text).await {
-                let mut delivered = self.delivered.borrow_mut();
-                let ids = delivered.entry(chat_id.clone()).or_default();
-                ids.insert(id.clone());
+            let counts = self.counts(&chat_id, &sent);
+            if counts && self.agent.deliver(&text).await {
+                continue;
             }
-            self.pending.borrow_mut().remove(&(chat_id, id));
+            let key = (chat_id.clone(), id.clone());
+            if self.seen.borrow_mut().remove(&key) == Some(true) && counts {
+                self.seen.borrow_mut().insert(key, false);
+                self.queued
+                    .borrow_mut()
+                    .push_back((text, Some([chat_id, id, sent])));
+            }
         }
     }
 
-    /// Whether `id`, from `from` at `sent`, wakes the agent: it is from
-    /// someone else, in a joined chat, no earlier than the chat counts from,
-    /// and not delivered yet.
-    fn is_new(&self, chat_id: &str, id: &str, from: &str, sent: &str) -> bool {
-        let Some(since) = self.joined.since(chat_id) else {
-            return false;
-        };
-        let delivered = self.delivered.borrow();
-        let delivered = delivered.get(chat_id).is_some_and(|ids| ids.contains(id));
-        from != "me" && instant(sent) >= instant(&since) && !delivered
+    /// Whether a message sent at `sent` counts in `chat_id`: the chat is
+    /// joined and the message no earlier than it counts from.
+    fn counts(&self, chat_id: &str, sent: &str) -> bool {
+        let since = self.joined.since(chat_id);
+        since.is_some_and(|since| instant(sent) >= instant(&since))
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the
