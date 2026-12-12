@@ -156,6 +156,13 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
         ..message(id, "hi")
     };
 
+    // Waits for the plugin to be offered `expected`, and takes it.
+    let take = async |plugin: &Plugin, expected: &str| {
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains(expected), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+
     // No plugin is running: the wake is given up on, with the clock paused
     // so the wait passes at once. Code that waits forever fails here.
     let first = from_them("msg-1");
@@ -167,41 +174,29 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     // A plugin shows up for the next message, in real time.
     tokio::time::resume();
     let plugin = Plugin::new(&socket);
-    let session = async {
-        let wake = plugin.next().await;
-        assert!(wake["text"].as_str().unwrap().contains("msg-2"), "{wake}");
-        plugin.ack(wake["id"].as_str().unwrap()).await;
-    };
     let second = from_them("msg-2");
     delivery.arrived("chat-123", &second).await;
-    tokio::join!(delivery.give(), session);
+    tokio::join!(delivery.give(), take(&plugin, "msg-2"));
 
     // msg-2 was taken, so only msg-1 is offered again.
-    let session = async {
-        let wake = plugin.next().await;
-        assert!(wake["text"].as_str().unwrap().contains("msg-1"), "{wake}");
-        plugin.ack(wake["id"].as_str().unwrap()).await;
-    };
-    let again = async {
-        delivery.arrived("chat-123", &second).await;
-        delivery.arrived("chat-123", &first).await;
-        delivery.give().await;
-    };
-    tokio::join!(again, session);
+    delivery.arrived("chat-123", &second).await;
+    delivery.arrived("chat-123", &first).await;
+    tokio::join!(delivery.give(), take(&plugin, "msg-1"));
 
     // One that comes again while offered, as a Board post in both startup
-    // history and the live tail does, is offered once more when not taken.
+    // history and the live tail does, is offered once more when not taken,
+    // still ahead of a post that came after it.
     tokio::time::pause();
     let third = from_them("msg-3");
     delivery.arrived("chat-123", &third).await;
     let again_then_taken = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         delivery.arrived("chat-123", &third).await;
+        delivery.arrived("chat-123", &from_them("msg-4")).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
         tokio::time::resume();
-        let wake = plugin.next().await;
-        assert!(wake["text"].as_str().unwrap().contains("msg-3"), "{wake}");
-        plugin.ack(wake["id"].as_str().unwrap()).await;
+        take(&plugin, "msg-3").await;
+        take(&plugin, "msg-4").await;
     };
     tokio::join!(delivery.give(), again_then_taken);
 }

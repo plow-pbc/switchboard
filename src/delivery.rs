@@ -36,18 +36,26 @@ pub struct Delivery<'a, S, A> {
     joined: &'a Joined,
     agent: A,
     /// The chat and id of each message and reaction queued, being given to
-    /// the agent, or delivered, and whether it came again while queued or
-    /// being given. An id is unique within its chat, so this outlives leaving
-    /// and joining again.
-    seen: RefCell<BTreeMap<(String, String), bool>>,
+    /// the agent, or delivered: how many of its wakes are queued or being
+    /// given, at most two, or 0 once delivered. An id is unique within its
+    /// chat, so this outlives leaving and joining again.
+    seen: RefCell<BTreeMap<(String, String), u8>>,
     /// The wakes not yet given to the agent, oldest first, and whoever gives
     /// them.
     queue: mpsc::UnboundedSender<Wake>,
     queued: Mutex<mpsc::UnboundedReceiver<Wake>>,
 }
 
-/// A wake's text, and the chat, id and time sent of a message or reaction's.
-type Wake = (String, Option<[String; 3]>);
+/// A wake queued for the agent.
+enum Wake {
+    Notice(String),
+    /// A message's or reaction's, with its chat and id, and when it was sent.
+    Chat {
+        text: String,
+        key: (String, String),
+        sent: String,
+    },
+}
 
 impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     pub fn new(
@@ -81,14 +89,14 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// telling the agent if it gives up. Meanwhile the queue is given to the
     /// agent.
     pub async fn run(&mut self) {
-        let this = &*self;
         let give = async {
-            let mut queued = this.queued.lock().await;
-            while let Some(wake) = queued.recv().await {
-                this.give_one(wake).await;
+            let mut queued = self.queued.lock().await;
+            loop {
+                let wake = queued.recv().await.expect("the sender lives in self");
+                self.give_one(wake).await;
             }
         };
-        tokio::join!(give, this.receive());
+        tokio::join!(give, self.receive());
     }
 
     async fn receive(&self) {
@@ -103,7 +111,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
                     "switchboard: couldn't start receiving {} messages. Call join to retry.",
                     self.provider
                 );
-                let _ = self.queue.send((notice, None));
+                let _ = self.queue.send(Wake::Notice(notice));
                 break;
             }
             tokio::time::sleep(LISTEN_RETRY).await;
@@ -158,9 +166,11 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     }
 
     /// Queue what `render` gives if `id`, from `from` at `sent`, wakes the
-    /// agent: it is from someone else, counts in its chat, and wasn't seen
-    /// before. That is checked before the service is asked whether the chat
-    /// is a group, since a catch-up sees mostly messages already delivered.
+    /// agent: it is from someone else, counts in its chat, and isn't
+    /// delivered or queued twice already. A second wake queued while the first
+    /// waits is the one offered if the first isn't taken. That is checked
+    /// before the service is asked whether the chat is a group, since a
+    /// catch-up sees mostly messages already delivered.
     async fn wake(
         &self,
         chat_id: &str,
@@ -173,22 +183,21 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             return;
         }
         let key = (chat_id.to_owned(), id.to_owned());
-        if let Some(again) = self.seen.borrow_mut().get_mut(&key) {
-            *again = true;
+        if matches!(self.seen.borrow().get(&key), Some(0 | 2)) {
             return;
         }
-        self.seen.borrow_mut().insert(key, false);
+        *self.seen.borrow_mut().entry(key.clone()).or_default() += 1;
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
-        let of = [chat_id, id, sent].map(str::to_owned);
-        let _ = self.queue.send((text, Some(of)));
+        let sent = sent.to_owned();
+        let _ = self.queue.send(Wake::Chat { text, key, sent });
     }
 
-    /// Give the queued wakes to the agent one at a time. One the agent tool
-    /// takes stays seen, as delivered. Whether it still counts is checked
-    /// again last thing before: the chat may have been left since. One the
-    /// agent didn't take is forgotten, so it can come again, unless it
-    /// already came again while queued: then it's queued once more.
+    /// Give the queued wakes to the agent one at a time, skipping one already
+    /// delivered. One the agent tool takes is recorded as delivered. Whether
+    /// it still counts is checked again last thing before: the chat may have
+    /// been left since. One with no wake left queued once not taken is
+    /// forgotten, so it can come again.
     pub async fn give(&self) {
         let mut queued = self.queued.lock().await;
         while let Ok(wake) = queued.try_recv() {
@@ -196,19 +205,21 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    async fn give_one(&self, (text, of): Wake) {
-        let Some([chat_id, id, sent]) = of else {
-            self.agent.deliver(&text).await;
-            return;
+    async fn give_one(&self, wake: Wake) {
+        let (text, key, sent) = match wake {
+            Wake::Notice(text) => {
+                self.agent.deliver(&text).await;
+                return;
+            }
+            Wake::Chat { text, key, sent } => (text, key, sent),
         };
-        let counts = self.counts(&chat_id, &sent);
-        if counts && self.agent.deliver(&text).await {
+        if self.seen.borrow().get(&key) == Some(&0) {
             return;
         }
-        let key = (chat_id.clone(), id.clone());
-        if self.seen.borrow_mut().remove(&key) == Some(true) && counts {
-            self.seen.borrow_mut().insert(key, false);
-            let _ = self.queue.send((text, Some([chat_id, id, sent])));
+        if self.counts(&key.0, &sent) && self.agent.deliver(&text).await {
+            self.seen.borrow_mut().insert(key, 0);
+        } else if self.seen.borrow_mut().insert(key.clone(), 1) == Some(1) {
+            self.seen.borrow_mut().remove(&key);
         }
     }
 

@@ -1,7 +1,6 @@
 //! Delivery, from the fake chat service to a fake agent tool.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use serde_json::json;
@@ -11,7 +10,7 @@ use switchboard::delivery::Delivery;
 use switchboard::error::{Code, ToolError};
 use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 
 use crate::fake::{FakeProvider, message};
 
@@ -19,15 +18,14 @@ use crate::fake::{FakeProvider, message};
 #[derive(Default)]
 struct FakeAgent {
     wakes: RefCell<Vec<String>>,
-    /// The next wake is taken once this is notified.
-    hold: RefCell<Option<Rc<Notify>>>,
+    /// The next wake is taken once this is released.
+    hold: Cell<Option<oneshot::Receiver<()>>>,
 }
 
 impl AgentTool for FakeAgent {
     async fn deliver(&self, wake: &str) -> bool {
-        let hold = self.hold.borrow_mut().take();
-        if let Some(release) = hold {
-            release.notified().await;
+        if let Some(release) = self.hold.take() {
+            release.await.unwrap();
         }
         self.wakes.borrow_mut().push(wake.to_owned());
         true
@@ -472,27 +470,28 @@ async fn receiving_goes_on_while_the_agent_holds_a_wake() {
     let joined = joins(JOINED, true);
     joined.join("chat-456", JOINED).unwrap();
     let mut delivery = start(&service, &joined);
-    let release = Rc::new(Notify::new());
-    *delivery.agent().hold.borrow_mut() = Some(release.clone());
+    let (release, held) = oneshot::channel();
+    delivery.agent().hold.set(Some(held));
     let wait = || tokio::time::sleep(Duration::from_secs(1));
 
     let driving = async {
-        // msg-1 is held by the agent while the rest arrive and a catch-up
-        // sees all three again.
+        // msg-1 is held by the agent while the rest arrive and two
+        // catch-ups see all three again, twice.
         service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
         wait().await;
         service.push("chat-456", from_them("msg-x", "2026-12-04T18:02:00Z"));
         service.push("chat-123", from_them("msg-2", "2026-12-04T18:03:00Z"));
         service.catch_up();
+        service.catch_up();
         wait().await;
-        // The listen, a group lookup for each wake queued, none for a
-        // duplicate, and the catch-up's two histories.
-        assert_eq!(service.calls(), 6);
+        // The listen, two histories per catch-up, and a group lookup for each
+        // wake queued: each message's first and second, but no third.
+        assert_eq!(service.calls(), 1 + 4 + 6);
 
         // Left while queued: skipped, and not recorded, so a rejoin's
         // catch-up offers it again.
         joined.leave("chat-456").unwrap();
-        release.notify_one();
+        release.send(()).unwrap();
         wait().await;
         joined.join("chat-456", JOINED).unwrap();
         service.catch_up();
