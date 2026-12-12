@@ -283,7 +283,9 @@ going even after the last chat is left. Downloaded attachments are saved in
   between). While running, a catch-up reads the latest ~50 messages per joined
   chat: on Linq when the listener starts or reconnects and every two minutes, on
   Board when its `tail` starts (Board lists each thread's first message and
-  latest reply only).
+  latest reply only). If listening fails when a session starts, it makes up to
+  five attempts, waiting a minute after each failed one before the next, then
+  tells the agent if it gave up (`join` tries again).
 - **Agent-tool quirks.** Any process run by your user can access the Claude
   Code / Pi plugin socket, and reloading a plugin mid-delivery can show a
   message twice. Codex registration is user-wide, and multiple Codex sessions

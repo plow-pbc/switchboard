@@ -7,6 +7,7 @@ use serde_json::json;
 use switchboard::agent::AgentTool;
 use switchboard::config::{self, Config};
 use switchboard::delivery::Delivery;
+use switchboard::error::{Code, ToolError};
 use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
 
@@ -430,4 +431,27 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
         "a".repeat(78)
     );
     assert_eq!(*delivery.agent().wakes.borrow(), [wake]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_is_tried_up_to_five_times_then_told() {
+    let gave_up = "switchboard: couldn't start receiving linq messages. Call join to retry.";
+    for (failures, listens, notices) in [(1, 2, vec![]), (5, 5, vec![gave_up])] {
+        let service = FakeProvider::new();
+        service.add_chat("chat-123", None, false);
+        let joined = joins(JOINED, true);
+        let mut delivery = start(&service, &joined);
+        let started = tokio::time::Instant::now();
+        let failing = async {
+            for n in 0..failures {
+                service.fail_next_call(ToolError::new(Code::OperationFailed, "no tunnel"));
+                // Halfway to the next try.
+                tokio::time::sleep_until(started + Duration::from_secs(60 * n + 30)).await;
+            }
+        };
+        let running = tokio::time::timeout(Duration::from_secs(600), delivery.run());
+        assert!(tokio::join!(failing, running).1.is_err(), "run never ends");
+        assert_eq!(*delivery.agent().wakes.borrow(), notices);
+        assert_eq!(service.calls(), listens, "listens only: no history read");
+    }
 }

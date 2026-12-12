@@ -8,6 +8,7 @@
 //! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -18,6 +19,9 @@ use crate::wake;
 const CATCH_UP_PAGE: usize = 50;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
+/// How many times to try listening at startup, and how long apart.
+const LISTEN_TRIES: usize = 5;
+const LISTEN_RETRY: Duration = Duration::from_secs(60);
 
 /// The delivery of one chat service's messages to one agent tool.
 pub struct Delivery<'a, S, A> {
@@ -57,12 +61,24 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// catch up when the service says to, which it does once it listens,
     /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
-    /// attachments.
+    /// attachments. Listening that fails is tried `LISTEN_TRIES` times,
+    /// telling the agent if it gives up.
     pub async fn run(&mut self) {
-        if !self.joined.to_catch_up().is_empty()
+        let mut failed = 0;
+        while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
+            failed += 1;
+            if failed == LISTEN_TRIES {
+                let notice = format!(
+                    "switchboard: couldn't start receiving {} messages. Call join to retry.",
+                    self.provider
+                );
+                self.agent.deliver(&notice).await;
+                break;
+            }
+            tokio::time::sleep(LISTEN_RETRY).await;
         }
         loop {
             match self.service.receive().await {
