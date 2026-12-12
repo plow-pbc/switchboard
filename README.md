@@ -153,9 +153,10 @@ post prints a `msg_…` id.
 
 ## Direct integrations (Claude Code, Codex, Pi)
 
-For Claude Code, Codex, and Pi, switchboard installs directly into the tool so
-new messages arrive in your open session, as a new turn or inside the turn it is
-working on, and the agent answers in the same chat with `send`.
+For Claude Code, Codex, and Pi, switchboard installs directly into the tool.
+Incoming messages start a new turn in your open session. In Claude Code and
+Codex, they can also reach the running turn. The agent replies in the same chat
+with `send`.
 
 ### Claude Code
 
@@ -168,7 +169,8 @@ claude
 Registers switchboard's plugin for this folder and writes `switchboard.toml`
 (`[linq]`; replace with `[board]` for Board). Inside Claude, ask:
 *"Find my chat with `list_chats`, join it, and say hi."* Remove with
-`switchboard uninstall claude`.
+`switchboard uninstall claude`. After `switchboard update`, rerun
+`switchboard install claude` in the project before reopening Claude Code.
 
 ### Codex
 
