@@ -5,10 +5,14 @@
 //! session, and not delivered since. It is recorded as delivered only once
 //! the agent tool has taken it. The record is kept in memory: a restarted
 //! session receives the folder's chats from when it started. A reaction
-//! added wakes the agent the same way.
+//! added wakes the agent the same way. Wakes queue in the order they
+//! arrive, so receiving never waits for the agent to take one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc};
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -31,9 +35,26 @@ pub struct Delivery<'a, S, A> {
     /// The folder's joined chats.
     joined: &'a Joined,
     agent: A,
-    /// The ids of the messages and reactions delivered, by chat id. An id is
-    /// unique within its chat, so a set outlives leaving and joining again.
-    delivered: BTreeMap<String, BTreeSet<String>>,
+    /// The chat and id of each message and reaction queued, being given to
+    /// the agent, or delivered: how many of its wakes are queued or being
+    /// given, at most two, or 0 once delivered. An id is unique within its
+    /// chat, so this outlives leaving and joining again.
+    seen: RefCell<BTreeMap<(String, String), u8>>,
+    /// The wakes not yet given to the agent, oldest first, and whoever gives
+    /// them.
+    queue: mpsc::UnboundedSender<Wake>,
+    queued: Mutex<mpsc::UnboundedReceiver<Wake>>,
+}
+
+/// A wake queued for the agent.
+enum Wake {
+    Notice(String),
+    /// A message's or reaction's, with its chat and id, and when it was sent.
+    Chat {
+        text: String,
+        key: (String, String),
+        sent: String,
+    },
 }
 
 impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
@@ -43,12 +64,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         joined: &'a Joined,
         agent: A,
     ) -> Delivery<'a, S, A> {
+        let (queue, queued) = mpsc::unbounded_channel();
         Delivery {
             provider: provider.into(),
             service,
             joined,
             agent,
-            delivered: BTreeMap::new(),
+            seen: RefCell::default(),
+            queue,
+            queued: Mutex::new(queued),
         }
     }
 
@@ -62,8 +86,20 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
     /// attachments. Listening that fails is tried `LISTEN_TRIES` times,
-    /// telling the agent if it gives up.
+    /// telling the agent if it gives up. Meanwhile the queue is given to the
+    /// agent.
     pub async fn run(&mut self) {
+        let give = async {
+            let mut queued = self.queued.lock().await;
+            loop {
+                let wake = queued.recv().await.expect("the sender lives in self");
+                self.give_one(wake).await;
+            }
+        };
+        tokio::join!(give, self.receive());
+    }
+
+    async fn receive(&self) {
         let mut failed = 0;
         while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
@@ -75,7 +111,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
                     "switchboard: couldn't start receiving {} messages. Call join to retry.",
                     self.provider
                 );
-                self.agent.deliver(&notice).await;
+                let _ = self.queue.send(Wake::Notice(notice));
                 break;
             }
             tokio::time::sleep(LISTEN_RETRY).await;
@@ -89,11 +125,11 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    /// Read each caught-up chat's latest messages and deliver the ones sent
+    /// Read each caught-up chat's latest messages and queue the ones sent
     /// since it counts from that weren't delivered, oldest first. This finds
     /// messages that arrived while the listener was starting, or missed by
     /// it, or late.
-    pub async fn catch_up(&mut self) {
+    pub async fn catch_up(&self) {
         for chat_id in self.joined.to_catch_up() {
             let page = Page {
                 limit: CATCH_UP_PAGE,
@@ -113,15 +149,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
     }
 
-    /// Deliver a message, live or from a catch-up, if it wakes the agent.
-    pub async fn arrived(&mut self, chat_id: &str, message: &Message) {
+    /// Queue a message, live or from a catch-up, if it wakes the agent.
+    pub async fn arrived(&self, chat_id: &str, message: &Message) {
         let render = |provider: &str, group| wake::render(provider, chat_id, group, message);
         let (id, from, sent) = (&message.id, &message.from, &message.sent);
         self.wake(chat_id, id, from, sent, render).await;
     }
 
-    /// Deliver a reaction added, live, if it wakes the agent.
-    pub async fn reacted(&mut self, chat_id: &str, reaction: &Reaction) {
+    /// Queue a reaction added, live, if it wakes the agent.
+    pub async fn reacted(&self, chat_id: &str, reaction: &Reaction) {
         let render = |provider: &str, group| wake::reaction(provider, chat_id, group, reaction);
         // With its message's id, as an event id is unique within its chat only.
         let id = &format!("{}/{}", reaction.message_id, reaction.id);
@@ -129,40 +165,69 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             .await;
     }
 
-    /// Wake the agent with what `render` gives if `id` wakes it, and record
-    /// it delivered once the agent tool has taken it. That is checked before
-    /// the service is asked whether the chat is a group, since a catch-up sees
-    /// mostly messages already delivered, and again last thing before the
-    /// wake: the chat may have been left while a service call waited.
+    /// Queue what `render` gives if `id`, from `from` at `sent`, wakes the
+    /// agent: it is from someone else, counts in its chat, and isn't
+    /// delivered or queued twice already. A second wake queued while the first
+    /// waits is the one offered if the first isn't taken. That is checked
+    /// before the service is asked whether the chat is a group, since a
+    /// catch-up sees mostly messages already delivered.
     async fn wake(
-        &mut self,
+        &self,
         chat_id: &str,
         id: &str,
         from: &str,
         sent: &str,
         render: impl FnOnce(&str, bool) -> String,
     ) {
-        if !self.is_new(chat_id, id, from, sent) {
+        if from == "me" || !self.counts(chat_id, sent) {
             return;
         }
+        let key = (chat_id.to_owned(), id.to_owned());
+        if matches!(self.seen.borrow().get(&key), Some(0 | 2)) {
+            return;
+        }
+        *self.seen.borrow_mut().entry(key.clone()).or_default() += 1;
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
-        if self.is_new(chat_id, id, from, sent) && self.agent.deliver(&text).await {
-            let ids = self.delivered.entry(chat_id.to_owned()).or_default();
-            ids.insert(id.to_owned());
+        let sent = sent.to_owned();
+        let _ = self.queue.send(Wake::Chat { text, key, sent });
+    }
+
+    /// Give the queued wakes to the agent one at a time, skipping one already
+    /// delivered. One the agent tool takes is recorded as delivered. Whether
+    /// it still counts is checked again last thing before: the chat may have
+    /// been left since. One with no wake left queued once not taken is
+    /// forgotten, so it can come again.
+    pub async fn give(&self) {
+        let mut queued = self.queued.lock().await;
+        while let Ok(wake) = queued.try_recv() {
+            self.give_one(wake).await;
         }
     }
 
-    /// Whether `id`, from `from` at `sent`, wakes the agent: it is from
-    /// someone else, in a joined chat, no earlier than the chat counts from,
-    /// and not delivered yet.
-    fn is_new(&self, chat_id: &str, id: &str, from: &str, sent: &str) -> bool {
-        let Some(since) = self.joined.since(chat_id) else {
-            return false;
+    async fn give_one(&self, wake: Wake) {
+        let (text, key, sent) = match wake {
+            Wake::Notice(text) => {
+                self.agent.deliver(&text).await;
+                return;
+            }
+            Wake::Chat { text, key, sent } => (text, key, sent),
         };
-        let delivered = self.delivered.get(chat_id);
-        let delivered = delivered.is_some_and(|ids| ids.contains(id));
-        from != "me" && instant(sent) >= instant(&since) && !delivered
+        if self.seen.borrow().get(&key) == Some(&0) {
+            return;
+        }
+        if self.counts(&key.0, &sent) && self.agent.deliver(&text).await {
+            self.seen.borrow_mut().insert(key, 0);
+        } else if self.seen.borrow_mut().insert(key.clone(), 1) == Some(1) {
+            self.seen.borrow_mut().remove(&key);
+        }
+    }
+
+    /// Whether a message sent at `sent` counts in `chat_id`: the chat is
+    /// joined and the message no earlier than it counts from.
+    fn counts(&self, chat_id: &str, sent: &str) -> bool {
+        let since = self.joined.since(chat_id);
+        since.is_some_and(|since| instant(sent) >= instant(&since))
     }
 
     /// Whether a chat is a group, from the service's chat list. A chat the

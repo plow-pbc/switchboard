@@ -22,9 +22,9 @@ pub trait AgentTool {
     /// Put a rendered wake into the live session as a new turn, returning
     /// whether the session took it. Until then it waits: the session may be
     /// busy with a turn, or not ready yet. A message counts as delivered only
-    /// once this returns `true`, so a crash before then repeats the message
-    /// rather than losing it, and a wake given up on is offered again by the
-    /// next catch-up.
+    /// once this returns `true`, so a wake given up on is offered again by
+    /// the session's next catch-up. One not delivered when the session ends
+    /// is not: a new session counts from its start (`history` still has it).
     async fn deliver(&self, wake: &str) -> bool;
 
     /// Learn from the params of a `tools/call` the session made, such as

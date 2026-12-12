@@ -79,6 +79,11 @@ impl FakeProvider {
             .expect("the receiver lives in self");
     }
 
+    /// The service says to catch up, as `receive`'s next item.
+    pub fn catch_up(&self) {
+        let _ = self.inbound.send(Inbound::CatchUp);
+    }
+
     /// The next `list_chats`, `send`, `react`, `history` or `listen` fails
     /// with `error`.
     pub fn fail_next_call(&self, error: ToolError) {

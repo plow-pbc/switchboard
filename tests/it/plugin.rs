@@ -150,42 +150,53 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let joined = Joined::new(&path, "linq", "2026-12-04T18:00:00Z");
     let socket = new_socket();
     let agent = PluginSocket::listen(socket.clone()).unwrap();
-    let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+    let delivery = Delivery::new("linq", &service, &joined, &agent);
     let from_them = |id: &str| Message {
         sent: "2026-12-04T18:02:11Z".to_owned(),
         ..message(id, "hi")
     };
 
+    // Waits for the plugin to be offered `expected`, and takes it.
+    let take = async |plugin: &Plugin, expected: &str| {
+        let wake = plugin.next().await;
+        assert!(wake["text"].as_str().unwrap().contains(expected), "{wake}");
+        plugin.ack(wake["id"].as_str().unwrap()).await;
+    };
+
     // No plugin is running: the wake is given up on, with the clock paused
     // so the wait passes at once. Code that waits forever fails here.
     let first = from_them("msg-1");
-    tokio::time::timeout(
-        Duration::from_secs(3600),
-        delivery.arrived("chat-123", &first),
-    )
-    .await
-    .expect("delivery gives up on a wake no plugin takes");
+    delivery.arrived("chat-123", &first).await;
+    tokio::time::timeout(Duration::from_secs(3600), delivery.give())
+        .await
+        .expect("delivery gives up on a wake no plugin takes");
 
     // A plugin shows up for the next message, in real time.
     tokio::time::resume();
     let plugin = Plugin::new(&socket);
-    let session = async {
-        let wake = plugin.next().await;
-        assert!(wake["text"].as_str().unwrap().contains("msg-2"), "{wake}");
-        plugin.ack(wake["id"].as_str().unwrap()).await;
-    };
     let second = from_them("msg-2");
-    tokio::join!(delivery.arrived("chat-123", &second), session);
+    delivery.arrived("chat-123", &second).await;
+    tokio::join!(delivery.give(), take(&plugin, "msg-2"));
 
     // msg-2 was taken, so only msg-1 is offered again.
-    let session = async {
-        let wake = plugin.next().await;
-        assert!(wake["text"].as_str().unwrap().contains("msg-1"), "{wake}");
-        plugin.ack(wake["id"].as_str().unwrap()).await;
+    delivery.arrived("chat-123", &second).await;
+    delivery.arrived("chat-123", &first).await;
+    tokio::join!(delivery.give(), take(&plugin, "msg-1"));
+
+    // One that comes again while offered, as a Board post in both startup
+    // history and the live tail does, is offered once more when not taken,
+    // still ahead of a post that came after it.
+    tokio::time::pause();
+    let third = from_them("msg-3");
+    delivery.arrived("chat-123", &third).await;
+    let again_then_taken = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        delivery.arrived("chat-123", &third).await;
+        delivery.arrived("chat-123", &from_them("msg-4")).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        take(&plugin, "msg-3").await;
+        take(&plugin, "msg-4").await;
     };
-    let again = async {
-        delivery.arrived("chat-123", &second).await;
-        delivery.arrived("chat-123", &first).await;
-    };
-    tokio::join!(again, session);
+    tokio::join!(delivery.give(), again_then_taken);
 }
