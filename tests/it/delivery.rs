@@ -435,7 +435,7 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_start_is_tried_up_to_five_times_then_told() {
-    let gave_up = "switchboard: incoming linq messages gave up connecting; call join to retry.";
+    let gave_up = "switchboard: couldn't start receiving linq messages. Call join to retry.";
     for (failures, listens, notices) in [(1, 2, vec![]), (5, 5, vec![gave_up])] {
         let service = FakeProvider::new();
         service.add_chat("chat-123", None, false);

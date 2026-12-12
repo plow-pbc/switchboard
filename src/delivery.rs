@@ -72,7 +72,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             failed += 1;
             if failed == LISTEN_TRIES {
                 let notice = format!(
-                    "switchboard: incoming {} messages gave up connecting; call join to retry.",
+                    "switchboard: couldn't start receiving {} messages. Call join to retry.",
                     self.provider
                 );
                 self.agent.deliver(&notice).await;
