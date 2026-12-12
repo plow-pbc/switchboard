@@ -143,7 +143,7 @@ async fn a_newer_build_is_renamed_over_the_binary() {
         assert_eq!(
             said,
             format!(
-                "updated switchboard from {running} to v0.1.0-2; rerun `switchboard install claude` in projects that already use the Switchboard plugin, then restart your Claude Code and Codex sessions to use it"
+                "updated switchboard from {running} to v0.1.0-2. In projects using the Switchboard plugin, rerun `switchboard install claude`. Restart any open Claude Code or Codex sessions."
             )
         );
         assert_eq!(std::fs::read(&exe).unwrap(), NEW);
