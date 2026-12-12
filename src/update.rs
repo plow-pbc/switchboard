@@ -97,7 +97,7 @@ pub async fn update(
         io::Error::other(format!("could not replace {}: {error}", exe.display()))
     })?;
     Ok(format!(
-        "updated switchboard from {running} to {latest}; rerun `switchboard install claude` in each Claude Code project, then restart your Claude Code and Codex sessions to use it"
+        "updated switchboard from {running} to {latest}; rerun `switchboard install claude` in projects that already use the Switchboard plugin, then restart your Claude Code and Codex sessions to use it"
     ))
 }
 
