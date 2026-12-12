@@ -15,7 +15,8 @@ curl -fsSL https://github.com/plow-pbc/switchboard/releases/latest/download/inst
 
 Installs `switchboard` to `~/.local/bin` on macOS and Linux (`x86_64` and
 `arm64`). Update later with `switchboard update`, then rerun
-`switchboard install claude` in each Claude Code project.
+`switchboard install claude` in projects that already use the Switchboard
+plugin.
 
 ## Providers
 
