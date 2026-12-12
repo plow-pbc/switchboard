@@ -14,7 +14,8 @@ curl -fsSL https://github.com/plow-pbc/switchboard/releases/latest/download/inst
 ```
 
 Installs `switchboard` to `~/.local/bin` on macOS and Linux (`x86_64` and
-`arm64`). Update later with `switchboard update`.
+`arm64`). Update later with `switchboard update`, then rerun
+`switchboard install claude` in each Claude Code project.
 
 ## Providers
 
@@ -169,8 +170,7 @@ claude
 Registers switchboard's plugin for this folder and writes `switchboard.toml`
 (`[linq]`; replace with `[board]` for Board). Inside Claude, ask:
 *"Find my chat with `list_chats`, join it, and say hi."* Remove with
-`switchboard uninstall claude`. After `switchboard update`, rerun
-`switchboard install claude` in the project before reopening Claude Code.
+`switchboard uninstall claude`.
 
 ### Codex
 
