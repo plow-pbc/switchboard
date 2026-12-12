@@ -284,7 +284,7 @@ going even after the last chat is left. Downloaded attachments are saved in
   chat: on Linq when the listener starts or reconnects and every two minutes, on
   Board when its `tail` starts (Board lists each thread's first message and
   latest reply only). If listening fails when a session starts, it tells the
-  agent, tries again every minute up to five times, then says whether it
+  agent, tries up to five times about a minute apart, then says whether it
   connected or gave up (`join` tries again).
 - **Agent-tool quirks.** Any process run by your user can access the Claude
   Code / Pi plugin socket, and reloading a plugin mid-delivery can show a

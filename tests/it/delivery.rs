@@ -1,6 +1,7 @@
 //! Delivery, from the fake chat service to a fake agent tool.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,17 +11,24 @@ use switchboard::delivery::Delivery;
 use switchboard::error::{Code, ToolError};
 use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
+use tokio::sync::Notify;
 
 use crate::fake::{FakeProvider, message};
 
-/// An agent tool that takes every wake at once.
+/// An agent tool that takes every wake at once, but one it holds.
 #[derive(Default)]
 struct FakeAgent {
     wakes: RefCell<Vec<String>>,
+    /// The next wake is taken once this is notified.
+    hold: RefCell<Option<Rc<Notify>>>,
 }
 
 impl AgentTool for FakeAgent {
     async fn deliver(&self, wake: &str) -> bool {
+        let hold = self.hold.borrow_mut().take();
+        if let Some(release) = hold {
+            release.notified().await;
+        }
         self.wakes.borrow_mut().push(wake.to_owned());
         true
     }
@@ -444,6 +452,9 @@ async fn a_failed_start_tells_the_agent_and_is_tried_up_to_five_times() {
         service.add_chat("chat-123", None, false);
         let joined = joins(JOINED, true);
         let mut delivery = start(&service, &joined);
+        // The first notice isn't taken until every try has been made.
+        let release = Rc::new(Notify::new());
+        *delivery.agent().hold.borrow_mut() = Some(release.clone());
         let started = tokio::time::Instant::now();
         let failing = async {
             for n in 0..failures {
@@ -451,6 +462,9 @@ async fn a_failed_start_tells_the_agent_and_is_tried_up_to_five_times() {
                 // Halfway to the next try.
                 tokio::time::sleep_until(started + Duration::from_secs(60 * n + 30)).await;
             }
+            tokio::time::sleep_until(started + Duration::from_secs(500)).await;
+            assert_eq!(service.calls(), listens, "listens only");
+            release.notify_one();
         };
         let running = tokio::time::timeout(Duration::from_secs(600), delivery.run());
         assert!(tokio::join!(failing, running).1.is_err(), "run never ends");
@@ -461,6 +475,5 @@ async fn a_failed_start_tells_the_agent_and_is_tried_up_to_five_times() {
             notices[1..],
             [format!("switchboard: incoming linq messages {end}")]
         );
-        assert_eq!(service.calls(), listens, "no history read");
     }
 }

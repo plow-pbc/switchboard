@@ -8,7 +8,10 @@
 //! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc};
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -31,7 +34,10 @@ pub struct Delivery<'a, S, A> {
     service: &'a S,
     /// The folder's joined chats.
     joined: &'a Joined,
-    agent: A,
+    agent: Rc<A>,
+    /// Held while the agent tool is given a wake, which it takes one at a
+    /// time.
+    turn: Rc<Mutex<()>>,
     /// The ids of the messages and reactions delivered, by chat id. An id is
     /// unique within its chat, so a set outlives leaving and joining again.
     delivered: BTreeMap<String, BTreeSet<String>>,
@@ -48,7 +54,8 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             provider: provider.into(),
             service,
             joined,
-            agent,
+            agent: Rc::new(agent),
+            turn: Rc::default(),
             delivered: BTreeMap::new(),
         }
     }
@@ -63,27 +70,41 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
     /// attachments. Listening that fails is tried `LISTEN_TRIES` times,
-    /// telling the agent first and at the end (a notice untaken is dropped).
+    /// telling the agent first and at the end. Notices queue for the agent
+    /// in order, and nothing waits for one to be taken.
     pub async fn run(&mut self) {
+        let (tell, mut told) = mpsc::unbounded_channel();
+        let (agent, turn) = (self.agent.clone(), self.turn.clone());
+        let provider = self.provider.clone();
+        let notices = async move {
+            while let Some(news) = told.recv().await {
+                let _turn = turn.lock().await;
+                let notice = format!("switchboard: incoming {provider} messages {news}");
+                agent.deliver(&notice).await;
+            }
+        };
+        tokio::join!(notices, self.listen_then_receive(tell));
+    }
+
+    /// `run`'s listening and receiving, telling the agent through `tell`.
+    async fn listen_then_receive(&mut self, tell: mpsc::UnboundedSender<&str>) {
         let mut failed = 0;
         while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
             failed += 1;
+            if failed == 1 {
+                let _ = tell.send(RETRYING);
+            }
             if failed == LISTEN_TRIES {
-                self.tell("gave up connecting; call join to retry.").await;
+                let _ = tell.send("gave up connecting; call join to retry.");
                 break;
             }
-            let told = async {
-                if failed == 1 {
-                    let _ = tokio::time::timeout(LISTEN_RETRY, self.tell(RETRYING)).await;
-                }
-            };
-            tokio::join!(told, tokio::time::sleep(LISTEN_RETRY));
+            tokio::time::sleep(LISTEN_RETRY).await;
         }
         if (1..LISTEN_TRIES).contains(&failed) && !self.joined.saved().is_empty() {
-            self.tell("are connected.").await;
+            let _ = tell.send("are connected.");
         }
         loop {
             match self.service.receive().await {
@@ -92,11 +113,6 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
                 Inbound::CatchUp => self.catch_up().await,
             }
         }
-    }
-
-    async fn tell(&self, news: &str) {
-        let notice = format!("switchboard: incoming {} messages {news}", self.provider);
-        self.agent.deliver(&notice).await;
     }
 
     /// Read each caught-up chat's latest messages and deliver the ones sent
@@ -157,6 +173,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
+        let _turn = self.turn.lock().await;
         if self.is_new(chat_id, id, from, sent) && self.agent.deliver(&text).await {
             let ids = self.delivered.entry(chat_id.to_owned()).or_default();
             ids.insert(id.to_owned());
