@@ -8,10 +8,7 @@
 //! added wakes the agent the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::time::Duration;
-
-use tokio::sync::{Mutex, mpsc};
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -25,7 +22,6 @@ const CHATS_PAGE: usize = 100;
 /// How many times to try listening at startup, and how long apart.
 const LISTEN_TRIES: usize = 5;
 const LISTEN_RETRY: Duration = Duration::from_secs(60);
-const RETRYING: &str = "aren't connected yet; retrying. Call history to check for missed messages.";
 
 /// The delivery of one chat service's messages to one agent tool.
 pub struct Delivery<'a, S, A> {
@@ -34,10 +30,7 @@ pub struct Delivery<'a, S, A> {
     service: &'a S,
     /// The folder's joined chats.
     joined: &'a Joined,
-    agent: Rc<A>,
-    /// Held while the agent tool is given a wake, which it takes one at a
-    /// time.
-    turn: Rc<Mutex<()>>,
+    agent: A,
     /// The ids of the messages and reactions delivered, by chat id. An id is
     /// unique within its chat, so a set outlives leaving and joining again.
     delivered: BTreeMap<String, BTreeSet<String>>,
@@ -54,8 +47,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
             provider: provider.into(),
             service,
             joined,
-            agent: Rc::new(agent),
-            turn: Rc::default(),
+            agent,
             delivered: BTreeMap::new(),
         }
     }
@@ -70,41 +62,23 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// until the process ends. Each `receive` runs to the end, never
     /// cancelled: it may be partway through downloading a message's
     /// attachments. Listening that fails is tried `LISTEN_TRIES` times,
-    /// telling the agent first and at the end. Notices queue for the agent
-    /// in order, and nothing waits for one to be taken.
+    /// telling the agent if it gives up.
     pub async fn run(&mut self) {
-        let (tell, mut told) = mpsc::unbounded_channel();
-        let (agent, turn) = (self.agent.clone(), self.turn.clone());
-        let provider = self.provider.clone();
-        let notices = async move {
-            while let Some(news) = told.recv().await {
-                let _turn = turn.lock().await;
-                let notice = format!("switchboard: incoming {provider} messages {news}");
-                agent.deliver(&notice).await;
-            }
-        };
-        tokio::join!(notices, self.listen_then_receive(tell));
-    }
-
-    /// `run`'s listening and receiving, telling the agent through `tell`.
-    async fn listen_then_receive(&mut self, tell: mpsc::UnboundedSender<&str>) {
         let mut failed = 0;
         while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
             failed += 1;
-            if failed == 1 {
-                let _ = tell.send(RETRYING);
-            }
             if failed == LISTEN_TRIES {
-                let _ = tell.send("gave up connecting; call join to retry.");
+                let notice = format!(
+                    "switchboard: incoming {} messages gave up connecting; call join to retry.",
+                    self.provider
+                );
+                self.agent.deliver(&notice).await;
                 break;
             }
             tokio::time::sleep(LISTEN_RETRY).await;
-        }
-        if (1..LISTEN_TRIES).contains(&failed) && !self.joined.saved().is_empty() {
-            let _ = tell.send("are connected.");
         }
         loop {
             match self.service.receive().await {
@@ -173,7 +147,6 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         }
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
-        let _turn = self.turn.lock().await;
         if self.is_new(chat_id, id, from, sent) && self.agent.deliver(&text).await {
             let ids = self.delivered.entry(chat_id.to_owned()).or_default();
             ids.insert(id.to_owned());
