@@ -9,10 +9,10 @@
 //! arrive, so receiving never waits for the agent to take one.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::agent::AgentTool;
 use crate::provider::{Inbound, Message, Page, Provider, Reaction, instant};
@@ -40,12 +40,14 @@ pub struct Delivery<'a, S, A> {
     /// being given. An id is unique within its chat, so this outlives leaving
     /// and joining again.
     seen: RefCell<BTreeMap<(String, String), bool>>,
-    /// The wakes not yet given to the agent, oldest first: each one's text,
-    /// and the chat, id and time sent of a message or reaction's.
-    queued: RefCell<VecDeque<(String, Option<[String; 3]>)>>,
-    /// Notified when a wake is queued.
-    ready: Notify,
+    /// The wakes not yet given to the agent, oldest first, and whoever gives
+    /// them.
+    queue: mpsc::UnboundedSender<Wake>,
+    queued: Mutex<mpsc::UnboundedReceiver<Wake>>,
 }
+
+/// A wake's text, and the chat, id and time sent of a message or reaction's.
+type Wake = (String, Option<[String; 3]>);
 
 impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     pub fn new(
@@ -54,14 +56,15 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         joined: &'a Joined,
         agent: A,
     ) -> Delivery<'a, S, A> {
+        let (queue, queued) = mpsc::unbounded_channel();
         Delivery {
             provider: provider.into(),
             service,
             joined,
             agent,
             seen: RefCell::default(),
-            queued: RefCell::default(),
-            ready: Notify::new(),
+            queue,
+            queued: Mutex::new(queued),
         }
     }
 
@@ -80,9 +83,9 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     pub async fn run(&mut self) {
         let this = &*self;
         let give = async {
-            loop {
-                this.give().await;
-                this.ready.notified().await;
+            let mut queued = this.queued.lock().await;
+            while let Some(wake) = queued.recv().await {
+                this.give_one(wake).await;
             }
         };
         tokio::join!(give, this.receive());
@@ -100,8 +103,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
                     "switchboard: couldn't start receiving {} messages. Call join to retry.",
                     self.provider
                 );
-                self.queued.borrow_mut().push_back((notice, None));
-                self.ready.notify_one();
+                let _ = self.queue.send((notice, None));
                 break;
             }
             tokio::time::sleep(LISTEN_RETRY).await;
@@ -179,8 +181,7 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         let group = self.is_group(chat_id).await;
         let text = render(&self.provider, group);
         let of = [chat_id, id, sent].map(str::to_owned);
-        self.queued.borrow_mut().push_back((text, Some(of)));
-        self.ready.notify_one();
+        let _ = self.queue.send((text, Some(of)));
     }
 
     /// Give the queued wakes to the agent one at a time. One the agent tool
@@ -189,25 +190,25 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
     /// agent didn't take is forgotten, so it can come again, unless it
     /// already came again while queued: then it's queued once more.
     pub async fn give(&self) {
-        loop {
-            let Some((text, of)) = self.queued.borrow_mut().pop_front() else {
-                return;
-            };
-            let Some([chat_id, id, sent]) = of else {
-                self.agent.deliver(&text).await;
-                continue;
-            };
-            let counts = self.counts(&chat_id, &sent);
-            if counts && self.agent.deliver(&text).await {
-                continue;
-            }
-            let key = (chat_id.clone(), id.clone());
-            if self.seen.borrow_mut().remove(&key) == Some(true) && counts {
-                self.seen.borrow_mut().insert(key, false);
-                self.queued
-                    .borrow_mut()
-                    .push_back((text, Some([chat_id, id, sent])));
-            }
+        let mut queued = self.queued.lock().await;
+        while let Ok(wake) = queued.try_recv() {
+            self.give_one(wake).await;
+        }
+    }
+
+    async fn give_one(&self, (text, of): Wake) {
+        let Some([chat_id, id, sent]) = of else {
+            self.agent.deliver(&text).await;
+            return;
+        };
+        let counts = self.counts(&chat_id, &sent);
+        if counts && self.agent.deliver(&text).await {
+            return;
+        }
+        let key = (chat_id.clone(), id.clone());
+        if self.seen.borrow_mut().remove(&key) == Some(true) && counts {
+            self.seen.borrow_mut().insert(key, false);
+            let _ = self.queue.send((text, Some([chat_id, id, sent])));
         }
     }
 

@@ -114,12 +114,19 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
     arrive(&mut delivery, &service, "chat-123", hello.clone()).await;
     delivery.arrived("chat-123", &hello).await;
     delivery.catch_up().await;
+    // And again after more messages than a fixed-size memory of delivered
+    // ids would keep.
+    for n in 0..249 {
+        let text = from_them(&format!("msg-{n}"), JOINED);
+        arrive(&mut delivery, &service, "chat-123", text).await;
+    }
+    delivery.arrived("chat-123", &hello).await;
     delivery.give().await;
+    let wakes = delivery.agent().wakes.take();
+    assert_eq!(wakes.len(), 250, "msg-456 once, then the rest");
     assert_eq!(
-        *delivery.agent().wakes.borrow(),
-        [
-            "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"false\" sent=\"2026-12-04T18:02:11Z\">\n  <text>hi</text>\n</switchboard>"
-        ]
+        wakes[0],
+        "<switchboard provider=\"linq\" chat_id=\"chat-123\" message_id=\"msg-456\" from=\"+1 555 0100\" group=\"false\" sent=\"2026-12-04T18:02:11Z\">\n  <text>hi</text>\n</switchboard>"
     );
     assert!(service.typing_calls().is_empty(), "no reply may come");
 }
@@ -351,25 +358,6 @@ async fn a_text_sent_just_before_the_join_does_not_wake() {
             "saved elsewhere: {saved_elsewhere}"
         );
     }
-}
-
-#[tokio::test]
-async fn an_old_message_seen_again_does_not_wake_again() {
-    let path = crate::config_file();
-    let tools = session(&path);
-    join_chat(&tools, "chat-123").await;
-    let mut sessions = [(&tools, delivery(&tools))];
-    // More messages than a fixed-size memory of delivered ids would keep.
-    let ids: Vec<String> = (0..250).map(|n| format!("msg-{n}")).collect();
-    for id in &ids {
-        text_all(&mut sessions, "chat-123", id).await;
-    }
-    let first = from_them("msg-0", &config::now());
-
-    let (_, delivery) = &mut sessions[0];
-    delivery.arrived("chat-123", &first).await;
-    delivery.give().await;
-    assert_eq!(delivery.agent().delivered(), ids);
 }
 
 #[tokio::test]
