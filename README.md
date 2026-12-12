@@ -154,8 +154,8 @@ post prints a `msg_…` id.
 ## Direct integrations (Claude Code, Codex, Pi)
 
 For Claude Code, Codex, and Pi, switchboard installs directly into the tool so
-new messages arrive in your open session as a new turn and the agent answers in
-the same chat with `send`.
+new messages arrive in your open session, as a new turn or inside the turn it is
+working on, and the agent answers in the same chat with `send`.
 
 ### Claude Code
 

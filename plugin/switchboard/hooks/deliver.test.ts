@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { register } from './deliver.ts'
 
 test('a wake whose ack fails is acknowledged again, not submitted again', async () => {
-  const submitted: string[] = []
+  const submitted: object[] = []
   const acked: string[] = []
   let ackAttempts = 0
   let sleeps = 0
@@ -32,8 +32,8 @@ test('a wake whose ack fails is acknowledged again, not submitted again', async 
       },
     },
     prompt: {
-      submit: async ({ text }: { text: string }) => {
-        submitted.push(text)
+      submit: async (args: object) => {
+        submitted.push(args)
         return {}
       },
     },
@@ -54,6 +54,7 @@ test('a wake whose ack fails is acknowledged again, not submitted again', async 
   await start!($, {}, async () => undefined)
   await unloaded
 
-  assert.deepEqual(submitted, ['hello'])
+  // Not waiting for idle lets a wake into a turn already running.
+  assert.deepEqual(submitted, [{ text: 'hello', wait: false }])
   assert.deepEqual(acked, ['wake-1'])
 })

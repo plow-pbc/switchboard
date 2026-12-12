@@ -3,8 +3,10 @@ import type { Register } from 'claude-code'
 // Hands this session the chat messages switchboard wakes it with.
 // switchboard, this session's MCP server, offers one wake at a time on a Unix
 // socket. This module asks for it, submits it as a prompt, and acknowledges it
-// once the prompt's turn has started. Until then switchboard offers it again,
-// so a reload never loses a wake (it may show one twice).
+// once the session has taken it: at once when idle, as a new turn; when busy,
+// into the running turn once its current tool call ends, or at the turn's end
+// if no tool call is under way. Until then switchboard offers it again, so a
+// reload never loses a wake (it may show one twice).
 
 // switchboard holds a request for the next wake for 20 seconds.
 const ASK_MS = 30_000
@@ -30,7 +32,7 @@ export const register: Register = on => {
             if (asked.status === 204) continue
             if (!asked.ok) throw new Error(`switchboard answered ${asked.status}`)
             const wake: Wake = JSON.parse(asked.text)
-            const submitted = await $.prompt.submit({ text: wake.text })
+            const submitted = await $.prompt.submit({ text: wake.text, wait: false })
             if (submitted.drop !== undefined) throw new Error('the prompt was not taken')
             submittedId = wake.id
           }
