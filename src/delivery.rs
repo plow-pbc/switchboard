@@ -19,8 +19,10 @@ use crate::wake;
 const CATCH_UP_PAGE: usize = 50;
 /// How many chats one lookup of whether a chat is a group reads per page.
 const CHATS_PAGE: usize = 100;
-/// How long to wait before trying again to listen, after it failed.
+/// How many times to try listening at startup, and how long apart.
+const LISTEN_TRIES: usize = 5;
 const LISTEN_RETRY: Duration = Duration::from_secs(60);
+const RETRYING: &str = "aren't connected yet; retrying. Call history to check for missed messages.";
 
 /// The delivery of one chat service's messages to one agent tool.
 pub struct Delivery<'a, S, A> {
@@ -55,20 +57,33 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
         &self.agent
     }
 
-    /// Start listening if the folder has joined chats (else `join` starts
-    /// it), then deliver messages as they arrive and catch up when the
-    /// service says to, which it does once it listens, until the process
-    /// ends. While listening fails, the joined chats are caught up and
-    /// listening is tried again `LISTEN_RETRY` later.
-    /// Each `receive` runs to the end, never cancelled: it may be partway
-    /// through downloading a message's attachments.
+    /// Start listening if the folder has joined chats (else, or if that
+    /// fails, `join` starts it), then deliver messages as they arrive and
+    /// catch up when the service says to, which it does once it listens,
+    /// until the process ends. Each `receive` runs to the end, never
+    /// cancelled: it may be partway through downloading a message's
+    /// attachments. Listening that fails is tried `LISTEN_TRIES` times,
+    /// telling the agent first and at the end (a notice untaken is dropped).
     pub async fn run(&mut self) {
+        let mut failed = 0;
         while !self.joined.saved().is_empty()
             && let Err(error) = self.service.listen().await
         {
             eprintln!("switchboard: can't receive yet: {}", error.message);
-            self.catch_up().await;
-            tokio::time::sleep(LISTEN_RETRY).await;
+            failed += 1;
+            if failed == LISTEN_TRIES {
+                self.tell("gave up connecting; call join to retry.").await;
+                break;
+            }
+            let told = async {
+                if failed == 1 {
+                    let _ = tokio::time::timeout(LISTEN_RETRY, self.tell(RETRYING)).await;
+                }
+            };
+            tokio::join!(told, tokio::time::sleep(LISTEN_RETRY));
+        }
+        if (1..LISTEN_TRIES).contains(&failed) && !self.joined.saved().is_empty() {
+            self.tell("are connected.").await;
         }
         loop {
             match self.service.receive().await {
@@ -77,6 +92,11 @@ impl<'a, S: Provider, A: AgentTool> Delivery<'a, S, A> {
                 Inbound::CatchUp => self.catch_up().await,
             }
         }
+    }
+
+    async fn tell(&self, news: &str) {
+        let notice = format!("switchboard: incoming {} messages {news}", self.provider);
+        self.agent.deliver(&notice).await;
     }
 
     /// Read each caught-up chat's latest messages and deliver the ones sent

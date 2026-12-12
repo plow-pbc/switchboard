@@ -434,23 +434,33 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_start_is_caught_up_and_tried_again() {
-    let service = FakeProvider::new();
-    service.add_chat("chat-123", None, false);
-    service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
-    service.fail_next_call(ToolError::new(Code::OperationFailed, "no tunnel"));
-    let joined = joins(JOINED, true);
-    let mut delivery = start(&service, &joined);
+async fn a_failed_start_tells_the_agent_and_is_tried_up_to_five_times() {
+    let ends = [
+        (1, 2, "are connected."),
+        (5, 5, "gave up connecting; call join to retry."),
+    ];
+    for (failures, listens, end) in ends {
+        let service = FakeProvider::new();
+        service.add_chat("chat-123", None, false);
+        let joined = joins(JOINED, true);
+        let mut delivery = start(&service, &joined);
+        let started = tokio::time::Instant::now();
+        let failing = async {
+            for n in 0..failures {
+                service.fail_next_call(ToolError::new(Code::OperationFailed, "no tunnel"));
+                // Halfway to the next try.
+                tokio::time::sleep_until(started + Duration::from_secs(60 * n + 30)).await;
+            }
+        };
+        let running = tokio::time::timeout(Duration::from_secs(600), delivery.run());
+        assert!(tokio::join!(failing, running).1.is_err(), "run never ends");
 
-    let running = tokio::time::timeout(Duration::from_secs(90), delivery.run());
-    assert!(running.await.is_err(), "run never ends");
-
-    assert_eq!(
-        delivery.agent().delivered(),
-        ["msg-1"],
-        "from history, once"
-    );
-    // The failed listen, the catch-up's history and group lookup, and the
-    // listen tried again a minute later.
-    assert_eq!(service.calls(), 4);
+        let notices = delivery.agent().wakes.take();
+        assert!(notices[0].contains(" messages aren't connected yet; retrying. Call history"));
+        assert_eq!(
+            notices[1..],
+            [format!("switchboard: incoming linq messages {end}")]
+        );
+        assert_eq!(service.calls(), listens, "no history read");
+    }
 }
