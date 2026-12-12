@@ -150,7 +150,7 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let joined = Joined::new(&path, "linq", "2026-12-04T18:00:00Z");
     let socket = new_socket();
     let agent = PluginSocket::listen(socket.clone()).unwrap();
-    let mut delivery = Delivery::new("linq", &service, &joined, &agent);
+    let delivery = Delivery::new("linq", &service, &joined, &agent);
     let from_them = |id: &str| Message {
         sent: "2026-12-04T18:02:11Z".to_owned(),
         ..message(id, "hi")
@@ -159,12 +159,10 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     // No plugin is running: the wake is given up on, with the clock paused
     // so the wait passes at once. Code that waits forever fails here.
     let first = from_them("msg-1");
-    tokio::time::timeout(
-        Duration::from_secs(3600),
-        delivery.arrived("chat-123", &first),
-    )
-    .await
-    .expect("delivery gives up on a wake no plugin takes");
+    delivery.arrived("chat-123", &first).await;
+    tokio::time::timeout(Duration::from_secs(3600), delivery.give())
+        .await
+        .expect("delivery gives up on a wake no plugin takes");
 
     // A plugin shows up for the next message, in real time.
     tokio::time::resume();
@@ -175,7 +173,8 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
         plugin.ack(wake["id"].as_str().unwrap()).await;
     };
     let second = from_them("msg-2");
-    tokio::join!(delivery.arrived("chat-123", &second), session);
+    delivery.arrived("chat-123", &second).await;
+    tokio::join!(delivery.give(), session);
 
     // msg-2 was taken, so only msg-1 is offered again.
     let session = async {
@@ -186,6 +185,7 @@ async fn a_wake_no_plugin_takes_is_dropped_and_delivery_moves_on() {
     let again = async {
         delivery.arrived("chat-123", &second).await;
         delivery.arrived("chat-123", &first).await;
+        delivery.give().await;
     };
     tokio::join!(again, session);
 }

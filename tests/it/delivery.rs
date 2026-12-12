@@ -1,6 +1,7 @@
 //! Delivery, from the fake chat service to a fake agent tool.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,17 +11,24 @@ use switchboard::delivery::Delivery;
 use switchboard::error::{Code, ToolError};
 use switchboard::provider::{Inbound, Message, Provider, Reaction};
 use switchboard::tools::{Joined, Tools};
+use tokio::sync::Notify;
 
 use crate::fake::{FakeProvider, message};
 
-/// An agent tool that takes every wake at once.
+/// An agent tool that takes every wake at once, but one it holds.
 #[derive(Default)]
 struct FakeAgent {
     wakes: RefCell<Vec<String>>,
+    /// The next wake is taken once this is notified.
+    hold: RefCell<Option<Rc<Notify>>>,
 }
 
 impl AgentTool for FakeAgent {
     async fn deliver(&self, wake: &str) -> bool {
+        let hold = self.hold.borrow_mut().take();
+        if let Some(release) = hold {
+            release.notified().await;
+        }
         self.wakes.borrow_mut().push(wake.to_owned());
         true
     }
@@ -91,6 +99,7 @@ async fn receive(delivery: &mut Delivery<'_, FakeProvider, FakeAgent>, service: 
         panic!("expected a message");
     };
     delivery.arrived(&chat_id, &message).await;
+    delivery.give().await;
 }
 
 #[tokio::test]
@@ -104,7 +113,9 @@ async fn a_message_in_a_joined_chat_wakes_the_agent_once() {
     let hello = from_them("msg-456", "2026-12-04T18:02:11Z");
     arrive(&mut delivery, &service, "chat-123", hello.clone()).await;
     delivery.arrived("chat-123", &hello).await;
+    delivery.give().await;
     delivery.catch_up().await;
+    delivery.give().await;
     assert_eq!(
         *delivery.agent().wakes.borrow(),
         [
@@ -133,6 +144,7 @@ async fn an_unjoined_chat_is_skipped_and_a_joined_one_wakes() {
     )
     .await;
     delivery.catch_up().await;
+    delivery.give().await;
     assert_eq!(delivery.agent().delivered(), ["msg-2"]);
     assert!(delivery.agent().wakes.borrow()[0].contains(" group=\"true\" "));
 }
@@ -161,6 +173,7 @@ async fn catch_up_delivers_what_was_missed_oldest_first() {
         service.push("chat-123", message.clone());
     }
     delivery.catch_up().await;
+    delivery.give().await;
     let in_order = ["msg-j1", "msg-j2", "msg-a1", "msg-a2", "msg-b", "msg-c"];
     assert_eq!(delivery.agent().delivered(), in_order);
 
@@ -186,11 +199,12 @@ async fn joining_a_saved_chat_again_keeps_when_it_counts_from() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, false);
     let joined = joins(JOINED, true);
-    let mut delivery = start(&service, &joined);
+    let delivery = start(&service, &joined);
     service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
 
     joined.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
     delivery.catch_up().await;
+    delivery.give().await;
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }
 
@@ -209,8 +223,10 @@ async fn joining_again_skips_what_came_while_left() {
     joined.join("chat-123", "2026-12-04T18:03:00Z").unwrap();
     service.push("chat-123", from_them("msg-2", "2026-12-04T18:04:00Z"));
     delivery.catch_up().await;
+    delivery.give().await;
     // Sent while left, and late: still not delivered.
     delivery.arrived("chat-123", &left).await;
+    delivery.give().await;
     assert_eq!(delivery.agent().delivered(), ["msg-1", "msg-2"]);
 }
 
@@ -231,6 +247,7 @@ async fn a_chat_left_during_catch_up_does_not_wake() {
         history_read.notify_one();
     };
     tokio::join!(delivery.catch_up(), leave);
+    delivery.give().await;
     assert_eq!(delivery.agent().delivered(), ["msg-1"]);
 }
 
@@ -327,6 +344,7 @@ async fn a_text_sent_just_before_the_join_does_not_wake() {
         let (_, delivery) = &mut sessions[0];
         arrive(delivery, tools.service(), "chat-123", before).await;
         delivery.catch_up().await;
+        delivery.give().await;
         text_all(&mut sessions, "chat-123", "msg-after").await;
         let delivered = sessions[0].1.agent().delivered();
         assert_eq!(
@@ -352,6 +370,7 @@ async fn an_old_message_seen_again_does_not_wake_again() {
 
     let (_, delivery) = &mut sessions[0];
     delivery.arrived("chat-123", &first).await;
+    delivery.give().await;
     assert_eq!(delivery.agent().delivered(), ids);
 }
 
@@ -377,6 +396,7 @@ async fn a_restarted_session_receives_the_saved_chats_from_its_start() {
         receive(&mut sessions[0].1, restarted.service()).await;
     }
     sessions[0].1.catch_up().await;
+    sessions[0].1.give().await;
     text_all(&mut sessions, "chat-123", "msg-3").await;
     assert_eq!(sessions[0].1.agent().delivered(), ["msg-3"]);
 }
@@ -386,7 +406,7 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
     let path = crate::config_file();
     let (tools, other) = (session(&path), session(&path));
     join_chat(&tools, "chat-123").await;
-    let mut delivery = delivery(&tools);
+    let delivery = delivery(&tools);
 
     let chat = json!({"provider": "linq", "chat_id": "chat-123"});
     other.call("leave", &chat).await.unwrap().unwrap();
@@ -398,6 +418,7 @@ async fn a_leave_list_chats_sees_ends_catch_up_even_after_a_rejoin_elsewhere() {
     other.call("join", &chat).await.unwrap().unwrap();
 
     delivery.catch_up().await;
+    delivery.give().await;
     assert!(delivery.agent().delivered().is_empty());
 }
 
@@ -406,7 +427,7 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
     let service = FakeProvider::new();
     service.add_chat("chat-123", None, true);
     let joined = joins(JOINED, true);
-    let mut delivery = start(&service, &joined);
+    let delivery = start(&service, &joined);
     let reacted = |id: &str, from: &str, sent: &str| Reaction {
         id: id.to_owned(),
         from: from.to_owned(),
@@ -424,6 +445,7 @@ async fn each_reaction_added_by_someone_else_wakes_once() {
     let early = reacted("3", them, "2026-12-04T17:00:00Z");
     for reaction in [&like, &like, &reacted("2", "me", at), &early] {
         delivery.reacted("chat-123", reaction).await;
+        delivery.give().await;
     }
 
     let wake = format!(
@@ -454,4 +476,42 @@ async fn a_failed_start_is_tried_up_to_five_times_then_told() {
         assert_eq!(*delivery.agent().wakes.borrow(), notices);
         assert_eq!(service.calls(), listens, "listens only: no history read");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn receiving_goes_on_while_the_agent_holds_a_wake() {
+    let service = FakeProvider::new();
+    service.add_chat("chat-123", None, false);
+    service.add_chat("chat-456", None, false);
+    let joined = joins(JOINED, true);
+    joined.join("chat-456", JOINED).unwrap();
+    let mut delivery = start(&service, &joined);
+    let release = Rc::new(Notify::new());
+    *delivery.agent().hold.borrow_mut() = Some(release.clone());
+    let wait = || tokio::time::sleep(Duration::from_secs(1));
+
+    let driving = async {
+        // msg-1 is held by the agent while the rest arrive and a catch-up
+        // sees all three again.
+        service.push("chat-123", from_them("msg-1", "2026-12-04T18:01:00Z"));
+        service.push("chat-456", from_them("msg-x", "2026-12-04T18:02:00Z"));
+        service.push("chat-123", from_them("msg-2", "2026-12-04T18:03:00Z"));
+        service.catch_up();
+        wait().await;
+        // The listen, a group lookup for each wake queued, none for a
+        // duplicate, and the catch-up's two histories.
+        assert_eq!(service.calls(), 6);
+
+        // Left while queued: skipped, and not recorded, so a rejoin's
+        // catch-up offers it again.
+        joined.leave("chat-456").unwrap();
+        release.notify_one();
+        wait().await;
+        joined.join("chat-456", JOINED).unwrap();
+        service.catch_up();
+        wait().await;
+    };
+    let running = tokio::time::timeout(Duration::from_secs(10), delivery.run());
+    assert!(tokio::join!(running, driving).0.is_err(), "run never ends");
+    assert_eq!(delivery.agent().delivered(), ["msg-1", "msg-2", "msg-x"]);
 }
