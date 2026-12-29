@@ -81,3 +81,9 @@ Test fixtures and examples use obviously fake values (`example.com`,
 - Review against the PR's stated goal; don't ask for features it didn't set
   out to build.
 - A finding comes with the smaller version of the code, not only the problem.
+
+## Repository charter
+Let coding agents answer in the chat where a request arrived.
+Keep provider adapters, message delivery and wake notifications here.
+Put session management in kitchen and response policy in agent definitions.
+Personal routing preferences belong in the owner’s private configuration.
