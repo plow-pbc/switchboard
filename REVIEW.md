@@ -84,6 +84,6 @@ Test fixtures and examples use obviously fake values (`example.com`,
 
 ## Repository charter
 Let coding agents answer in the chat where a request arrived.
-Keep provider adapters, message delivery and wake notifications here.
-Put session management in kitchen and response policy in agent definitions.
+Keep provider adapters, message delivery, wake notifications and shared reply guidance here.
+Put session management in kitchen and agent-specific reply rules in agent definitions.
 Personal routing preferences belong in the owner’s private configuration.
