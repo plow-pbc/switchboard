@@ -20,7 +20,7 @@ pub const EXTENSION: &str = "io.modelcontextprotocol/events";
 const MESSAGE_RECEIVED: &str = "message.received";
 
 const DESCRIPTION: &str =
-    "A new incoming message in a joined chat (ids only); read it with history.";
+    "A new incoming message in a joined chat, with its text; read any files with history.";
 const POLL: Duration = Duration::from_secs(5);
 /// The longest a stream stays silent.
 const HEARTBEAT_MS: u64 = 30_000;
@@ -37,14 +37,15 @@ pub fn list<S: Provider>(tools: &Tools<S>) -> Value {
     }
     let string = json!({"type": "string"});
     let fields = json!({"provider": string, "chat_id": string, "message_id": string,
-        "from": string, "sent": {"type": "string", "format": "date-time"}});
+        "from": string, "sent": {"type": "string", "format": "date-time"}, "text": string,
+        "reply_to": {"type": ["string", "null"]}});
     json!({"events": [{
         "name": MESSAGE_RECEIVED,
         "description": DESCRIPTION,
         "delivery": ["push"],
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         "payloadSchema": {"type": "object", "properties": fields,
-            "required": ["provider", "chat_id", "message_id", "from", "sent"]},
+            "required": ["provider", "chat_id", "message_id", "from", "sent", "text", "reply_to"]},
     }]})
 }
 
@@ -112,7 +113,8 @@ pub async fn stream<S: Provider>(
                 "name": MESSAGE_RECEIVED,
                 "timestamp": message.sent,
                 "data": {"provider": provider, "chat_id": chat_id, "message_id": message.id,
-                    "from": message.from, "sent": message.sent},
+                    "from": message.from, "sent": message.sent, "text": message.text,
+                    "reply_to": message.reply_to},
                 "cursor": null,
             });
             notify("notifications/events/event", event);

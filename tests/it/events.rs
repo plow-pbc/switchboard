@@ -74,6 +74,7 @@ async fn a_new_message_from_someone_else_in_a_joined_chat_is_an_event() {
             "chat-123",
             Message {
                 sent: sent.clone(),
+                reply_to: Some("earlier".into()),
                 ..message("new", "hi")
             },
         );
@@ -82,7 +83,7 @@ async fn a_new_message_from_someone_else_in_a_joined_chat_is_an_event() {
         assert_eq!(event["method"], "notifications/events/event");
         assert_eq!(event["params"]["eventId"], "linq:chat-123:new");
         let data = json!({"provider": "linq", "chat_id": "chat-123", "message_id": "new",
-            "from": "+1 555 0100", "sent": sent});
+            "from": "+1 555 0100", "sent": sent, "text": "hi", "reply_to": "earlier"});
         assert_eq!(event["params"]["data"], data);
         let heartbeat = next(&mut agent, "s").await;
         assert_eq!(heartbeat["method"], "notifications/events/heartbeat");
