@@ -231,7 +231,7 @@ Three ways an MCP agent can hear about new messages:
 2. **MCP Events** — register `switchboard mcp` as a stdio MCP server with its
    working directory set to your folder. Clients that act on MCP Events can
    subscribe to `message.received` to start a turn when a message arrives in a
-   joined chat (events carry ids only; read the message with `history`).
+   joined chat (events carry its text and `reply_to`; read any files with `history`).
 
 3. **Polling (`history` + `after`)** — register `switchboard mcp` as a stdio
    MCP server with its working directory set to your folder. Always works in
